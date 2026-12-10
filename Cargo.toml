@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/acpd-core",
+    "crates/acpd-ffi",
+    "crates/acpd-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/eicc27/polyglot-acpd"
+rust-version = "1.80"
+
+[workspace.dependencies]
+acpd-core = { path = "crates/acpd-core" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

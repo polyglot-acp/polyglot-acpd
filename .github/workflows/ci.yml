@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  spec-validate:
+    name: Validate JSON & YAML Specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install schema validators
+        run: python -m pip install --upgrade pip pyyaml jsonschema
+
+      - name: Validate JSON Schemas, YAML provider manifests, and NDJSON fixtures
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import sys
+          import yaml
+          from jsonschema import Draft202012Validator
+
+          root = pathlib.Path(".")
+          schema_paths = [
+              root / "spec/hub-protocol-v1.schema.json",
+              root / "spec/acp-extensions.schema.json",
+          ]
+          for path in schema_paths:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              Draft202012Validator.check_schema(data)
+              print(f"OK schema: {path}")
+
+          acp_schema = json.loads((root / "spec/acp-extensions.schema.json").read_text(encoding="utf-8"))
+          acp_validator = Draft202012Validator(acp_schema)
+
+          for ndjson_path in sorted((root / "spec/fixtures").glob("*.ndjson")):
+              lines = [l for l in ndjson_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+              assert lines, f"empty fixture: {ndjson_path}"
+              for idx, line in enumerate(lines, 1):
+                  frame = json.loads(line)
+                  acp_validator.validate(frame)
+              print(f"OK ndjson ({len(lines)} frames): {ndjson_path}")
+
+          for expected_path in sorted((root / "spec/fixtures").glob("*.expected.json")):
+              json.loads(expected_path.read_text(encoding="utf-8"))
+              print(f"OK expected json: {expected_path}")
+
+          required_provider_keys = {"schema_version", "id", "name", "provider_kind", "launch", "config_slots", "extensions", "auth"}
+          for yaml_path in sorted((root / "spec/providers").glob("*.yaml")):
+              manifest = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+              assert isinstance(manifest, dict), f"manifest must be a mapping: {yaml_path}"
+              missing = required_provider_keys - set(manifest.keys())
+              assert not missing, f"{yaml_path} missing keys: {missing}"
+              assert manifest["schema_version"] == 1, f"{yaml_path} schema_version must be 1"
+              print(f"OK provider manifest: {yaml_path}")
+          PY
+
+  rust-workspace:
+    name: Rust fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Dry-run polyglot-acpd --check
+        run: cargo run -p acpd-daemon -- --check

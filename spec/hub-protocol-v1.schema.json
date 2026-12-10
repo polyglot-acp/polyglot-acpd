@@ -1,0 +1,1826 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://polyglot.dev/schemas/hub-protocol-v1.schema.json",
+  "title": "Polyglot Node/Hub Protocol v1",
+  "description": "Normalized, delta-only top contract shared across polyglot-acpd (Rust FFI & WS/UDS daemon), polyglot-server (Go Hub/Relay), polyglot-client (Flutter Desktop & Mobile), and the embedded Web/PWA client. Never leaks raw ACP wire quirks.",
+  "type": "object",
+  "required": ["version", "id", "type", "timestamp", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Wire protocol version. Pinned to 1 for Polyglot Node/Hub Protocol v1."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique message identifier (UUID or monotonic token) for request/response correlation and idempotency."
+    },
+    "type": {
+      "$ref": "#/$defs/MessageType"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC RFC 3339 timestamp when the frame was emitted."
+    },
+    "nodeId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Originating or target Node identifier when routing across multiple attached devices/daemons."
+    },
+    "correlationId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Message ID of the originating request when this frame is a response or acknowledgement."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Message-specific payload constrained by the envelope `type`."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "ack" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/AckPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "error" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ErrorPayload" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.pairing_code.request" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/PairingCodeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.pairing_code.issued" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/PairingCodeIssued" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.pair" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/AuthPairRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.paired" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/AuthPairedResponse" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.authenticate" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/AuthAuthenticateRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.authenticated" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/AuthAuthenticatedResponse" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "auth.revoke" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/AuthRevokeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.register" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeRegister" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.inventory" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeInventory" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.heartbeat" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeHeartbeat" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.presence" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodePresenceEvent" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "projects.list" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectsListRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "projects.list.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectsListResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "projects.add" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectAddRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "projects.update" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectUpdateRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "projects.remove" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectRemoveRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "worktrees.list" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/WorktreesListRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "worktrees.list.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/WorktreesListResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "worktrees.create" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/WorktreeCreateRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.list" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionListRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.list.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionListResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.create" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionCreateRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.update" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionUpdateRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.delete" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDeleteRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.subscribe" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionSubscribeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.unsubscribe" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionUnsubscribeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.snapshot" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionSnapshot" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.delta" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDelta" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.search" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionSearchRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.search.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionSearchResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.diffs.read" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDiffsReadRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.diffs.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDiffsResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.config.set" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionConfigSetRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.goal.control" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionGoalControlRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "prompt.send" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/PromptSendRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "prompt.cancel" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/PromptCancelRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "prompt.queue.control" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/PromptQueueControlRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.requested" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalRequestedEvent" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.decide" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalDecideRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "approval.resolved" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalResolvedEvent" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "orchestration.send_to_session" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SendToSessionRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "orchestration.send_to_session.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SendToSessionResult" } } }
+    }
+  ],
+  "$defs": {
+    "MessageType": {
+      "type": "string",
+      "enum": [
+        "ack",
+        "error",
+        "auth.pairing_code.request",
+        "auth.pairing_code.issued",
+        "auth.pair",
+        "auth.paired",
+        "auth.authenticate",
+        "auth.authenticated",
+        "auth.revoke",
+        "node.register",
+        "node.inventory",
+        "node.heartbeat",
+        "node.presence",
+        "projects.list",
+        "projects.list.result",
+        "projects.add",
+        "projects.update",
+        "projects.remove",
+        "worktrees.list",
+        "worktrees.list.result",
+        "worktrees.create",
+        "session.list",
+        "session.list.result",
+        "session.create",
+        "session.update",
+        "session.delete",
+        "session.subscribe",
+        "session.unsubscribe",
+        "session.snapshot",
+        "session.delta",
+        "session.search",
+        "session.search.result",
+        "session.diffs.read",
+        "session.diffs.result",
+        "session.config.set",
+        "session.goal.control",
+        "prompt.send",
+        "prompt.cancel",
+        "prompt.queue.control",
+        "approval.requested",
+        "approval.decide",
+        "approval.resolved",
+        "orchestration.send_to_session",
+        "orchestration.send_to_session.result"
+      ]
+    },
+    "AckPayload": {
+      "type": "object",
+      "required": ["ok"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "detail": { "type": "string" }
+      }
+    },
+    "ErrorPayload": {
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Stable machine-readable error code (e.g. unauthorized, not_found, conflict, approval_already_resolved, cycle_detected, max_depth_exceeded, target_busy, rate_limited, internal_error)."
+        },
+        "message": { "type": "string" },
+        "retryable": { "type": "boolean", "default": false },
+        "details": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "DeviceKind": {
+      "type": "string",
+      "enum": ["desktop", "acpd_daemon", "web", "mobile"]
+    },
+    "PlatformKind": {
+      "type": "string",
+      "enum": ["windows", "macos", "linux", "ios", "android", "web"]
+    },
+    "ConnectionRole": {
+      "type": "string",
+      "enum": ["node", "client", "dual"]
+    },
+    "PairingCodeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ttlSeconds": { "type": "integer", "minimum": 30, "maximum": 900, "default": 300 },
+        "scopes": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "PairingCodeIssued": {
+      "type": "object",
+      "required": ["code", "expiresAt"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 6 },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "hubUrl": { "type": "string", "format": "uri" },
+        "serverFingerprint": { "type": "string" }
+      }
+    },
+    "AuthPairRequest": {
+      "type": "object",
+      "required": ["pairingCode", "deviceName", "deviceKind", "platform"],
+      "additionalProperties": false,
+      "properties": {
+        "pairingCode": { "type": "string", "minLength": 6 },
+        "deviceName": { "type": "string", "minLength": 1 },
+        "deviceKind": { "$ref": "#/$defs/DeviceKind" },
+        "platform": { "$ref": "#/$defs/PlatformKind" },
+        "appVersion": { "type": "string" },
+        "role": { "$ref": "#/$defs/ConnectionRole", "default": "dual" }
+      }
+    },
+    "AuthPairedResponse": {
+      "type": "object",
+      "required": ["deviceId", "token", "tokenId", "issuedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "deviceId": { "type": "string", "minLength": 1 },
+        "nodeId": { "type": "string" },
+        "token": { "type": "string", "minLength": 16 },
+        "tokenId": { "type": "string", "minLength": 1 },
+        "scopes": { "type": "array", "items": { "type": "string" } },
+        "issuedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "AuthAuthenticateRequest": {
+      "type": "object",
+      "required": ["token", "role"],
+      "additionalProperties": false,
+      "properties": {
+        "token": { "type": "string", "minLength": 1 },
+        "deviceId": { "type": "string" },
+        "role": { "$ref": "#/$defs/ConnectionRole" },
+        "appVersion": { "type": "string" }
+      }
+    },
+    "AuthAuthenticatedResponse": {
+      "type": "object",
+      "required": ["deviceId", "role", "hubVersion", "protocolVersion", "serverTime"],
+      "additionalProperties": false,
+      "properties": {
+        "deviceId": { "type": "string" },
+        "nodeId": { "type": ["string", "null"] },
+        "role": { "$ref": "#/$defs/ConnectionRole" },
+        "hubVersion": { "type": "string" },
+        "protocolVersion": { "const": 1 },
+        "serverTime": { "type": "string", "format": "date-time" }
+      }
+    },
+    "AuthRevokeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tokenId": { "type": "string" },
+        "deviceId": { "type": "string" }
+      },
+      "anyOf": [
+        { "required": ["tokenId"] },
+        { "required": ["deviceId"] }
+      ]
+    },
+    "AgentProviderKind": {
+      "type": "string",
+      "enum": ["antigravity", "codex", "grok", "custom"]
+    },
+    "AgentAuthStatus": {
+      "type": "string",
+      "enum": ["signed_in", "not_signed_in", "unknown"]
+    },
+    "AgentDescriptor": {
+      "type": "object",
+      "required": ["id", "name", "providerKind", "installed", "authStatus"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "providerKind": { "$ref": "#/$defs/AgentProviderKind" },
+        "isBuiltIn": { "type": "boolean", "default": false },
+        "installed": { "type": "boolean" },
+        "version": { "type": ["string", "null"] },
+        "authStatus": { "$ref": "#/$defs/AgentAuthStatus" },
+        "tierLabel": { "type": ["string", "null"] },
+        "supportsSubscriptionQuota": { "type": "boolean", "default": false },
+        "supportsNativeSteer": { "type": "boolean", "default": false },
+        "configOptions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigOption" }
+        },
+        "availableCommands": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AvailableCommand" }
+        }
+      }
+    },
+    "NodeCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "supportsWorktrees": { "type": "boolean", "default": true },
+        "supportsLocalShell": { "type": "boolean", "default": true },
+        "supportsCrossSession": { "type": "boolean", "default": true },
+        "supportsFtsSearch": { "type": "boolean", "default": true },
+        "maxConcurrentSessions": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "NodeRegister": {
+      "type": "object",
+      "required": ["nodeId", "name", "kind", "platform", "appVersion", "protocolVersion"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["desktop", "acpd_daemon"] },
+        "platform": { "$ref": "#/$defs/PlatformKind" },
+        "arch": { "type": "string" },
+        "hostname": { "type": "string" },
+        "appVersion": { "type": "string" },
+        "protocolVersion": { "const": 1 },
+        "capabilities": { "$ref": "#/$defs/NodeCapabilities" },
+        "agents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AgentDescriptor" }
+        }
+      }
+    },
+    "NodeInventory": {
+      "type": "object",
+      "required": ["nodeId", "projects", "sessions"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "activeWorkspacePath": { "type": ["string", "null"] },
+        "activeSessionId": { "type": ["string", "null"] },
+        "projects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProjectRecord" }
+        },
+        "sessions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionHeader" }
+        },
+        "agents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AgentDescriptor" }
+        }
+      }
+    },
+    "NodeHeartbeat": {
+      "type": "object",
+      "required": ["nodeId", "status", "activeSessionCount", "runningSessionCount", "pendingApprovalCount"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["online", "degraded", "draining"] },
+        "uptimeSeconds": { "type": "integer", "minimum": 0 },
+        "activeSessionCount": { "type": "integer", "minimum": 0 },
+        "runningSessionCount": { "type": "integer", "minimum": 0 },
+        "pendingApprovalCount": { "type": "integer", "minimum": 0 },
+        "rssBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "NodePresenceEntry": {
+      "type": "object",
+      "required": ["nodeId", "name", "kind", "platform", "online", "lastSeenAt"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string" },
+        "name": { "type": "string" },
+        "kind": { "type": "string", "enum": ["desktop", "acpd_daemon"] },
+        "platform": { "$ref": "#/$defs/PlatformKind" },
+        "online": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "activeSessionCount": { "type": "integer", "minimum": 0 },
+        "runningSessionCount": { "type": "integer", "minimum": 0 },
+        "pendingApprovalCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "NodePresenceEvent": {
+      "type": "object",
+      "required": ["nodes"],
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NodePresenceEntry" }
+        }
+      }
+    },
+    "WorkspaceKind": {
+      "type": "string",
+      "enum": ["main", "worktree", "linked_folder"]
+    },
+    "GitWorktreeEntry": {
+      "type": "object",
+      "required": ["path", "kind", "displayLabel", "isDetached", "exists"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "kind": { "$ref": "#/$defs/WorkspaceKind" },
+        "branch": { "type": ["string", "null"] },
+        "displayLabel": { "type": "string" },
+        "headCommit": { "type": ["string", "null"] },
+        "isDetached": { "type": "boolean" },
+        "exists": { "type": "boolean" },
+        "sessionCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ProjectRecord": {
+      "type": "object",
+      "required": ["id", "rootPath", "displayName", "isGitRepo", "pinned", "exists", "sessionCount", "workspaces"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "rootPath": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "displayName": { "type": "string" },
+        "gitCommonDir": { "type": ["string", "null"] },
+        "isGitRepo": { "type": "boolean" },
+        "pinned": { "type": "boolean" },
+        "exists": { "type": "boolean" },
+        "sessionCount": { "type": "integer", "minimum": 0 },
+        "workspaces": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GitWorktreeEntry" }
+        },
+        "createdAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ProjectsListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "refresh": { "type": "boolean", "default": false }
+      }
+    },
+    "ProjectsListResult": {
+      "type": "object",
+      "required": ["projects"],
+      "additionalProperties": false,
+      "properties": {
+        "activeWorkspacePath": { "type": ["string", "null"] },
+        "projects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProjectRecord" }
+        }
+      }
+    },
+    "ProjectAddRequest": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "createIfMissing": { "type": "boolean", "default": false },
+        "selectActive": { "type": "boolean", "default": false },
+        "pinned": { "type": "boolean", "default": false }
+      }
+    },
+    "ProjectUpdateRequest": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": ["string", "null"] },
+        "clearName": { "type": "boolean", "default": false },
+        "pinned": { "type": "boolean" }
+      }
+    },
+    "ProjectRemoveRequest": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "WorktreesListRequest": {
+      "type": "object",
+      "required": ["projectId"],
+      "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1 },
+        "refresh": { "type": "boolean", "default": true }
+      }
+    },
+    "WorktreesListResult": {
+      "type": "object",
+      "required": ["projectId", "projectName", "rootPath", "worktrees"],
+      "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string" },
+        "projectName": { "type": "string" },
+        "rootPath": { "type": "string" },
+        "worktrees": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GitWorktreeEntry" }
+        }
+      }
+    },
+    "WorktreeCreateRequest": {
+      "type": "object",
+      "required": ["projectId"],
+      "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1 },
+        "branch": { "type": "string" },
+        "path": { "type": "string" },
+        "baseRef": { "type": "string" },
+        "createBranch": { "type": "boolean", "default": true },
+        "selectActive": { "type": "boolean", "default": false },
+        "kind": { "$ref": "#/$defs/WorkspaceKind" },
+        "createIfMissing": { "type": "boolean", "default": false }
+      }
+    },
+    "SessionStatus": {
+      "type": "string",
+      "enum": ["idle", "connecting", "running", "needs_permission", "error"]
+    },
+    "AgentActivityState": {
+      "type": "string",
+      "enum": ["idle", "thinking", "talking", "working", "needs_permission", "done", "error"]
+    },
+    "ToolCallStatus": {
+      "type": "string",
+      "enum": ["pending", "in_progress", "completed", "failed"]
+    },
+    "StopReason": {
+      "type": "string",
+      "enum": ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled", "unknown"]
+    },
+    "PromptQueuePauseReason": {
+      "type": "string",
+      "enum": [
+        "none",
+        "cancelled",
+        "error",
+        "pending_permission",
+        "pending_question",
+        "restored",
+        "manual"
+      ]
+    },
+    "GoalStatus": {
+      "type": "string",
+      "enum": ["idle", "active", "paused", "blocked", "complete", "limited"]
+    },
+    "TokenUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inputTokens": { "type": ["integer", "null"], "minimum": 0 },
+        "outputTokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cachedReadTokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cachedWriteTokens": { "type": ["integer", "null"], "minimum": 0 },
+        "thoughtTokens": { "type": ["integer", "null"], "minimum": 0 },
+        "totalTokens": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "SessionUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "contextUsed": { "type": "integer", "minimum": 0, "default": 0 },
+        "contextSize": { "type": "integer", "minimum": 0, "default": 0 },
+        "lastTurnUsage": {
+          "oneOf": [{ "$ref": "#/$defs/TokenUsage" }, { "type": "null" }]
+        }
+      }
+    },
+    "ConfigOptionChoice": {
+      "type": "object",
+      "required": ["value", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "value": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "group": { "type": ["string", "null"] }
+      }
+    },
+    "ConfigOption": {
+      "type": "object",
+      "required": ["id", "name", "type", "currentValue", "options"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": ["string", "null"] },
+        "description": { "type": ["string", "null"] },
+        "type": { "type": "string" },
+        "currentValue": { "type": "string" },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigOptionChoice" }
+        }
+      }
+    },
+    "AvailableCommand": {
+      "type": "object",
+      "required": ["name", "description"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "inputHint": { "type": ["string", "null"] },
+        "meta": { "type": ["object", "null"], "additionalProperties": true }
+      }
+    },
+    "PlanEntry": {
+      "type": "object",
+      "required": ["content", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "content": { "type": "string" },
+        "status": { "type": "string" },
+        "priority": { "type": ["string", "null"] }
+      }
+    },
+    "GoalSnapshot": {
+      "type": "object",
+      "required": ["status"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "$ref": "#/$defs/GoalStatus" },
+        "objective": { "type": ["string", "null"] },
+        "tokenBudget": { "type": ["integer", "null"], "minimum": 0 },
+        "tokensUsed": { "type": ["integer", "null"], "minimum": 0 },
+        "timeBudgetSeconds": { "type": ["integer", "null"], "minimum": 0 },
+        "timeUsedSeconds": { "type": ["integer", "null"], "minimum": 0 },
+        "reason": { "type": ["string", "null"] },
+        "phase": { "type": ["string", "null"] },
+        "activeSubagent": { "type": ["string", "null"] },
+        "workerRounds": { "type": ["integer", "null"], "minimum": 0 },
+        "verifyRounds": { "type": ["integer", "null"], "minimum": 0 },
+        "lastEvent": { "type": ["string", "null"] }
+      }
+    },
+    "AgentError": {
+      "type": "object",
+      "required": ["message"],
+      "additionalProperties": false,
+      "properties": {
+        "message": { "type": "string" },
+        "isAuthError": { "type": "boolean", "default": false },
+        "isUnexpectedExit": { "type": "boolean", "default": false },
+        "exitCode": { "type": ["integer", "null"] },
+        "fixHint": { "type": ["string", "null"] }
+      }
+    },
+    "ComposerAttachmentKind": {
+      "type": "string",
+      "enum": ["file", "folder", "image", "session", "quote"]
+    },
+    "PromptAttachmentSummary": {
+      "type": "object",
+      "required": ["kind", "displayName"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/ComposerAttachmentKind" },
+        "displayName": { "type": "string" },
+        "path": { "type": ["string", "null"] },
+        "sizeLabel": { "type": ["string", "null"] },
+        "sourceSessionId": { "type": ["string", "null"] },
+        "sourceEntryId": { "type": ["string", "null"] },
+        "turnIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "quotedText": { "type": ["string", "null"] },
+        "projectName": { "type": ["string", "null"] },
+        "workspacePath": { "type": ["string", "null"] }
+      }
+    },
+    "ComposerAttachment": {
+      "type": "object",
+      "required": ["id", "kind", "displayName"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "$ref": "#/$defs/ComposerAttachmentKind" },
+        "displayName": { "type": "string" },
+        "path": { "type": ["string", "null"] },
+        "relativePath": { "type": ["string", "null"] },
+        "mimeType": { "type": ["string", "null"] },
+        "byteSize": { "type": ["integer", "null"], "minimum": 0 },
+        "bytesBase64": { "type": ["string", "null"] },
+        "sourceSessionId": { "type": ["string", "null"] },
+        "sourceEntryId": { "type": ["string", "null"] },
+        "turnIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "agentId": { "type": ["string", "null"] },
+        "quotedText": { "type": ["string", "null"] },
+        "projectName": { "type": ["string", "null"] },
+        "workspacePath": { "type": ["string", "null"] }
+      }
+    },
+    "QueuedPromptItem": {
+      "type": "object",
+      "required": ["id", "text", "createdAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "text": { "type": "string" },
+        "attachments": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ComposerAttachment" }
+        },
+        "workflowModeName": { "type": ["string", "null"] },
+        "sourceSessionId": { "type": ["string", "null"] },
+        "sourceSessionTitle": { "type": ["string", "null"] },
+        "delegationChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "createdAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ToolCallLocation": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "line": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "ToolCallContent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "content"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "content" },
+            "content": { "type": "object", "additionalProperties": true }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "path", "newText"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "diff" },
+            "path": { "type": "string" },
+            "oldText": { "type": ["string", "null"] },
+            "newText": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "terminalId"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "const": "terminal" },
+            "terminalId": { "type": "string" },
+            "command": { "type": ["string", "null"] },
+            "output": { "type": ["string", "null"] },
+            "exitCode": { "type": ["integer", "null"] }
+          }
+        }
+      ]
+    },
+    "SessionDiffEntry": {
+      "type": "object",
+      "required": ["id", "toolCallId", "path", "displayPath", "newText", "status", "addedLines", "removedLines"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "toolCallId": { "type": "string" },
+        "path": { "type": "string" },
+        "displayPath": { "type": "string" },
+        "oldText": { "type": ["string", "null"] },
+        "newText": { "type": "string" },
+        "status": { "$ref": "#/$defs/ToolCallStatus" },
+        "addedLines": { "type": "integer", "minimum": 0 },
+        "removedLines": { "type": "integer", "minimum": 0 },
+        "isDeleted": { "type": "boolean", "default": false },
+        "editCount": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "SessionFileChange": {
+      "type": "object",
+      "required": ["path", "displayPath", "status", "kind", "addedLines", "removedLines", "hasDiff"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "displayPath": { "type": "string" },
+        "status": { "$ref": "#/$defs/ToolCallStatus" },
+        "kind": { "type": "string" },
+        "addedLines": { "type": "integer", "minimum": 0 },
+        "removedLines": { "type": "integer", "minimum": 0 },
+        "hasDiff": { "type": "boolean" },
+        "latestToolCallId": { "type": ["string", "null"] },
+        "isDeleted": { "type": "boolean", "default": false }
+      }
+    },
+    "TranscriptEntry": {
+      "description": "Normalized transcript item aligned 1:1 with TranscriptEntry in polyglot-client (transcript_models.dart).",
+      "oneOf": [
+        { "$ref": "#/$defs/UserPromptEntry" },
+        { "$ref": "#/$defs/LocalShellEntry" },
+        { "$ref": "#/$defs/ProviderHandoffEntry" },
+        { "$ref": "#/$defs/ThoughtEntry" },
+        { "$ref": "#/$defs/AssistantMessageEntry" },
+        { "$ref": "#/$defs/ToolCallEntry" }
+      ]
+    },
+    "UserPromptEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "user_prompt" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "text": { "type": "string" },
+        "attachments": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PromptAttachmentSummary" }
+        },
+        "invokedSkillLabel": { "type": ["string", "null"] },
+        "compatNotice": { "type": ["string", "null"] },
+        "isSteered": { "type": "boolean", "default": false },
+        "sourceSessionId": { "type": ["string", "null"] },
+        "sourceSessionTitle": { "type": ["string", "null"] },
+        "delegationDepth": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "LocalShellEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "command", "workingDirectory"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "local_shell" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "command": { "type": "string" },
+        "workingDirectory": { "type": "string" },
+        "stdout": { "type": "string", "default": "" },
+        "stderr": { "type": "string", "default": "" },
+        "exitCode": { "type": ["integer", "null"] },
+        "isRunning": { "type": "boolean", "default": false },
+        "sharedWithAgent": { "type": "boolean", "default": true },
+        "contextDelivered": { "type": "boolean", "default": false },
+        "durationMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "ProviderHandoffEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "fromAgentId", "toAgentId", "toAgentName"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "provider_handoff" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "fromAgentId": { "type": "string" },
+        "toAgentId": { "type": "string" },
+        "toAgentName": { "type": "string" },
+        "toModelLabel": { "type": ["string", "null"] },
+        "summaryNote": { "type": ["string", "null"] }
+      }
+    },
+    "ThoughtEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "text", "startedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "thought" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "text": { "type": "string" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": ["string", "null"], "format": "date-time" },
+        "agentId": { "type": ["string", "null"] },
+        "modelId": { "type": ["string", "null"] },
+        "modelLabel": { "type": ["string", "null"] }
+      }
+    },
+    "AssistantMessageEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "text", "isStreaming"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "assistant_message" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "text": { "type": "string" },
+        "isStreaming": { "type": "boolean" },
+        "messageId": { "type": ["string", "null"] },
+        "agentId": { "type": ["string", "null"] },
+        "modelId": { "type": ["string", "null"] },
+        "modelLabel": { "type": ["string", "null"] },
+        "turnUsage": {
+          "oneOf": [{ "$ref": "#/$defs/TokenUsage" }, { "type": "null" }]
+        },
+        "turnDurationMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "ToolCallEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "toolCallId", "title", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "tool_call" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "toolCallId": { "type": "string" },
+        "title": { "type": "string" },
+        "kind": { "type": ["string", "null"] },
+        "status": { "$ref": "#/$defs/ToolCallStatus" },
+        "locations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolCallLocation" }
+        },
+        "content": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolCallContent" }
+        },
+        "rawInput": {},
+        "rawOutput": {},
+        "agentId": { "type": ["string", "null"] }
+      }
+    },
+    "ProviderSessionAffinity": {
+      "type": "object",
+      "required": ["acpSessionId", "syncedEntryCount"],
+      "additionalProperties": false,
+      "properties": {
+        "acpSessionId": { "type": "string" },
+        "syncedEntryCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionHeader": {
+      "description": "Lazy header-only session metadata transmitted in node.inventory and session.list without hydrating full transcripts.",
+      "type": "object",
+      "required": ["id", "title", "workspacePath", "hasWorkspace", "agentId", "pinned", "status", "entryCount"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "nodeId": { "type": "string" },
+        "title": { "type": "string" },
+        "customTitle": { "type": ["string", "null"] },
+        "projectId": { "type": ["string", "null"] },
+        "workspacePath": { "type": "string" },
+        "worktreeBranch": { "type": ["string", "null"] },
+        "hasWorkspace": { "type": "boolean" },
+        "agentId": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "status": { "$ref": "#/$defs/SessionStatus" },
+        "activityState": { "$ref": "#/$defs/AgentActivityState" },
+        "isActive": { "type": "boolean", "default": false },
+        "isConnected": { "type": "boolean", "default": false },
+        "isColdRestored": { "type": "boolean", "default": false },
+        "entryCount": { "type": "integer", "minimum": 0 },
+        "queuedPromptCount": { "type": "integer", "minimum": 0, "default": 0 },
+        "hasPendingPermission": { "type": "boolean", "default": false },
+        "hasPendingQuestion": { "type": "boolean", "default": false },
+        "activeTierLabel": { "type": ["string", "null"] },
+        "participatingAgentIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "parentSessionId": { "type": ["string", "null"] },
+        "currentModelId": { "type": ["string", "null"] },
+        "currentModelLabel": { "type": ["string", "null"] },
+        "currentModeId": { "type": ["string", "null"] },
+        "currentThoughtLevelLabel": { "type": ["string", "null"] },
+        "createdAt": { "type": ["string", "null"], "format": "date-time" },
+        "updatedAt": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "SessionSnapshot": {
+      "type": "object",
+      "required": ["header", "seq", "entries"],
+      "additionalProperties": false,
+      "properties": {
+        "header": { "$ref": "#/$defs/SessionHeader" },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Latest monotonic delta sequence number reflected in this snapshot."
+        },
+        "acpSessionId": { "type": ["string", "null"] },
+        "providerSessions": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ProviderSessionAffinity" }
+        },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TranscriptEntry" }
+        },
+        "bypassPermissions": { "type": "boolean", "default": false },
+        "configOptions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigOption" }
+        },
+        "availableCommands": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AvailableCommand" }
+        },
+        "plan": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PlanEntry" }
+        },
+        "activeGoal": {
+          "oneOf": [{ "$ref": "#/$defs/GoalSnapshot" }, { "type": "null" }]
+        },
+        "usage": { "$ref": "#/$defs/SessionUsage" },
+        "pendingApproval": {
+          "oneOf": [{ "$ref": "#/$defs/ApprovalRequestedEvent" }, { "type": "null" }]
+        },
+        "lastStopReason": {
+          "oneOf": [{ "$ref": "#/$defs/StopReason" }, { "type": "null" }]
+        },
+        "error": {
+          "oneOf": [{ "$ref": "#/$defs/AgentError" }, { "type": "null" }]
+        },
+        "recoveryNotice": { "type": ["string", "null"] },
+        "deletedFilePaths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "queuedPrompts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/QueuedPromptItem" }
+        },
+        "isQueuePaused": { "type": "boolean", "default": false },
+        "queuePauseReason": { "$ref": "#/$defs/PromptQueuePauseReason" },
+        "consolidatedDiffs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionDiffEntry" }
+        },
+        "touchedFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionFileChange" }
+        }
+      }
+    },
+    "SessionDelta": {
+      "description": "16 ms coalesced incremental transcript and session state update batch.",
+      "type": "object",
+      "required": ["sessionId", "seq", "ops"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "coalesceWindowMs": { "type": "integer", "minimum": 0, "default": 16 },
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/TranscriptDeltaOp" }
+        }
+      }
+    },
+    "TranscriptDeltaOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["op", "entry"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "entry_append" },
+            "entry": { "$ref": "#/$defs/TranscriptEntry" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "field", "delta"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "text_append" },
+            "entryId": { "type": "string" },
+            "field": { "type": "string", "enum": ["text", "stdout", "stderr"] },
+            "delta": { "type": "string" },
+            "isStreaming": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "entry_finalize" },
+            "entryId": { "type": "string" },
+            "completedAt": { "type": ["string", "null"], "format": "date-time" },
+            "isStreaming": { "type": "boolean", "default": false },
+            "exitCode": { "type": ["integer", "null"] },
+            "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+            "turnUsage": {
+              "oneOf": [{ "$ref": "#/$defs/TokenUsage" }, { "type": "null" }]
+            },
+            "turnDurationMs": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "toolCallId"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "tool_call_patch" },
+            "entryId": { "type": "string" },
+            "toolCallId": { "type": "string" },
+            "title": { "type": "string" },
+            "kind": { "type": "string" },
+            "status": { "$ref": "#/$defs/ToolCallStatus" },
+            "locations": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ToolCallLocation" }
+            },
+            "content": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ToolCallContent" }
+            },
+            "rawInput": {},
+            "rawOutput": {},
+            "terminalOutputDelta": { "type": "string" },
+            "terminalMetaId": { "type": "string" },
+            "terminalExitCode": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entries"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "plan_replace" },
+            "entries": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/PlanEntry" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "goal"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "goal_update" },
+            "goal": {
+              "oneOf": [{ "$ref": "#/$defs/GoalSnapshot" }, { "type": "null" }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "usage"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "usage_update" },
+            "usage": { "$ref": "#/$defs/SessionUsage" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "configOptions"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "config_options_replace" },
+            "configOptions": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ConfigOption" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "commands"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "commands_replace" },
+            "commands": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/AvailableCommand" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "status", "activityState"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "status_update" },
+            "status": { "$ref": "#/$defs/SessionStatus" },
+            "activityState": { "$ref": "#/$defs/AgentActivityState" },
+            "detail": { "type": ["string", "null"] },
+            "lastStopReason": {
+              "oneOf": [{ "$ref": "#/$defs/StopReason" }, { "type": "null" }]
+            },
+            "error": {
+              "oneOf": [{ "$ref": "#/$defs/AgentError" }, { "type": "null" }]
+            },
+            "recoveryNotice": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "queuedPrompts", "isQueuePaused", "queuePauseReason"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "queue_update" },
+            "queuedPrompts": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/QueuedPromptItem" }
+            },
+            "isQueuePaused": { "type": "boolean" },
+            "queuePauseReason": { "$ref": "#/$defs/PromptQueuePauseReason" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "session_meta_update" },
+            "title": { "type": ["string", "null"] },
+            "updatedAt": { "type": "string", "format": "date-time" },
+            "activeTierLabel": { "type": ["string", "null"] },
+            "agentId": { "type": "string" },
+            "bypassPermissions": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "SessionListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string" },
+        "workspacePath": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+      }
+    },
+    "SessionListResult": {
+      "type": "object",
+      "required": ["sessions"],
+      "additionalProperties": false,
+      "properties": {
+        "activeSessionId": { "type": ["string", "null"] },
+        "sessions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionHeader" }
+        }
+      }
+    },
+    "SessionCreateRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string" },
+        "workspacePath": { "type": "string" },
+        "agentId": { "type": "string" },
+        "title": { "type": "string" },
+        "select": { "type": "boolean", "default": true },
+        "createFolderIfMissing": { "type": "boolean", "default": false }
+      }
+    },
+    "SessionUpdateRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "workspacePath": { "type": "string" },
+        "select": { "type": "boolean" }
+      }
+    },
+    "SessionDeleteRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SessionSubscribeRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "fromSeq": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "When provided, replay only missed deltas after fromSeq if available, otherwise send full session.snapshot."
+        },
+        "includeThoughts": { "type": "boolean", "default": true }
+      }
+    },
+    "SessionUnsubscribeRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SessionSearchRequest": {
+      "type": "object",
+      "required": ["query"],
+      "additionalProperties": false,
+      "properties": {
+        "query": { "type": "string", "minLength": 1 },
+        "projectId": { "type": "string" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+      }
+    },
+    "SessionSearchHit": {
+      "type": "object",
+      "required": ["sessionId", "sessionTitle", "workspacePath", "activeAgentId", "snippet", "matchCount"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "nodeId": { "type": "string" },
+        "sessionTitle": { "type": "string" },
+        "projectId": { "type": ["string", "null"] },
+        "projectName": { "type": ["string", "null"] },
+        "workspacePath": { "type": "string" },
+        "activeAgentId": { "type": "string" },
+        "entryId": { "type": ["string", "null"] },
+        "snippet": { "type": "string" },
+        "matchCount": { "type": "integer", "minimum": 1 },
+        "updatedAt": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "SessionSearchResult": {
+      "type": "object",
+      "required": ["query", "totalHits", "hits"],
+      "additionalProperties": false,
+      "properties": {
+        "query": { "type": "string" },
+        "projectId": { "type": ["string", "null"] },
+        "totalHits": { "type": "integer", "minimum": 0 },
+        "hits": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionSearchHit" }
+        }
+      }
+    },
+    "SessionDiffsReadRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "includeContent": { "type": "boolean", "default": false },
+        "maxCharsPerDiff": { "type": "integer", "minimum": 256, "maximum": 24000, "default": 6000 }
+      }
+    },
+    "SessionDiffsResult": {
+      "type": "object",
+      "required": ["sessionId", "sessionTitle", "workspacePath", "diffCount", "diffs"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "sessionTitle": { "type": "string" },
+        "workspacePath": { "type": "string" },
+        "diffCount": { "type": "integer", "minimum": 0 },
+        "diffs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionDiffEntry" }
+        }
+      }
+    },
+    "SessionConfigSetRequest": {
+      "type": "object",
+      "required": ["sessionId", "configId", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "configId": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" }
+      }
+    },
+    "SessionGoalControlRequest": {
+      "type": "object",
+      "required": ["sessionId", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "enum": ["set", "pause", "resume", "clear"] },
+        "objective": { "type": "string" },
+        "tokenBudget": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "PromptSendRequest": {
+      "type": "object",
+      "required": ["sessionId", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string" },
+        "attachments": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ComposerAttachment" }
+        },
+        "workflowModeName": { "type": ["string", "null"] },
+        "dispatchMode": {
+          "type": "string",
+          "enum": ["normal", "steer", "enqueue"],
+          "default": "normal"
+        },
+        "clientMessageId": { "type": "string" }
+      }
+    },
+    "PromptCancelRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "PromptQueueControlRequest": {
+      "type": "object",
+      "required": ["sessionId", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "enum": ["pause", "resume", "remove", "reorder", "clear"] },
+        "itemId": { "type": "string" },
+        "targetIndex": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PermissionOption": {
+      "type": "object",
+      "required": ["optionId", "name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "optionId": { "type": "string" },
+        "name": { "type": "string" },
+        "kind": { "type": "string" }
+      }
+    },
+    "PendingPermissionPayload": {
+      "type": "object",
+      "required": ["toolCall", "options"],
+      "additionalProperties": false,
+      "properties": {
+        "toolCallId": { "type": ["string", "null"] },
+        "toolName": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "kind": { "type": ["string", "null"] },
+        "commandPreview": { "type": ["string", "null"] },
+        "toolCall": { "type": "object", "additionalProperties": true },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PermissionOption" }
+        }
+      }
+    },
+    "UserQuestionOption": {
+      "type": "object",
+      "required": ["value", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "value": { "type": "string" },
+        "label": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "isRecommended": { "type": "boolean", "default": false }
+      }
+    },
+    "UserQuestionItem": {
+      "type": "object",
+      "required": ["id", "question"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "question": { "type": "string" },
+        "header": { "type": ["string", "null"] },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UserQuestionOption" }
+        },
+        "isMultiSelect": { "type": "boolean", "default": false },
+        "allowOther": { "type": "boolean", "default": true },
+        "customPlaceholder": { "type": ["string", "null"] },
+        "isSecret": { "type": "boolean", "default": false },
+        "isBoolean": { "type": "boolean", "default": false },
+        "isNumeric": { "type": "boolean", "default": false }
+      }
+    },
+    "PendingQuestionPayload": {
+      "type": "object",
+      "required": ["id", "mode", "questions"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "mode": {
+          "type": "string",
+          "enum": ["follow_up_prompt", "elicitation_form", "elicitation_url"]
+        },
+        "message": { "type": ["string", "null"] },
+        "url": { "type": ["string", "null"], "format": "uri" },
+        "questions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UserQuestionItem" }
+        }
+      }
+    },
+    "PendingCrossSessionDispatch": {
+      "type": "object",
+      "required": [
+        "id",
+        "targetSessionTitle",
+        "prompt",
+        "delegationChain",
+        "delegationDepth",
+        "maxDelegationDepth",
+        "isSameProject",
+        "willCreateSession"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string" },
+        "callerSessionId": { "type": ["string", "null"] },
+        "callerSessionTitle": { "type": ["string", "null"] },
+        "targetSessionId": { "type": ["string", "null"] },
+        "targetSessionTitle": { "type": "string" },
+        "targetWorkspacePath": { "type": ["string", "null"] },
+        "targetProjectName": { "type": ["string", "null"] },
+        "prompt": { "type": "string" },
+        "delegationChain": { "type": "array", "items": { "type": "string" } },
+        "delegationDepth": { "type": "integer", "minimum": 1 },
+        "maxDelegationDepth": { "type": "integer", "minimum": 1 },
+        "isSameProject": { "type": "boolean" },
+        "willCreateSession": { "type": "boolean" }
+      }
+    },
+    "ApprovalRequestedEvent": {
+      "description": "Single-winner approval prompt broadcast to all attached clients. The Hub arbitrates the first valid approval.decide and broadcasts approval.resolved to clear all other clients.",
+      "type": "object",
+      "required": ["approvalId", "sessionId", "kind", "receivedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "approvalId": { "type": "string", "minLength": 1 },
+        "nodeId": { "type": "string" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["permission", "question", "cross_session_dispatch"]
+        },
+        "receivedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": ["string", "null"], "format": "date-time" },
+        "permission": { "$ref": "#/$defs/PendingPermissionPayload" },
+        "question": { "$ref": "#/$defs/PendingQuestionPayload" },
+        "crossSessionDispatch": { "$ref": "#/$defs/PendingCrossSessionDispatch" }
+      }
+    },
+    "ApprovalOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "optionId"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "permission_selected" },
+            "optionId": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "permission_cancelled" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "elicitation_accept" },
+            "content": { "type": "object", "additionalProperties": true }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "elicitation_decline" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "elicitation_cancel" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "decision"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "cross_session_decision" },
+            "decision": {
+              "type": "string",
+              "enum": ["allow_once", "allow_same_project", "allow_all", "deny"]
+            }
+          }
+        }
+      ]
+    },
+    "ApprovalDecideRequest": {
+      "type": "object",
+      "required": ["approvalId", "sessionId", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "approvalId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "decidedByDeviceId": { "type": "string" },
+        "outcome": { "$ref": "#/$defs/ApprovalOutcome" }
+      }
+    },
+    "ApprovalResolvedEvent": {
+      "type": "object",
+      "required": ["approvalId", "sessionId", "resolvedAt", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "approvalId": { "type": "string", "minLength": 1 },
+        "nodeId": { "type": "string" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "winnerDeviceId": { "type": ["string", "null"] },
+        "resolvedAt": { "type": "string", "format": "date-time" },
+        "outcome": { "$ref": "#/$defs/ApprovalOutcome" },
+        "alreadyResolved": { "type": "boolean", "default": false }
+      }
+    },
+    "SendToSessionRequest": {
+      "type": "object",
+      "required": ["prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "callerNodeId": { "type": ["string", "null"] },
+        "callerSessionId": { "type": ["string", "null"] },
+        "targetNodeId": { "type": ["string", "null"] },
+        "sessionId": { "type": ["string", "null"] },
+        "projectId": { "type": ["string", "null"] },
+        "workspacePath": { "type": ["string", "null"] },
+        "agentId": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "prompt": { "type": "string", "minLength": 1 },
+        "waitForTurn": { "type": "boolean", "default": false },
+        "timeoutSec": { "type": "integer", "minimum": 5, "maximum": 600, "default": 120 },
+        "queueIfBusy": { "type": "boolean", "default": true },
+        "select": { "type": "boolean", "default": false },
+        "delegationChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "SendToSessionResult": {
+      "type": "object",
+      "required": ["ok", "dispatched", "queued", "completed", "timedOut", "createdSession"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "dispatched": { "type": "boolean" },
+        "queued": { "type": "boolean" },
+        "queuedItemId": { "type": ["string", "null"] },
+        "completed": { "type": "boolean" },
+        "timedOut": { "type": "boolean" },
+        "createdSession": { "type": "boolean" },
+        "delegationDepth": { "type": "integer", "minimum": 1 },
+        "delegationChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "session": {
+          "oneOf": [{ "$ref": "#/$defs/SessionHeader" }, { "type": "null" }]
+        },
+        "assistantReply": { "type": ["string", "null"] },
+        "assistantReplyTruncated": { "type": "boolean" },
+        "sessionError": { "type": ["string", "null"] },
+        "diffCount": { "type": "integer", "minimum": 0 },
+        "errorCode": {
+          "type": ["string", "null"],
+          "enum": [
+            "disabled",
+            "self_dispatch",
+            "cycle_detected",
+            "max_depth_exceeded",
+            "target_busy",
+            "approval_required",
+            "denied",
+            null
+          ]
+        },
+        "error": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

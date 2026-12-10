@@ -1,0 +1,94 @@
+schema_version: 1
+id: agy
+name: Antigravity
+provider_kind: antigravity
+is_built_in: true
+
+launch:
+  command: agy
+  args:
+    - acp
+  env_templates: {}
+  version_args:
+    - --version
+  auth_check_args:
+    - usage
+  login_command_hint: agy
+  connect_timeout_secs: 25
+  custom_api_mode:
+    app_data_dir_flag: --app-data-dir
+    app_data_dir_name: polyglot-agy-api
+    settings_relative_path: .gemini/polyglot-agy-api/settings.json
+    settings_model_provider: gemini
+    env_templates:
+      GEMINI_API_KEY: "${GEMINI_API_KEY}"
+      GOOGLE_GEMINI_BASE_URL: "${GOOGLE_GEMINI_BASE_URL}"
+    auth_check_args: []
+
+fallback_search_paths:
+  windows:
+    - "${LOCALAPPDATA}/agy/bin/agy.exe"
+    - "${HOME}/AppData/Local/agy/bin/agy.exe"
+  unix:
+    - "${HOME}/.local/bin/agy"
+    - "${HOME}/.agy/bin/agy"
+    - /opt/homebrew/bin/agy
+    - /usr/local/bin/agy
+
+capabilities:
+  supports_subscription_quota: true
+  force_http_mcp: true
+  extract_init_meta_commands: false
+  sort_thought_levels_ascending: false
+  client_initialize_meta:
+    terminal_output: true
+    terminal_output_delta: true
+
+config_slots:
+  model:
+    categories: [model]
+    ids: [model]
+  thought_level:
+    categories: [thought_level]
+    ids: [thought_level, reasoning_effort, thinking_level]
+  speed:
+    categories: [speed]
+    ids: [fast-mode, fast_mode, speed]
+  mode:
+    categories: [mode]
+    ids: [mode]
+  collaboration_mode:
+    categories: [collaboration_mode, _collaboration_mode]
+    ids: [collaboration_mode]
+
+extensions:
+  goal_control_methods:
+    - _session/goal
+    - _codex/session/goal_control
+  default_steer_method: session/steer
+  incoming_client_rpcs:
+    - session/request_permission
+    - elicitation/create
+  notification_aliases: []
+  quota_strategy:
+    kind: cli_json
+    args:
+      - usage
+      - --json
+    timeout_secs: 20
+  cli_logout_args: []
+  tier_meta_paths:
+    - antigravity.tier.name
+    - tier.name
+    - tier
+
+auth:
+  acp_method_ids:
+    - oauth-personal
+    - gemini-api-key
+  local_auth_env_vars:
+    - GEMINI_API_KEY
+  local_auth_files: []
+  unauthenticated_stderr_regexes:
+    - "(?i)\\b(login|log in|sign in|unauthorized|unauthenticated|credential)\\b"
+    - "(?i)auth"

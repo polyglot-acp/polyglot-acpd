@@ -1,0 +1,81 @@
+{
+  "fixture": "agy_session.ndjson",
+  "source": "polyglot-client/packages/acp/test/fixtures/agy_session.ndjson",
+  "initialize": {
+    "protocolVersion": 1,
+    "agentName": "Antigravity ACP Server",
+    "agentVersion": "1.5.25",
+    "loadSession": true,
+    "supportsLogout": true,
+    "promptCapabilities": {
+      "image": true,
+      "audio": false,
+      "embeddedContext": true
+    },
+    "sessionCapabilities": {
+      "list": true,
+      "load": true,
+      "resume": true,
+      "close": true,
+      "fork": true
+    },
+    "authMethodIds": ["oauth-personal", "gemini-api-key"]
+  },
+  "session": {
+    "acpSessionId": "e83da18e-1b03-4ce8-97bf-068da5415124",
+    "title": "Read README.md First Heading",
+    "activeTierLabel": "Google AI Ultra",
+    "currentModelId": "gemini-4-carbon",
+    "currentModelLabel": "Gemini 4 Carbon",
+    "currentThoughtLevel": "high",
+    "currentModeId": "default",
+    "availableCommandNames": ["goal", "compact", "plan"],
+    "usage": {
+      "contextUsed": 15820,
+      "contextSize": 1048576,
+      "lastTurnUsage": {
+        "inputTokens": 17843,
+        "outputTokens": 117,
+        "cachedReadTokens": 13021,
+        "cachedWriteTokens": 0,
+        "thoughtTokens": 79,
+        "totalTokens": 30981
+      }
+    },
+    "plan": [
+      {
+        "content": "Inspect README.md",
+        "status": "completed",
+        "priority": "high"
+      },
+      {
+        "content": "Reply with heading",
+        "status": "in_progress"
+      }
+    ],
+    "entries": [
+      {
+        "type": "thought",
+        "text": "Let me read README.md first."
+      },
+      {
+        "type": "tool_call",
+        "toolCallId": "call_57770969653891953",
+        "title": "File /workspace/polyglot/README.md",
+        "kind": "read",
+        "status": "completed",
+        "locations": [
+          { "path": "/workspace/polyglot/README.md" }
+        ],
+        "outputText": "1: # Polyglot"
+      },
+      {
+        "type": "assistant_message",
+        "text": "The heading is `# Polyglot`.",
+        "isStreaming": false
+      }
+    ],
+    "unknownUpdatesIgnored": ["future_agent_update"],
+    "turnStopReasons": ["end_turn", "cancelled"]
+  }
+}

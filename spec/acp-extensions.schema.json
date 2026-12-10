@@ -1,0 +1,891 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://polyglot.dev/schemas/acp-extensions.schema.json",
+  "title": "Polyglot ACP v1 + Custom RPC and _meta Extensions",
+  "description": "Bottom wire contract between polyglot-acpd and coding agent CLIs over stdio NDJSON JSON-RPC 2.0, extracted directly from polyglot-client/packages/acp.",
+  "oneOf": [
+    { "$ref": "#/$defs/JsonRpcRequest" },
+    { "$ref": "#/$defs/JsonRpcNotification" },
+    { "$ref": "#/$defs/JsonRpcSuccessResponse" },
+    { "$ref": "#/$defs/JsonRpcErrorResponse" }
+  ],
+  "$defs": {
+    "JsonRpcId": {
+      "oneOf": [{ "type": "integer" }, { "type": "string" }]
+    },
+    "JsonRpcError": {
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "integer",
+          "description": "Standard JSON-RPC 2.0 (-32700..-32603) and ACP codes (-32000 auth_required, -32002 resource_not_found)."
+        },
+        "message": { "type": "string" },
+        "data": {}
+      }
+    },
+    "JsonRpcRequest": {
+      "type": "object",
+      "required": ["jsonrpc", "id", "method"],
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "$ref": "#/$defs/JsonRpcId" },
+        "method": { "type": "string", "minLength": 1 },
+        "params": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "JsonRpcNotification": {
+      "type": "object",
+      "required": ["jsonrpc", "method"],
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "method": { "type": "string", "minLength": 1 },
+        "params": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "JsonRpcSuccessResponse": {
+      "type": "object",
+      "required": ["jsonrpc", "id", "result"],
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "$ref": "#/$defs/JsonRpcId" },
+        "result": { "type": ["object", "null"], "additionalProperties": true }
+      }
+    },
+    "JsonRpcErrorResponse": {
+      "type": "object",
+      "required": ["jsonrpc", "id", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "oneOf": [{ "$ref": "#/$defs/JsonRpcId" }, { "type": "null" }] },
+        "error": { "$ref": "#/$defs/JsonRpcError" }
+      }
+    },
+    "ClientInfo": {
+      "type": "object",
+      "required": ["name", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "title": { "type": "string" }
+      }
+    },
+    "AgentInfo": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": true,
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] }
+      }
+    },
+    "ElicitationCapabilities": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "form": { "type": "object", "additionalProperties": true },
+        "url": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "ClientCapabilitiesMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "terminal_output": { "type": "boolean" },
+        "terminal_output_delta": { "type": "boolean" },
+        "jetbrains": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "air": { "type": "object", "additionalProperties": true }
+          }
+        }
+      }
+    },
+    "ClientCapabilities": {
+      "description": "Per ADR 0002, Polyglot does not advertise fs/* or terminal/* client capabilities.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "elicitation": { "$ref": "#/$defs/ElicitationCapabilities" },
+        "_meta": { "$ref": "#/$defs/ClientCapabilitiesMeta" }
+      }
+    },
+    "InitializeParams": {
+      "type": "object",
+      "required": ["protocolVersion", "clientCapabilities"],
+      "additionalProperties": false,
+      "properties": {
+        "protocolVersion": { "const": 1 },
+        "clientCapabilities": { "$ref": "#/$defs/ClientCapabilities" },
+        "clientInfo": { "$ref": "#/$defs/ClientInfo" }
+      }
+    },
+    "PromptCapabilities": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "image": { "type": "boolean", "default": false },
+        "audio": { "type": "boolean", "default": false },
+        "embeddedContext": { "type": "boolean", "default": false }
+      }
+    },
+    "SteerCapability": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "method": { "type": "string", "minLength": 1 },
+            "rpcMethod": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "SessionCapabilities": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "list": { "type": ["object", "boolean"] },
+        "load": { "type": ["object", "boolean"] },
+        "resume": { "type": ["object", "boolean"] },
+        "close": { "type": ["object", "boolean"] },
+        "fork": { "type": ["object", "boolean"] },
+        "additionalDirectories": { "type": ["object", "boolean"] },
+        "systemPrompt": { "type": ["object", "boolean"] },
+        "system_prompt": { "type": ["object", "boolean"] },
+        "steer": { "$ref": "#/$defs/SteerCapability" },
+        "midTurnSteer": { "$ref": "#/$defs/SteerCapability" },
+        "mid_turn_steer": { "$ref": "#/$defs/SteerCapability" },
+        "_meta": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "steer": { "$ref": "#/$defs/SteerCapability" },
+            "midTurnSteer": { "$ref": "#/$defs/SteerCapability" }
+          }
+        }
+      }
+    },
+    "McpCapabilities": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "http": { "type": "boolean", "default": false },
+        "sse": { "type": "boolean", "default": false },
+        "acp": { "type": "boolean", "default": false }
+      }
+    },
+    "AgentCapabilities": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "loadSession": { "type": "boolean", "default": false },
+        "load_session": { "type": "boolean", "default": false },
+        "auth": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "logout": { "type": ["object", "boolean"] }
+          }
+        },
+        "promptCapabilities": { "$ref": "#/$defs/PromptCapabilities" },
+        "sessionCapabilities": { "$ref": "#/$defs/SessionCapabilities" },
+        "session_capabilities": { "$ref": "#/$defs/SessionCapabilities" },
+        "mcpCapabilities": { "$ref": "#/$defs/McpCapabilities" },
+        "mcp_capabilities": { "$ref": "#/$defs/McpCapabilities" },
+        "_meta": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "AuthMethod": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "_meta": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "InitializeResultMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "agentVersion": { "type": "string" },
+        "grokShell": { "type": "boolean" },
+        "availableCommands": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AvailableCommand" }
+        }
+      }
+    },
+    "InitializeResult": {
+      "type": "object",
+      "required": ["protocolVersion"],
+      "additionalProperties": true,
+      "properties": {
+        "protocolVersion": { "type": "integer", "minimum": 1 },
+        "agentCapabilities": { "$ref": "#/$defs/AgentCapabilities" },
+        "agentInfo": { "oneOf": [{ "$ref": "#/$defs/AgentInfo" }, { "type": "null" }] },
+        "authMethods": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AuthMethod" }
+        },
+        "_meta": { "$ref": "#/$defs/InitializeResultMeta" }
+      }
+    },
+    "AuthenticateParams": {
+      "type": "object",
+      "required": ["methodId"],
+      "additionalProperties": false,
+      "properties": {
+        "methodId": { "type": "string" },
+        "_meta": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "headless": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "McpServerHttpConfig": {
+      "type": "object",
+      "required": ["type", "name", "url"],
+      "additionalProperties": true,
+      "properties": {
+        "type": { "const": "http" },
+        "name": { "type": "string" },
+        "url": { "type": "string", "format": "uri" },
+        "headers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "value"],
+            "properties": {
+              "name": { "type": "string" },
+              "value": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "SessionNewParams": {
+      "type": "object",
+      "required": ["cwd", "mcpServers"],
+      "additionalProperties": false,
+      "properties": {
+        "cwd": { "type": "string" },
+        "mcpServers": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        },
+        "systemPrompt": {}
+      }
+    },
+    "SessionResumeOrLoadParams": {
+      "type": "object",
+      "required": ["sessionId", "cwd", "mcpServers"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "cwd": { "type": "string" },
+        "mcpServers": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        },
+        "systemPrompt": {}
+      }
+    },
+    "ModelInfo": {
+      "type": "object",
+      "required": ["modelId"],
+      "additionalProperties": true,
+      "properties": {
+        "modelId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] }
+      }
+    },
+    "SessionModels": {
+      "type": "object",
+      "required": ["currentModelId", "availableModels"],
+      "additionalProperties": true,
+      "properties": {
+        "currentModelId": { "type": "string" },
+        "availableModels": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ModelInfo" }
+        }
+      }
+    },
+    "ModeInfo": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] }
+      }
+    },
+    "SessionModes": {
+      "type": "object",
+      "required": ["currentModeId", "availableModes"],
+      "additionalProperties": true,
+      "properties": {
+        "currentModeId": { "type": "string" },
+        "availableModes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ModeInfo" }
+        }
+      }
+    },
+    "ConfigOptionChoice": {
+      "type": "object",
+      "required": ["value"],
+      "additionalProperties": true,
+      "properties": {
+        "value": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "group": { "type": ["string", "null"] }
+      }
+    },
+    "ConfigOptionGroup": {
+      "type": "object",
+      "required": ["options"],
+      "additionalProperties": true,
+      "properties": {
+        "name": { "type": "string" },
+        "group": { "type": "string" },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigOptionChoice" }
+        }
+      }
+    },
+    "ConfigOption": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": true,
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": ["string", "null"] },
+        "description": { "type": ["string", "null"] },
+        "type": { "type": "string", "default": "select" },
+        "currentValue": {},
+        "options": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/ConfigOptionChoice" },
+              { "$ref": "#/$defs/ConfigOptionGroup" }
+            ]
+          }
+        }
+      }
+    },
+    "SessionNewResultMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "antigravity": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "tier": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "name": { "type": "string" },
+                "id": { "type": "string" },
+                "upgradeUri": { "type": "string" }
+              }
+            }
+          }
+        },
+        "tier": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "object",
+              "properties": { "name": { "type": "string" } }
+            }
+          ]
+        }
+      }
+    },
+    "SessionNewResult": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": true,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "models": { "$ref": "#/$defs/SessionModels" },
+        "modes": { "$ref": "#/$defs/SessionModes" },
+        "configOptions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConfigOption" }
+        },
+        "_meta": { "$ref": "#/$defs/SessionNewResultMeta" }
+      }
+    },
+    "ContentBlock": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "text"],
+          "additionalProperties": true,
+          "properties": {
+            "type": { "const": "text" },
+            "text": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "data", "mimeType"],
+          "additionalProperties": true,
+          "properties": {
+            "type": { "const": "image" },
+            "data": { "type": "string" },
+            "mimeType": { "type": "string" },
+            "uri": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "uri"],
+          "additionalProperties": true,
+          "properties": {
+            "type": { "const": "resource_link" },
+            "uri": { "type": "string" },
+            "name": { "type": "string" },
+            "title": { "type": ["string", "null"] },
+            "description": { "type": ["string", "null"] },
+            "mimeType": { "type": ["string", "null"] },
+            "size": { "type": ["integer", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "resource"],
+          "additionalProperties": true,
+          "properties": {
+            "type": { "const": "resource" },
+            "resource": {
+              "type": "object",
+              "required": ["uri"],
+              "properties": {
+                "uri": { "type": "string" },
+                "mimeType": { "type": ["string", "null"] },
+                "text": { "type": ["string", "null"] },
+                "blob": { "type": ["string", "null"] }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "SessionPromptParams": {
+      "type": "object",
+      "required": ["sessionId", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "prompt": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContentBlock" }
+        }
+      }
+    },
+    "SteerPromptParams": {
+      "description": "Parameters for native mid-turn steering (`session/steer` or provider-advertised custom `steerMethod`). Server responds with -32601 Method not found when unsupported, triggering cancel-and-send fallback.",
+      "type": "object",
+      "required": ["sessionId", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "prompt": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContentBlock" }
+        }
+      }
+    },
+    "TokenUsage": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "inputTokens": { "type": "integer", "minimum": 0 },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "outputTokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cachedReadTokens": { "type": "integer", "minimum": 0 },
+        "cached_read_tokens": { "type": "integer", "minimum": 0 },
+        "cachedWriteTokens": { "type": "integer", "minimum": 0 },
+        "cached_write_tokens": { "type": "integer", "minimum": 0 },
+        "cacheCreationTokens": { "type": "integer", "minimum": 0 },
+        "cache_creation_tokens": { "type": "integer", "minimum": 0 },
+        "thoughtTokens": { "type": "integer", "minimum": 0 },
+        "thought_tokens": { "type": "integer", "minimum": 0 },
+        "reasoningTokens": { "type": "integer", "minimum": 0 },
+        "reasoning_tokens": { "type": "integer", "minimum": 0 },
+        "totalTokens": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionPromptResult": {
+      "type": "object",
+      "required": ["stopReason"],
+      "additionalProperties": true,
+      "properties": {
+        "stopReason": {
+          "type": "string",
+          "enum": ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]
+        },
+        "usage": { "$ref": "#/$defs/TokenUsage" },
+        "_meta": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "GoalControlParams": {
+      "description": "Parameters for AIR `_session/goal` RPC and legacy alias `_codex/session/goal_control`.",
+      "type": "object",
+      "required": ["sessionId", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "action": { "type": "string", "enum": ["set", "pause", "resume", "clear"] },
+        "objective": { "type": "string" },
+        "tokenBudget": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "GoalSnapshotRaw": {
+      "description": "Autonomous goal state accepted in `_session/goal` results, `goal_update`/`goal_updated`/`goal` notifications, and `session_info_update._meta.jetbrains.air.goal`.",
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "status": { "type": "string" },
+        "state": { "type": "string" },
+        "objective": { "type": "string" },
+        "goal": {},
+        "description": { "type": "string" },
+        "tokenBudget": { "type": "integer", "minimum": 0 },
+        "token_budget": { "type": "integer", "minimum": 0 },
+        "tokensUsed": { "type": "integer", "minimum": 0 },
+        "tokens_used": { "type": "integer", "minimum": 0 },
+        "timeBudgetSeconds": { "type": "integer", "minimum": 0 },
+        "time_budget_seconds": { "type": "integer", "minimum": 0 },
+        "timeUsedSeconds": { "type": "integer", "minimum": 0 },
+        "time_used_seconds": { "type": "integer", "minimum": 0 },
+        "elapsedMs": { "type": "integer", "minimum": 0 },
+        "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "reason": { "type": "string" },
+        "pauseMessage": { "type": "string" },
+        "pause_message": { "type": "string" },
+        "message": { "type": "string" },
+        "planning": { "type": "boolean" },
+        "phase": { "type": "string" },
+        "activeSubagent": { "type": "string" },
+        "active_subagent": { "type": "string" },
+        "workerRounds": { "type": "integer", "minimum": 0 },
+        "total_worker_rounds": { "type": "integer", "minimum": 0 },
+        "verifyRounds": { "type": "integer", "minimum": 0 },
+        "total_verify_rounds": { "type": "integer", "minimum": 0 },
+        "lastEvent": { "type": "string" },
+        "last_event": { "type": "string" }
+      }
+    },
+    "PermissionRequestParams": {
+      "type": "object",
+      "required": ["sessionId", "toolCall", "options"],
+      "additionalProperties": true,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "toolCall": { "type": "object", "additionalProperties": true },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["optionId"],
+            "properties": {
+              "optionId": { "type": "string" },
+              "name": { "type": "string" },
+              "kind": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "PermissionResponseResult": {
+      "type": "object",
+      "required": ["outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "outcome": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["outcome", "optionId"],
+              "additionalProperties": false,
+              "properties": {
+                "outcome": { "const": "selected" },
+                "optionId": { "type": "string" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["outcome"],
+              "additionalProperties": false,
+              "properties": {
+                "outcome": { "const": "cancelled" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "ElicitationCreateParams": {
+      "description": "Incoming `elicitation/create` client RPC supporting `form`, `openai/form`, and `url` modes plus Codex `_meta.codex` question annotations.",
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "mode": { "type": "string", "enum": ["form", "openai/form", "url"], "default": "form" },
+        "message": { "type": "string" },
+        "sessionId": { "type": ["string", "null"] },
+        "toolCallId": { "type": ["string", "null"] },
+        "requestId": {},
+        "elicitationId": { "type": ["string", "null"] },
+        "url": { "type": ["string", "null"], "format": "uri" },
+        "requestedSchema": { "type": "object", "additionalProperties": true },
+        "_meta": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "ElicitationCreateResult": {
+      "type": "object",
+      "required": ["action"],
+      "additionalProperties": false,
+      "properties": {
+        "action": { "type": "string", "enum": ["accept", "decline", "cancel"] },
+        "content": { "type": "object", "additionalProperties": true },
+        "_meta": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "ElicitationCompleteParams": {
+      "type": "object",
+      "required": ["elicitationId"],
+      "additionalProperties": true,
+      "properties": {
+        "elicitationId": { "type": "string" }
+      }
+    },
+    "GrokAskUserQuestionParams": {
+      "description": "Incoming Grok Build `_x.ai/ask_user_question` client RPC bridged onto Polyglot's elicitation handler.",
+      "type": "object",
+      "required": ["questions"],
+      "additionalProperties": true,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "toolCallId": { "type": "string" },
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["question"],
+            "additionalProperties": true,
+            "properties": {
+              "question": { "type": "string" },
+              "header": { "type": "string" },
+              "multiSelect": { "type": "boolean" },
+              "multi_select": { "type": "boolean" },
+              "options": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    { "type": "string" },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "label": { "type": "string" },
+                        "value": { "type": "string" },
+                        "description": { "type": "string" }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "GrokAskUserQuestionResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["outcome", "answers"],
+          "additionalProperties": false,
+          "properties": {
+            "outcome": { "const": "accepted" },
+            "answers": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["outcome"],
+          "additionalProperties": false,
+          "properties": {
+            "outcome": { "const": "cancelled" }
+          }
+        }
+      ]
+    },
+    "AvailableCommand": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": true,
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "input": {
+          "type": "object",
+          "properties": {
+            "hint": { "type": "string" }
+          }
+        },
+        "_meta": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "scope": { "type": "string" },
+            "path": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ToolCallUpdateMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "terminal_id": { "type": "string" },
+        "terminalId": { "type": "string" },
+        "terminal_output_delta": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "object",
+              "properties": {
+                "terminal_id": { "type": "string" },
+                "terminalId": { "type": "string" },
+                "data": { "type": "string" },
+                "output": { "type": "string" },
+                "text": { "type": "string" }
+              }
+            }
+          ]
+        },
+        "terminal_output": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "object",
+              "properties": {
+                "terminal_id": { "type": "string" },
+                "terminalId": { "type": "string" },
+                "data": { "type": "string" },
+                "output": { "type": "string" },
+                "text": { "type": "string" }
+              }
+            }
+          ]
+        },
+        "terminal_exit": {
+          "oneOf": [
+            { "type": "integer" },
+            {
+              "type": "object",
+              "properties": {
+                "terminal_id": { "type": "string" },
+                "terminalId": { "type": "string" },
+                "exit_code": { "type": "integer" },
+                "exitCode": { "type": "integer" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "SessionInfoUpdateMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "jetbrains": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "air": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "goal": {
+                  "oneOf": [{ "$ref": "#/$defs/GoalSnapshotRaw" }, { "type": "null" }]
+                }
+              }
+            }
+          }
+        },
+        "codex": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "threadStatus": {
+              "type": "object",
+              "properties": {
+                "type": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "SessionUpdateNotificationParams": {
+      "description": "Params envelope shared by `session/update`, `_x.ai/session/update`, and `_x.ai/session_notification`.",
+      "type": "object",
+      "required": ["update"],
+      "additionalProperties": true,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "session_id": { "type": "string" },
+        "update": {
+          "type": "object",
+          "required": ["sessionUpdate"],
+          "additionalProperties": true,
+          "properties": {
+            "sessionUpdate": {
+              "type": "string",
+              "description": "Known variants: agent_message_chunk, agent_thought_chunk, user_message_chunk, tool_call, tool_call_update, plan, available_commands_update, current_mode_update, config_option_update, session_info_update, usage_update, goal_update, goal_updated, goal, turn_completed, subagent_spawned, subagent_finished (forward-compatible with unknown variants)."
+            }
+          }
+        }
+      },
+      "anyOf": [
+        { "required": ["sessionId"] },
+        { "required": ["session_id"] }
+      ]
+    }
+  }
+}

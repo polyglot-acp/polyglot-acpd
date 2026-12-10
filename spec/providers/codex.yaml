@@ -1,0 +1,103 @@
+schema_version: 1
+id: codex
+name: Codex
+provider_kind: codex
+is_built_in: true
+
+launch:
+  command: npx
+  args:
+    - -y
+    - "@agentclientprotocol/codex-acp"
+  env_templates: {}
+  version_args: []
+  auth_check_args: []
+  login_command_hint: codex login
+  connect_timeout_secs: 40
+  cold_start_connect_timeout_secs: 120
+  prewarm:
+    binary_name_windows: codex-acp.cmd
+    binary_name_unix: codex-acp
+    npx_prewarm_args:
+      - -y
+      - "@agentclientprotocol/codex-acp"
+      - --version
+    npx_cache_roots_windows:
+      - "${npm_config_cache}/_npx"
+      - "${NPM_CONFIG_CACHE}/_npx"
+      - "${LOCALAPPDATA}/npm-cache/_npx"
+      - "${HOME}/AppData/Local/npm-cache/_npx"
+      - "${HOME}/.npm/_npx"
+    npx_cache_roots_unix:
+      - "${npm_config_cache}/_npx"
+      - "${NPM_CONFIG_CACHE}/_npx"
+      - "${HOME}/.npm/_npx"
+
+fallback_search_paths:
+  windows:
+    - "${ProgramFiles}/nodejs/npx.cmd"
+    - "${HOME}/AppData/Roaming/npm/codex-acp.cmd"
+  unix:
+    - "${HOME}/.nvm/current/bin/npx"
+    - "${HOME}/.volta/bin/npx"
+    - /opt/homebrew/bin/npx
+    - /usr/local/bin/npx
+
+capabilities:
+  supports_subscription_quota: true
+  force_http_mcp: false
+  extract_init_meta_commands: false
+  sort_thought_levels_ascending: false
+  client_initialize_meta:
+    terminal_output: true
+    terminal_output_delta: true
+    jetbrains:
+      air: {}
+
+config_slots:
+  model:
+    categories: [model]
+    ids: [model]
+  thought_level:
+    categories: [thought_level]
+    ids: [thought_level, reasoning_effort, thinking_level]
+  speed:
+    categories: [speed]
+    ids: [fast-mode, fast_mode, speed]
+  mode:
+    categories: [mode]
+    ids: [mode]
+  collaboration_mode:
+    categories: [collaboration_mode, _collaboration_mode]
+    ids: [collaboration_mode]
+
+extensions:
+  goal_control_methods:
+    - _session/goal
+    - _codex/session/goal_control
+  default_steer_method: session/steer
+  incoming_client_rpcs:
+    - session/request_permission
+    - elicitation/create
+  notification_aliases: []
+  quota_strategy:
+    kind: acp_prompt
+    prompt: /status
+    timeout_secs: 25
+  cli_logout_args: []
+  tier_meta_paths:
+    - tier.name
+    - tier
+
+auth:
+  acp_method_ids:
+    - chatgpt
+    - openai-api-key
+  local_auth_env_vars:
+    - OPENAI_API_KEY
+  local_auth_files:
+    - "${HOME}/.codex/auth.json"
+    - "${HOME}/.codex/config.toml"
+  unauthenticated_stderr_regexes:
+    - "(?i)\\b(login|log in|sign in|unauthorized|unauthenticated|credential)\\b"
+    - "(?i)auth"

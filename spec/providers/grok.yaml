@@ -1,0 +1,105 @@
+schema_version: 1
+id: grok
+name: Grok
+provider_kind: grok
+is_built_in: true
+
+launch:
+  command: grok
+  args:
+    - agent
+    - stdio
+  env_templates: {}
+  version_args:
+    - --version
+  auth_check_args: []
+  login_command_hint: grok login
+  connect_timeout_secs: 30
+
+fallback_search_paths:
+  windows:
+    - "${HOME}/.grok/bin/grok.exe"
+    - "${HOME}/AppData/Roaming/npm/grok.cmd"
+    - "${HOME}/AppData/Local/grok/bin/grok.exe"
+    - "${APPDATA}/npm/grok.cmd"
+  unix:
+    - "${HOME}/.grok/bin/grok"
+    - "${HOME}/.local/bin/grok"
+    - "${HOME}/.nvm/current/bin/grok"
+    - "${HOME}/.volta/bin/grok"
+    - /opt/homebrew/bin/grok
+    - /usr/local/bin/grok
+
+capabilities:
+  supports_subscription_quota: true
+  force_http_mcp: false
+  extract_init_meta_commands: true
+  sort_thought_levels_ascending: true
+  client_initialize_meta:
+    terminal_output: true
+    terminal_output_delta: true
+
+config_slots:
+  model:
+    categories: [model]
+    ids: [model]
+  thought_level:
+    categories: [thought_level]
+    ids: [thought_level, reasoning_effort, thinking_level]
+  speed:
+    categories: [speed]
+    ids: [fast-mode, fast_mode, speed]
+  mode:
+    categories: [mode]
+    ids: [mode]
+  collaboration_mode:
+    categories: [collaboration_mode, _collaboration_mode]
+    ids: [collaboration_mode]
+
+extensions:
+  goal_control_methods:
+    - _session/goal
+    - _codex/session/goal_control
+  default_steer_method: session/steer
+  incoming_client_rpcs:
+    - session/request_permission
+    - elicitation/create
+    - _x.ai/ask_user_question
+  notification_aliases:
+    - _x.ai/session/update
+    - _x.ai/session_notification
+  quota_strategy:
+    kind: acp_extension_rpc
+    primary_method: _x.ai/billing
+    account_info_method: _x.ai/auth/info
+    timeout_secs: 15
+  cli_logout_args:
+    - logout
+  tier_meta_paths:
+    - tier.name
+    - tier
+
+auth:
+  acp_method_ids:
+    - grok.com
+  local_auth_env_vars:
+    - XAI_API_KEY
+  local_auth_files:
+    - "${GROK_HOME}/auth.json"
+    - "${HOME}/.grok/auth.json"
+  unauthenticated_stderr_regexes:
+    - "(?i)\\b(login|log in|sign in|unauthorized|unauthenticated|credential)\\b"
+    - "(?i)auth"
+  oauth_stderr:
+    url_regex: "(https?://\\S+)"
+    allowed_host_suffixes:
+      - x.ai
+      - grok.com
+    allowed_path_substrings:
+      - oauth
+      - authorize
+      - device
+    device_code_trigger_phrase: confirm this code
+    device_code_regex: "^[A-Z0-9]{3,}(?:-[A-Z0-9]{3,})+$"
+    headless_auth_meta:
+      headless: true

@@ -1,0 +1,103 @@
+{
+  "fixture": "extensions_stream.ndjson",
+  "source": "polyglot-client/packages/acp/test/acp_protocol_test.dart",
+  "expectedFrames": [
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "goal_update",
+      "goal": {
+        "status": "active",
+        "objective": "Smoke test goal",
+        "phase": "planning",
+        "tokensUsed": 51311,
+        "timeUsedSeconds": 58,
+        "workerRounds": 1,
+        "verifyRounds": 0,
+        "lastEvent": "goal_created"
+      }
+    },
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "subagent_activity",
+      "subagentId": "sub-1",
+      "description": "goal plan writer",
+      "isActive": true
+    },
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "subagent_activity",
+      "subagentId": "sub-1",
+      "isActive": false,
+      "status": "completed",
+      "tokensUsed": 51311
+    },
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "turn_completed",
+      "promptId": "p-1",
+      "stopReason": "end_turn",
+      "elapsedMs": 108089,
+      "usage": {
+        "inputTokens": 327602,
+        "outputTokens": 2072,
+        "cachedReadTokens": 280832,
+        "cachedWriteTokens": 128,
+        "thoughtTokens": 1264,
+        "totalTokens": 329674
+      }
+    },
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "agent_message_chunk",
+      "messageId": "msg-final",
+      "text": "Done.",
+      "phase": "final_answer"
+    },
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "goal_update",
+      "goal": {
+        "status": "paused",
+        "tokensUsed": 18450,
+        "tokenBudget": 200000,
+        "timeUsedSeconds": 43,
+        "reason": "Waiting for backend capacity"
+      }
+    },
+    {
+      "sessionId": "codex-sess-1",
+      "kind": "tool_call_update",
+      "toolCallId": "call_exec_1",
+      "status": "in_progress",
+      "terminalMetaId": "term-exec-1",
+      "terminalOutputDelta": "Running tests...\n"
+    },
+    {
+      "sessionId": "codex-sess-1",
+      "kind": "tool_call_update",
+      "toolCallId": "call_exec_1",
+      "status": "completed",
+      "terminalMetaId": "term-exec-1",
+      "terminalExitCode": 0
+    },
+    {
+      "sessionId": "codex-sess-1",
+      "kind": "session_info_update",
+      "title": "Autonomous refactor",
+      "threadStatus": "active",
+      "goal": {
+        "status": "active",
+        "objective": "Refactor auth pipeline",
+        "tokensUsed": 4000,
+        "tokenBudget": 80000
+      }
+    },
+    {
+      "sessionId": "grok-sess-live",
+      "kind": "grok_ask_user_question",
+      "requestId": 7,
+      "toolCallId": "call-q-1",
+      "questionCount": 2
+    }
+  ]
+}
