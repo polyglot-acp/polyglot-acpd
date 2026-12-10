@@ -4,10 +4,10 @@ The **single ACP Source of Truth (SoT)** for the Polyglot ecosystem:
 
 1. **Static Specs & Codegen (`spec/`):** Language-agnostic JSON Schemas, declarative provider manifests (`providers/*.yaml`), golden NDJSON conformance fixtures, and schema/model codegen consumed by Dart (`polyglot-client`), Go (`polyglot-server`), Rust (`polyglot-acpd`), and TypeScript (Web client).
 2. **Dynamic Rust ACP Engine (`crates/`):** One high-performance, low-memory Rust core (`acpd-core`) owning ACP transport, provider adapters, 3-tier cold resume, replay dedup, delta handoff, prompt queue, subprocess/Job-Object hygiene, and batched WAL SQLite + FTS5 persistence — exposed through **two thin bindings**:
-   - **FFI mode (`acpd-ffi`):** Direct zero-IPC-hop embedding into [`polyglot-client`](https://github.com/eicc27/polyglot-client) Desktop (Windows / macOS).
-   - **Daemon mode (`acpd-daemon`):** Headless WS/UDS sidecar backend bridged to [`polyglot-server`](https://github.com/eicc27/polyglot-server) (Go) over **Polyglot Node/Hub Protocol v1**.
+   - **FFI mode (`acpd-ffi`):** Direct zero-IPC-hop embedding into [`polyglot-client`](https://github.com/polyglot-acp/polyglot-client) Desktop (Windows / macOS).
+   - **Daemon mode (`acpd-daemon`):** Headless WS/UDS sidecar backend bridged to [`polyglot-server`](https://github.com/polyglot-acp/polyglot-server) (Go) over **Polyglot Node/Hub Protocol v1**.
 
-> See [docs/architecture.md](docs/architecture.md) and [`polyglot-client` ADR 0005](https://github.com/eicc27/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md).
+> See [docs/architecture.md](docs/architecture.md) and [`polyglot-client` ADR 0005](https://github.com/polyglot-acp/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md).
 
 ## Planned Repository Layout
 
