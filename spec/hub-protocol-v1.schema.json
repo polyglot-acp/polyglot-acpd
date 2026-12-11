@@ -215,6 +215,34 @@
     {
       "if": { "properties": { "type": { "const": "orchestration.send_to_session.result" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/SendToSessionResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.shell" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionShellRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "shell.highlight" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ShellHighlightRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "shell.complete" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ShellCompleteRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.skills.list" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeSkillsListRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.file.read" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileReadRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.file.write" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileWriteRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.mcp.call" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeMcpCallRequest" } } }
     }
   ],
   "$defs": {
@@ -234,6 +262,10 @@
         "node.inventory",
         "node.heartbeat",
         "node.presence",
+        "node.skills.list",
+        "node.file.read",
+        "node.file.write",
+        "node.mcp.call",
         "projects.list",
         "projects.list.result",
         "projects.add",
@@ -257,6 +289,9 @@
         "session.diffs.result",
         "session.config.set",
         "session.goal.control",
+        "session.shell",
+        "shell.highlight",
+        "shell.complete",
         "prompt.send",
         "prompt.cancel",
         "prompt.queue.control",
@@ -270,7 +305,7 @@
     "AckPayload": {
       "type": "object",
       "required": ["ok"],
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "ok": { "type": "boolean" },
         "detail": { "type": "string" }
@@ -1820,6 +1855,86 @@
           ]
         },
         "error": { "type": ["string", "null"] }
+      }
+    },
+    "SessionShellRequest": {
+      "type": "object",
+      "required": ["sessionId", "command"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "command": { "type": "string", "minLength": 1 },
+        "sharedWithAgent": { "type": "boolean", "default": true },
+        "workspacePath": { "type": ["string", "null"] }
+      }
+    },
+    "ShellHighlightRequest": {
+      "type": "object",
+      "required": ["command"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "command": { "type": "string" },
+        "workspacePath": { "type": ["string", "null"] }
+      }
+    },
+    "ShellCompleteRequest": {
+      "type": "object",
+      "required": ["command", "cursorOffset"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "command": { "type": "string" },
+        "cursorOffset": { "type": "integer", "minimum": 0 },
+        "workspacePath": { "type": ["string", "null"] }
+      }
+    },
+    "NodeSkillsListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "workspacePath": { "type": ["string", "null"] },
+        "agentId": { "type": ["string", "null"] }
+      }
+    },
+    "NodeFileReadRequest": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "path": { "type": "string", "minLength": 1 },
+        "workspacePath": { "type": ["string", "null"] },
+        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 8388608 }
+      }
+    },
+    "NodeFileWriteRequest": {
+      "type": "object",
+      "required": ["path", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "path": { "type": "string", "minLength": 1 },
+        "workspacePath": { "type": ["string", "null"] },
+        "text": { "type": "string" }
+      }
+    },
+    "NodeMcpCallRequest": {
+      "type": "object",
+      "required": ["toolName"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "toolName": { "type": "string", "minLength": 1 },
+        "args": { "type": "object", "additionalProperties": true },
+        "callerNodeId": { "type": ["string", "null"] },
+        "callerSessionId": { "type": ["string", "null"] },
+        "delegationChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     }
   }
