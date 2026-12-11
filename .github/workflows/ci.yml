@@ -96,3 +96,14 @@ jobs:
 
       - name: Dry-run polyglot-acpd --check
         run: cargo run -p acpd-daemon -- --check
+
+  dispatch-integration:
+    name: Dispatch Org Integration
+    needs: [spec-validate, rust-workspace]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.POLYGLOT_APP_ID != ''
+    uses: polyglot-acp/.github/.github/workflows/dispatch-integration.yml@main
+    with:
+      app_id: ${{ vars.POLYGLOT_APP_ID }}
+      event_type: acpd-spec-updated
+      acpd_ref: ${{ github.sha }}
+    secrets: inherit
