@@ -145,6 +145,760 @@ impl InitializeResult {
             .map(str::trim)
             .filter(|v| !v.is_empty())
     }
+
+    pub fn supports_load_session(&self) -> bool {
+        self.agent_capabilities
+            .get("loadSession")
+            .or_else(|| self.agent_capabilities.get("load_session"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || self.has_session_capability("load")
+    }
+
+    pub fn has_session_capability(&self, key: &str) -> bool {
+        self.agent_capabilities
+            .get("sessionCapabilities")
+            .or_else(|| self.agent_capabilities.get("session_capabilities"))
+            .and_then(|v| v.get(key))
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+    }
+
+    pub fn supports_logout(&self) -> bool {
+        self.agent_capabilities
+            .get("auth")
+            .and_then(|v| v.get("logout"))
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+    }
+
+    pub fn prompt_capabilities(&self) -> PromptCapabilities {
+        self.agent_capabilities
+            .get("promptCapabilities")
+            .or_else(|| self.agent_capabilities.get("prompt_capabilities"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn supports_http_mcp(&self) -> bool {
+        self.agent_capabilities
+            .get("mcpCapabilities")
+            .or_else(|| self.agent_capabilities.get("mcp_capabilities"))
+            .and_then(|v| v.get("http"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
+/// Result returned from `session/new`, `session/resume`, `session/load`, or `session/fork`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionNewResult {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<ConfigOption>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+impl SessionNewResult {
+    /// Extracts the account/subscription tier label from `_meta` using standard lookup paths.
+    pub fn tier_name(&self) -> Option<String> {
+        let meta = self.meta.as_ref()?;
+        for path in ["antigravity.tier.name", "tier.name", "tier"] {
+            let mut cur = meta;
+            let mut found = true;
+            for seg in path.split('.') {
+                match cur.get(seg) {
+                    Some(next) => cur = next,
+                    None => {
+                        found = false;
+                        break;
+                    }
+                }
+            }
+            if found {
+                if let Some(s) = cur.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Result returned from `session/prompt`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPromptResult {
+    #[serde(default)]
+    pub stop_reason: StopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Result returned from `session/set_config_option`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetConfigOptionResult {
+    #[serde(default)]
+    pub config_options: Vec<ConfigOption>,
+}
+
+/// Result returned from `_session/goal` or `_codex/session/goal_control`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalControlResult {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<GoalSnapshot>,
+}
+
+/// Typed normalized ACP `session/update` variant (including Antigravity, Codex AIR, and Grok Build extensions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "updateKind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ParsedSessionUpdate {
+    AvailableCommandsUpdate {
+        commands: Vec<AvailableCommand>,
+    },
+    UsageUpdate {
+        used: u64,
+        size: u64,
+    },
+    SessionInfoUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<GoalSnapshot>,
+    },
+    AgentThoughtChunk {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    AgentMessageChunk {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
+    },
+    ToolCall {
+        tool_call_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        status: ToolCallStatus,
+        #[serde(default)]
+        locations: Vec<ToolCallLocation>,
+        #[serde(default)]
+        content: Vec<ToolCallContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_output: Option<Value>,
+    },
+    ToolCallUpdate {
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolCallStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locations: Option<Vec<ToolCallLocation>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<Vec<ToolCallContent>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_output: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_meta_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_output_delta: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_exit_code: Option<i32>,
+    },
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+    ConfigOptionUpdate {
+        config_options: Vec<ConfigOption>,
+    },
+    CurrentModeUpdate {
+        current_mode_id: String,
+    },
+    GoalUpdate {
+        goal: GoalSnapshot,
+    },
+    SubagentActivity {
+        subagent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        is_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_used: Option<u64>,
+    },
+    TurnCompleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        stop_reason: StopReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+    },
+    Unknown {
+        update_type: String,
+        raw: Value,
+    },
+}
+
+/// Parses a `GoalSnapshot` from either camelCase (`jetbrains.air.goal`) or snake_case (`_x.ai` `goal_updated`).
+pub fn parse_goal_snapshot(val: &Value) -> GoalSnapshot {
+    let target = val.get("goal").filter(|g| g.is_object()).unwrap_or(val);
+    let raw_status = target
+        .get("status")
+        .or_else(|| target.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let status = GoalStatus::from_wire(raw_status);
+
+    let objective = target
+        .get("objective")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let token_budget = target
+        .get("tokenBudget")
+        .or_else(|| target.get("token_budget"))
+        .and_then(Value::as_u64);
+    let tokens_used = target
+        .get("tokensUsed")
+        .or_else(|| target.get("tokens_used"))
+        .and_then(Value::as_u64);
+    let time_budget_seconds = target
+        .get("timeBudgetSeconds")
+        .or_else(|| target.get("time_budget_seconds"))
+        .and_then(Value::as_u64);
+    let time_used_seconds = target
+        .get("timeUsedSeconds")
+        .or_else(|| target.get("time_used_seconds"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            target
+                .get("elapsedMs")
+                .or_else(|| target.get("elapsed_ms"))
+                .and_then(Value::as_u64)
+                .map(|ms| (ms + 500) / 1000)
+        });
+
+    let reason = target
+        .get("reason")
+        .or_else(|| target.get("pauseMessage"))
+        .or_else(|| target.get("pause_message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let planning_flag = target
+        .get("planning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let phase = if planning_flag {
+        Some("planning".to_string())
+    } else {
+        target
+            .get("phase")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+
+    let active_subagent = target
+        .get("activeSubagent")
+        .or_else(|| target.get("active_subagent"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let worker_rounds = target
+        .get("workerRounds")
+        .or_else(|| target.get("total_worker_rounds"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let verify_rounds = target
+        .get("verifyRounds")
+        .or_else(|| target.get("total_verify_rounds"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let last_event = target
+        .get("lastEvent")
+        .or_else(|| target.get("last_event"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    GoalSnapshot {
+        status,
+        objective,
+        token_budget,
+        tokens_used,
+        time_budget_seconds,
+        time_used_seconds,
+        reason,
+        phase,
+        active_subagent,
+        worker_rounds,
+        verify_rounds,
+        last_event,
+    }
+}
+
+/// Parses an ACP `session/update` `update` JSON object into a strongly typed [`ParsedSessionUpdate`].
+pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    match kind {
+        "available_commands_update" => {
+            let commands = update
+                .get("availableCommands")
+                .or_else(|| update.get("commands"))
+                .and_then(|v| serde_json::from_value::<Vec<AvailableCommand>>(v.clone()).ok())
+                .unwrap_or_default();
+            ParsedSessionUpdate::AvailableCommandsUpdate { commands }
+        }
+        "usage_update" => {
+            let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
+            let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
+            ParsedSessionUpdate::UsageUpdate { used, size }
+        }
+        "session_info_update" => {
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let meta = update.get("_meta");
+            let thread_status = meta
+                .and_then(|m| m.get("codex"))
+                .and_then(|c| c.get("threadStatus"))
+                .and_then(|ts| ts.get("type").or(Some(ts)))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let goal = meta
+                .and_then(|m| m.get("jetbrains"))
+                .and_then(|j| j.get("air"))
+                .and_then(|a| a.get("goal"))
+                .map(parse_goal_snapshot);
+            ParsedSessionUpdate::SessionInfoUpdate {
+                title,
+                thread_status,
+                goal,
+            }
+        }
+        "agent_thought_chunk" => {
+            let text = extract_chunk_text(update);
+            let message_id = update
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            ParsedSessionUpdate::AgentThoughtChunk { text, message_id }
+        }
+        "agent_message_chunk" => {
+            let text = extract_chunk_text(update);
+            let message_id = update
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let phase = update
+                .get("_meta")
+                .and_then(|m| m.get("jetbrains"))
+                .and_then(|j| j.get("air"))
+                .and_then(|a| a.get("phase"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            ParsedSessionUpdate::AgentMessageChunk {
+                text,
+                message_id,
+                phase,
+            }
+        }
+        "tool_call" => {
+            let tool_call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let title = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("Tool call")
+                .to_string();
+            let kind = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = update
+                .get("status")
+                .and_then(|v| serde_json::from_value::<ToolCallStatus>(v.clone()).ok())
+                .unwrap_or(ToolCallStatus::Pending);
+            let locations = update
+                .get("locations")
+                .and_then(|v| serde_json::from_value::<Vec<ToolCallLocation>>(v.clone()).ok())
+                .unwrap_or_default();
+            let content = parse_tool_call_content_vec(update.get("content"));
+            let raw_input = update.get("rawInput").cloned();
+            let raw_output = update.get("rawOutput").cloned();
+            ParsedSessionUpdate::ToolCall {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+                content,
+                raw_input,
+                raw_output,
+            }
+        }
+        "tool_call_update" => {
+            let tool_call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let kind = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = update
+                .get("status")
+                .and_then(|v| serde_json::from_value::<ToolCallStatus>(v.clone()).ok());
+            let locations = update
+                .get("locations")
+                .and_then(|v| serde_json::from_value::<Vec<ToolCallLocation>>(v.clone()).ok());
+            let content = update
+                .get("content")
+                .map(|v| parse_tool_call_content_vec(Some(v)));
+            let raw_input = update.get("rawInput").cloned();
+            let raw_output = update.get("rawOutput").cloned();
+
+            let meta = update.get("_meta");
+            let delta_meta = meta.and_then(|m| {
+                m.get("terminal_output_delta")
+                    .or_else(|| m.get("terminal_output"))
+            });
+            let exit_meta = meta.and_then(|m| m.get("terminal_exit"));
+
+            let terminal_meta_id = delta_meta
+                .and_then(|d| d.get("terminal_id").or_else(|| d.get("terminalId")))
+                .or_else(|| {
+                    exit_meta.and_then(|e| e.get("terminal_id").or_else(|| e.get("terminalId")))
+                })
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let terminal_output_delta = delta_meta
+                .and_then(|d| d.get("data").or_else(|| d.get("output")))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let terminal_exit_code = exit_meta
+                .and_then(|e| e.get("exit_code").or_else(|| e.get("exitCode")))
+                .and_then(Value::as_i64)
+                .map(|c| c as i32);
+
+            ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+                content,
+                raw_input,
+                raw_output,
+                terminal_meta_id,
+                terminal_output_delta,
+                terminal_exit_code,
+            }
+        }
+        "plan" => {
+            let entries = update
+                .get("entries")
+                .and_then(|v| serde_json::from_value::<Vec<PlanEntry>>(v.clone()).ok())
+                .unwrap_or_default();
+            ParsedSessionUpdate::Plan { entries }
+        }
+        "config_option_update" => {
+            let config_options = update
+                .get("configOptions")
+                .and_then(|v| serde_json::from_value::<Vec<ConfigOption>>(v.clone()).ok())
+                .unwrap_or_default();
+            ParsedSessionUpdate::ConfigOptionUpdate { config_options }
+        }
+        "current_mode_update" => {
+            let current_mode_id = update
+                .get("currentModeId")
+                .or_else(|| update.get("modeId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            ParsedSessionUpdate::CurrentModeUpdate { current_mode_id }
+        }
+        "goal_updated" | "goal_update" => ParsedSessionUpdate::GoalUpdate {
+            goal: parse_goal_snapshot(update),
+        },
+        "subagent_spawned" => ParsedSessionUpdate::SubagentActivity {
+            subagent_id: update
+                .get("subagent_id")
+                .or_else(|| update.get("subagentId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            description: update
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            is_active: true,
+            status: None,
+            tokens_used: None,
+        },
+        "subagent_finished" => ParsedSessionUpdate::SubagentActivity {
+            subagent_id: update
+                .get("subagent_id")
+                .or_else(|| update.get("subagentId"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            description: update
+                .get("description")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            is_active: false,
+            status: update
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            tokens_used: update
+                .get("tokens_used")
+                .or_else(|| update.get("tokensUsed"))
+                .and_then(Value::as_u64),
+        },
+        "turn_completed" => {
+            let prompt_id = update
+                .get("prompt_id")
+                .or_else(|| update.get("promptId"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let stop_reason = update
+                .get("stop_reason")
+                .or_else(|| update.get("stopReason"))
+                .and_then(|v| serde_json::from_value::<StopReason>(v.clone()).ok())
+                .unwrap_or(StopReason::Unknown);
+            let elapsed_ms = update
+                .get("elapsed_ms")
+                .or_else(|| update.get("elapsedMs"))
+                .and_then(Value::as_u64);
+            let usage = update
+                .get("usage")
+                .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok());
+            ParsedSessionUpdate::TurnCompleted {
+                prompt_id,
+                stop_reason,
+                elapsed_ms,
+                usage,
+            }
+        }
+        other => ParsedSessionUpdate::Unknown {
+            update_type: other.to_string(),
+            raw: update.clone(),
+        },
+    }
+}
+
+fn extract_chunk_text(update: &Value) -> String {
+    if let Some(content) = update.get("content") {
+        if let Some(text) = content.get("text").and_then(Value::as_str) {
+            return text.to_string();
+        }
+        if let Some(s) = content.as_str() {
+            return s.to_string();
+        }
+    }
+    update
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn parse_tool_call_content_vec(val: Option<&Value>) -> Vec<ToolCallContent> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| serde_json::from_value::<ToolCallContent>(item.clone()).ok())
+        .collect()
+}
+
+/// Normalizes Grok Build's `_x.ai/ask_user_question` params into a standard [`ElicitationRequest`]
+/// plus ordered question keys for encoding answers back into Grok's wire format.
+pub fn normalize_grok_ask_user_question(
+    params: &GrokAskUserQuestionParams,
+) -> (ElicitationRequest, Vec<String>) {
+    let mut properties = serde_json::Map::new();
+    let mut question_keys = Vec::new();
+
+    for raw_q in &params.questions {
+        let Some(obj) = raw_q.as_object() else {
+            continue;
+        };
+        let Some(question_text) = obj
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let header = obj
+            .get("header")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let multi_select = obj
+            .get("multiSelect")
+            .or_else(|| obj.get("multi_select"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut one_of = Vec::new();
+        if let Some(options) = obj.get("options").and_then(Value::as_array) {
+            for raw_opt in options {
+                if let Some(label) = raw_opt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    one_of.push(serde_json::json!({ "const": label, "title": label }));
+                } else if let Some(opt_obj) = raw_opt.as_object() {
+                    let label = opt_obj
+                        .get("label")
+                        .or_else(|| opt_obj.get("value"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(label) = label {
+                        let mut item = serde_json::json!({ "const": label, "title": label });
+                        if let Some(desc) = opt_obj
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            item["description"] = Value::String(desc.to_string());
+                        }
+                        one_of.push(item);
+                    }
+                }
+            }
+        }
+
+        let mut prop = serde_json::Map::new();
+        prop.insert(
+            "title".to_string(),
+            Value::String(question_text.to_string()),
+        );
+        if let Some(h) = header {
+            prop.insert("description".to_string(), Value::String(h.to_string()));
+        }
+        if multi_select {
+            prop.insert("type".to_string(), Value::String("array".to_string()));
+            let mut items = serde_json::Map::new();
+            items.insert("type".to_string(), Value::String("string".to_string()));
+            if !one_of.is_empty() {
+                items.insert("oneOf".to_string(), Value::Array(one_of));
+            }
+            prop.insert("items".to_string(), Value::Object(items));
+        } else {
+            prop.insert("type".to_string(), Value::String("string".to_string()));
+            if !one_of.is_empty() {
+                prop.insert("oneOf".to_string(), Value::Array(one_of));
+            }
+        }
+
+        properties.insert(question_text.to_string(), Value::Object(prop));
+        question_keys.push(question_text.to_string());
+    }
+
+    let req = ElicitationRequest {
+        mode: "form".to_string(),
+        message: String::new(),
+        session_id: params.session_id.clone(),
+        tool_call_id: params.tool_call_id.clone(),
+        elicitation_id: params.tool_call_id.clone(),
+        requested_schema: Some(serde_json::json!({
+            "type": "object",
+            "properties": properties,
+        })),
+        url: None,
+        meta: Some(serde_json::json!({ "x.ai/ask_user_question": true })),
+    };
+    (req, question_keys)
+}
+
+/// Encodes a standard [`ElicitationResponse`] back into Grok Build's wire format.
+pub fn encode_grok_ask_user_response(
+    response: &ElicitationResponse,
+    question_keys: &[String],
+) -> GrokAskUserQuestionResult {
+    if response.action != "accept" {
+        return GrokAskUserQuestionResult {
+            outcome: "cancelled".to_string(),
+            answers: None,
+        };
+    }
+    let mut answers = BTreeMap::new();
+    if let Some(content) = &response.content {
+        for key in question_keys {
+            if let Some(val) = content.get(key) {
+                if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    answers.insert(key.clone(), s.to_string());
+                } else if let Some(arr) = val.as_array() {
+                    let joined: Vec<String> = arr
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect();
+                    if !joined.is_empty() {
+                        answers.insert(key.clone(), joined.join(", "));
+                    }
+                }
+            }
+        }
+    }
+    GrokAskUserQuestionResult {
+        outcome: "accepted".to_string(),
+        answers: Some(answers),
+    }
 }
 
 /// Single selectable choice inside a [`ConfigOption`].

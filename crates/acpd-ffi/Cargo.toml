@@ -1,6 +1,6 @@
 [package]
 name = "acpd-ffi"
-description = "C-ABI / Flutter FFI boundary over acpd-core for zero-IPC-hop Desktop embedding."
+description = "Dual-surface C-ABI / Flutter FFI boundary over acpd-core for zero-IPC-hop Desktop embedding."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,4 +12,6 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
 acpd-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true

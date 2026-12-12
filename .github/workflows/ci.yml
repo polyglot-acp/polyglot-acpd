@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,7 +37,6 @@ jobs:
           python - <<'PY'
           import json
           import pathlib
-          import sys
           import yaml
           from jsonschema import Draft202012Validator
 
@@ -52,7 +56,7 @@ jobs:
           for ndjson_path in sorted((root / "spec/fixtures").glob("*.ndjson")):
               lines = [l for l in ndjson_path.read_text(encoding="utf-8").splitlines() if l.strip()]
               assert lines, f"empty fixture: {ndjson_path}"
-              for idx, line in enumerate(lines, 1):
+              for line in lines:
                   frame = json.loads(line)
                   acp_validator.validate(frame)
               print(f"OK ndjson ({len(lines)} frames): {ndjson_path}")
@@ -72,7 +76,7 @@ jobs:
           PY
 
   rust-workspace:
-    name: Rust fmt, clippy, test
+    name: Rust fmt, clippy, test (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,9 +101,36 @@ jobs:
       - name: Dry-run polyglot-acpd --check
         run: cargo run -p acpd-daemon -- --check
 
+  rust-desktop-targets:
+    name: Rust clippy, test, FFI build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release acpd-ffi and acpd-daemon
+        run: cargo build --release -p acpd-ffi -p acpd-daemon
+
   dispatch-integration:
     name: Dispatch Org Integration
-    needs: [spec-validate, rust-workspace]
+    needs: [spec-validate, rust-workspace, rust-desktop-targets]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.POLYGLOT_APP_ID != ''
     uses: polyglot-acp/.github/.github/workflows/dispatch-integration.yml@main
     with:

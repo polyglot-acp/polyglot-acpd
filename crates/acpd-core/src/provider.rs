@@ -60,6 +60,15 @@ impl ProviderManifest {
         };
         options.iter().find(|opt| matcher.matches(opt))
     }
+
+    /// Returns `true` when `stderr_line` matches any declared unauthenticated stderr regex.
+    pub fn is_unauthenticated_stderr(&self, stderr_line: &str) -> bool {
+        self.auth
+            .unauthenticated_stderr_regexes
+            .iter()
+            .filter_map(|pat| regex::Regex::new(pat).ok())
+            .any(|re| re.is_match(stderr_line))
+    }
 }
 
 /// Process launch configuration for a provider CLI.

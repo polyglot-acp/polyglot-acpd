@@ -1,0 +1,534 @@
+//! Cross-platform UDS (`AF_UNIX` on Unix and Windows 10/11) and loopback WebSocket server
+//! exposing [`AcpdEngine`] over Polyglot Node/Hub Protocol v1.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use acpd_core::engine::AcpdEngine;
+use acpd_core::hub::Envelope;
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+
+/// Runs the Hub Protocol v1 session bridge for one connected peer over arbitrary framed channels.
+pub async fn serve_hub_peer(
+    engine: AcpdEngine,
+    mut inbound_rx: mpsc::Receiver<Envelope>,
+    outbound_tx: mpsc::Sender<String>,
+    heartbeat_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut engine_events = engine.subscribe_events();
+
+    // Immediately announce node.register and initial node.inventory on connect.
+    let reg = engine.build_node_register_envelope().await;
+    if send_envelope(&outbound_tx, &reg).await.is_err() {
+        return;
+    }
+    let inv = engine.build_node_inventory_envelope().await;
+    if send_envelope(&outbound_tx, &inv).await.is_err() {
+        return;
+    }
+
+    let mut heartbeat = tokio::time::interval(heartbeat_interval.max(Duration::from_secs(1)));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip immediate first tick since we just registered.
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_in = inbound_rx.recv() => {
+                match maybe_in {
+                    Some(env) => {
+                        let eng = engine.clone();
+                        tokio::spawn(async move {
+                            eng.handle_envelope(env).await;
+                        });
+                    }
+                    None => break,
+                }
+            }
+            event = engine_events.recv() => {
+                match event {
+                    Ok(env) => {
+                        if send_envelope(&outbound_tx, &env).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "UDS/WS peer lagged behind engine events");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                let hb = engine.build_node_heartbeat_envelope().await;
+                if send_envelope(&outbound_tx, &hb).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn send_envelope(tx: &mpsc::Sender<String>, env: &Envelope) -> Result<(), ()> {
+    let encoded = serde_json::to_string(env).map_err(|_| ())?;
+    tx.send(encoded).await.map_err(|_| ())
+}
+
+/// Runs a loopback WebSocket listener speaking Hub Protocol v1 JSON envelopes.
+pub async fn serve_ws(
+    listener: TcpListener,
+    engine: AcpdEngine,
+    heartbeat_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    info!(addr = %listener.local_addr()?, "Listening on loopback WebSocket (Node/Hub Protocol v1)");
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("Shutting down polyglot-acpd WebSocket listener");
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, peer_addr)) => {
+                        info!(peer = %peer_addr, "Accepted loopback WebSocket connection");
+                        let eng = engine.clone();
+                        let peer_shutdown = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            match tokio_tungstenite::accept_async(stream).await {
+                                Ok(ws_stream) => {
+                                    let (mut ws_sink, mut ws_read) = ws_stream.split();
+                                    let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
+                                    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+
+                                    let reader_task = tokio::spawn(async move {
+                                        while let Some(msg_res) = ws_read.next().await {
+                                            match msg_res {
+                                                Ok(Message::Text(text)) => {
+                                                    match serde_json::from_str::<Envelope>(&text) {
+                                                        Ok(env) => {
+                                                            if in_tx.send(env).await.is_err() {
+                                                                break;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            warn!(error = %err, "Invalid Hub envelope on WS");
+                                                        }
+                                                    }
+                                                }
+                                                Ok(Message::Close(_)) => break,
+                                                Ok(_) => {}
+                                                Err(err) => {
+                                                    debug!(error = %err, "WS read ended");
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                    let writer_task = tokio::spawn(async move {
+                                        while let Some(payload) = out_rx.recv().await {
+                                            if ws_sink.send(Message::Text(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let _ = ws_sink.close().await;
+                                    });
+
+                                    serve_hub_peer(eng, in_rx, out_tx, heartbeat_interval, peer_shutdown).await;
+                                    reader_task.abort();
+                                    writer_task.abort();
+                                }
+                                Err(err) => warn!(peer = %peer_addr, error = %err, "WS handshake failed"),
+                            }
+                        });
+                    }
+                    Err(err) => warn!(error = %err, "TCP accept failed"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cleans up an existing stale socket path and ensures its parent directory exists.
+fn prepare_uds_path(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+/// Runs a real `AF_UNIX` Unix Domain Socket server exchanging NDJSON Hub Protocol v1 envelopes.
+#[cfg(unix)]
+pub async fn serve_uds(
+    uds_path: PathBuf,
+    engine: AcpdEngine,
+    heartbeat_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    prepare_uds_path(&uds_path)?;
+    let listener = tokio::net::UnixListener::bind(&uds_path)?;
+    info!(path = %uds_path.display(), "Listening on AF_UNIX UDS (NDJSON Node/Hub Protocol v1)");
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!(path = %uds_path.display(), "Shutting down polyglot-acpd UDS listener");
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        info!(path = %uds_path.display(), "Accepted AF_UNIX UDS peer");
+                        let eng = engine.clone();
+                        let peer_shutdown = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let (read_half, mut write_half) = stream.into_split();
+                            let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
+                            let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+
+                            let reader_task = tokio::spawn(async move {
+                                let mut reader = BufReader::new(read_half);
+                                let mut line = String::new();
+                                loop {
+                                    line.clear();
+                                    match reader.read_line(&mut line).await {
+                                        Ok(0) => break,
+                                        Ok(_) => {
+                                            let trimmed = line.trim();
+                                            if trimmed.is_empty() {
+                                                continue;
+                                            }
+                                            match serde_json::from_str::<Envelope>(trimmed) {
+                                                Ok(env) => {
+                                                    if in_tx.send(env).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    warn!(error = %err, "Invalid NDJSON envelope on UDS");
+                                                }
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+
+                            let writer_task = tokio::spawn(async move {
+                                while let Some(mut line) = out_rx.recv().await {
+                                    line.push('\n');
+                                    if write_half.write_all(line.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    if write_half.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = write_half.shutdown().await;
+                            });
+
+                            serve_hub_peer(eng, in_rx, out_tx, heartbeat_interval, peer_shutdown).await;
+                            reader_task.abort();
+                            writer_task.abort();
+                        });
+                    }
+                    Err(err) => warn!(error = %err, "UDS accept failed"),
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&uds_path);
+    Ok(())
+}
+
+/// Runs a real WinSock2 `AF_UNIX` Unix Domain Socket server on Windows 10/11 exchanging NDJSON
+/// Hub Protocol v1 envelopes, wire-compatible with Go `net.Dial("unix", path)` on Windows.
+#[cfg(windows)]
+pub async fn serve_uds(
+    uds_path: PathBuf,
+    engine: AcpdEngine,
+    heartbeat_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::Shutdown;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    prepare_uds_path(&uds_path)?;
+    let listener = uds_windows::UnixListener::bind(&uds_path)?;
+    listener.set_nonblocking(true)?;
+    info!(
+        path = %uds_path.display(),
+        "Listening on Windows AF_UNIX UDS (NDJSON Node/Hub Protocol v1)"
+    );
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let accept_stop = Arc::clone(&stop_flag);
+    let (conn_tx, mut conn_rx) = mpsc::channel::<uds_windows::UnixStream>(16);
+
+    let accept_thread = std::thread::Builder::new()
+        .name("acpd-win-uds-accept".to_string())
+        .spawn(move || {
+            while !accept_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _addr)) => {
+                        let _ = stream.set_nonblocking(false);
+                        if conn_tx.blocking_send(stream).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(err) => {
+                        if !accept_stop.load(Ordering::Relaxed) {
+                            warn!(error = %err, "Windows AF_UNIX accept error");
+                        }
+                        break;
+                    }
+                }
+            }
+        })?;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!(path = %uds_path.display(), "Shutting down Windows AF_UNIX UDS listener");
+                    break;
+                }
+            }
+            maybe_stream = conn_rx.recv() => {
+                let Some(stream) = maybe_stream else { break; };
+                info!(path = %uds_path.display(), "Accepted Windows AF_UNIX UDS peer");
+                let eng = engine.clone();
+                let peer_shutdown = shutdown_rx.clone();
+
+                let Ok(read_stream) = stream.try_clone() else {
+                    warn!("Failed to clone Windows AF_UNIX stream");
+                    continue;
+                };
+                let mut write_stream = stream;
+                let close_handle = write_stream.try_clone().ok();
+
+                let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
+                let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+
+                let _ = std::thread::Builder::new()
+                    .name("acpd-win-uds-read".to_string())
+                    .spawn(move || {
+                        let mut reader = BufReader::new(read_stream);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    let trimmed = line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    match serde_json::from_str::<Envelope>(trimmed) {
+                                        Ok(env) => {
+                                            if in_tx.blocking_send(env).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, "Invalid NDJSON envelope on Windows UDS");
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+
+                let _ = std::thread::Builder::new()
+                    .name("acpd-win-uds-write".to_string())
+                    .spawn(move || {
+                        while let Some(mut line) = out_rx.blocking_recv() {
+                            line.push('\n');
+                            if write_stream.write_all(line.as_bytes()).is_err() {
+                                break;
+                            }
+                            if write_stream.flush().is_err() {
+                                break;
+                            }
+                        }
+                        let _ = write_stream.shutdown(Shutdown::Both);
+                    });
+
+                tokio::spawn(async move {
+                    serve_hub_peer(eng, in_rx, out_tx, heartbeat_interval, peer_shutdown).await;
+                    if let Some(h) = close_handle {
+                        let _ = h.shutdown(Shutdown::Both);
+                    }
+                });
+            }
+        }
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = accept_thread.join();
+    let _ = std::fs::remove_file(&uds_path);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acpd_core::engine::EngineConfig;
+    use acpd_core::now_rfc3339;
+    use acpd_core::provider::load_provider_manifest_str;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn uds_roundtrips_register_inventory_and_session_create() {
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "acpd-uds-test".to_string(),
+            node_name: "UDS Test Daemon".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let sock_dir = std::env::temp_dir().join(format!("acpd-uds-test-{}", std::process::id()));
+        let sock_path = sock_dir.join("test.sock");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let srv_path = sock_path.clone();
+        let srv_engine = engine.clone();
+        let server_handle = tokio::spawn(async move {
+            serve_uds(srv_path, srv_engine, Duration::from_secs(30), shutdown_rx)
+                .await
+                .expect("serve_uds");
+        });
+
+        // Wait briefly for socket binding.
+        for _ in 0..40 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(sock_path.exists(), "UDS socket file should exist");
+
+        // Connect as a real AF_UNIX peer on both Unix and Windows.
+        let path_for_client = sock_path.clone();
+        let result = tokio::task::spawn_blocking(move || -> (Envelope, Envelope, Envelope) {
+            use std::io::{BufRead, BufReader, Write};
+            #[cfg(windows)]
+            let mut stream =
+                uds_windows::UnixStream::connect(&path_for_client).expect("connect win uds");
+            #[cfg(unix)]
+            let mut stream = std::os::unix::net::UnixStream::connect(&path_for_client)
+                .expect("connect unix uds");
+
+            let read_clone = stream.try_clone().expect("clone");
+            let mut reader = BufReader::new(read_clone);
+
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read register");
+            let reg: Envelope = serde_json::from_str(line.trim()).expect("parse register");
+
+            line.clear();
+            reader.read_line(&mut line).expect("read inventory");
+            let inv: Envelope = serde_json::from_str(line.trim()).expect("parse inventory");
+
+            // Send session.create and verify correlated ack.
+            let create = Envelope::new(
+                "uds-create-1",
+                "session.create",
+                now_rfc3339(),
+                json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "UDS Session" }),
+            );
+            let encoded = format!("{}\n", serde_json::to_string(&create).unwrap());
+            stream.write_all(encoded.as_bytes()).expect("write create");
+            stream.flush().expect("flush");
+
+            line.clear();
+            reader.read_line(&mut line).expect("read ack");
+            let ack: Envelope = serde_json::from_str(line.trim()).expect("parse ack");
+            (reg, inv, ack)
+        })
+        .await
+        .expect("client task");
+
+        assert_eq!(result.0.message_type, "node.register");
+        assert_eq!(result.0.payload["nodeId"], "acpd-uds-test");
+        assert_eq!(result.0.payload["kind"], "acpd_daemon");
+        assert_eq!(result.1.message_type, "node.inventory");
+        assert_eq!(result.2.message_type, "ack");
+        assert_eq!(result.2.correlation_id.as_deref(), Some("uds-create-1"));
+        assert_eq!(result.2.payload["session"]["title"], "UDS Session");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_fallback_roundtrips_register_and_session_create() {
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "acpd-ws-test".to_string(),
+            node_name: "WS Test Daemon".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let srv_engine = engine.clone();
+        let server_handle = tokio::spawn(async move {
+            serve_ws(listener, srv_engine, Duration::from_secs(30), shutdown_rx)
+                .await
+                .expect("serve_ws");
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect ws");
+
+        let first = ws.next().await.unwrap().unwrap();
+        let reg: Envelope = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(reg.message_type, "node.register");
+        assert_eq!(reg.payload["nodeId"], "acpd-ws-test");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
+    }
+}

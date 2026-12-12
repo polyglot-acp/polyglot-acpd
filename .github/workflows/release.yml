@@ -1,0 +1,217 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0-pre.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, clippy, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+  build-windows:
+    name: Build Windows x64 (acpd-ffi + acpd-daemon)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release artifacts
+        shell: pwsh
+        run: |
+          cargo build --release -p acpd-ffi -p acpd-daemon
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force target/release/acpd_ffi.dll dist/acpd_ffi-windows-x64.dll
+          Copy-Item -Force target/release/polyglot-acpd.exe dist/polyglot-acpd-windows-x64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acpd-windows-x64
+          path: dist/*
+
+  build-macos:
+    name: Build macOS Universal FFI + arm64/x64 daemon
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build arm64 and x86_64 release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin -p acpd-ffi -p acpd-daemon
+          cargo build --release --target x86_64-apple-darwin -p acpd-ffi -p acpd-daemon
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/libacpd_ffi.dylib \
+            target/x86_64-apple-darwin/release/libacpd_ffi.dylib \
+            -output dist/libacpd_ffi-macos-universal.dylib
+          install_name_tool -id "@rpath/libacpd_ffi.dylib" dist/libacpd_ffi-macos-universal.dylib
+          cp -f target/aarch64-apple-darwin/release/polyglot-acpd dist/polyglot-acpd-macos-arm64
+          cp -f target/x86_64-apple-darwin/release/polyglot-acpd dist/polyglot-acpd-macos-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acpd-macos
+          path: dist/*
+
+  build-linux:
+    name: Build Linux x64 (acpd-ffi + acpd-daemon)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p acpd-ffi -p acpd-daemon
+          mkdir -p dist
+          cp -f target/release/libacpd_ffi.so dist/libacpd_ffi-linux-x64.so
+          cp -f target/release/polyglot-acpd dist/polyglot-acpd-linux-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acpd-linux-x64
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and client acpd-ffi.lock.json
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum * > SHA256SUMS.txt
+          )
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+
+          assets_dir = pathlib.Path("release-assets")
+          tag = os.environ["TAG_NAME"]
+          commit = os.environ["COMMIT_SHA"]
+
+          def sha256(name: str) -> str:
+              return hashlib.sha256((assets_dir / name).read_bytes()).hexdigest()
+
+          lock = {
+              "schemaVersion": 1,
+              "repo": "polyglot-acp/polyglot-acpd",
+              "version": tag,
+              "commit": commit,
+              "assets": {
+                  "windows-x64": {
+                      "filename": "acpd_ffi-windows-x64.dll",
+                      "stagePath": "app/windows/acpd/acpd_ffi.dll",
+                      "sha256": sha256("acpd_ffi-windows-x64.dll"),
+                  },
+                  "macos-universal": {
+                      "filename": "libacpd_ffi-macos-universal.dylib",
+                      "stagePath": "app/macos/acpd/libacpd_ffi.dylib",
+                      "sha256": sha256("libacpd_ffi-macos-universal.dylib"),
+                  },
+                  "linux-x64": {
+                      "filename": "libacpd_ffi-linux-x64.so",
+                      "stagePath": "app/linux/acpd/libacpd_ffi.so",
+                      "sha256": sha256("libacpd_ffi-linux-x64.so"),
+                  },
+              },
+          }
+          (assets_dir / "acpd-ffi.lock.json").write_text(
+              json.dumps(lock, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          IS_PRERELEASE=""
+          if [[ "$TAG_NAME" == *-* ]]; then
+            IS_PRERELEASE="--prerelease"
+          fi
+          cat > release_notes.md <<EOF
+          ## polyglot-acpd ${TAG_NAME}
+
+          Prebuilt Rust ACP runtime artifacts (\`acpd-ffi\` shared libraries + \`polyglot-acpd\` standalone UDS/WS daemon binaries).
+
+          ### Updating \`polyglot-client\`
+          Download \`acpd-ffi.lock.json\` from this release and commit it to the root of \`polyglot-client\` to pin CI and desktop releases to \`${TAG_NAME}\`.
+          EOF
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "polyglot-acpd ${TAG_NAME}" \
+              --notes-file release_notes.md \
+              $IS_PRERELEASE
+          fi

@@ -4,10 +4,10 @@
 
 ```mermaid
 flowchart TB
-    FFI["polyglot-client Desktop\n(Direct FFI — 0 IPC hop)"]
-    HUB["polyglot-server (Go)\n(Local UDS / WS)"]
-    TOP["Top Contract: Polyglot Node/Hub Protocol v1"]
-    CORE["crates/acpd-core (Rust)\nACP Client · Provider Adapters · Session Reducer · 3-Tier Resume · SQLite WAL"]
+    FFI["polyglot-client Desktop\n(Direct FFI — 0 IPC hop · Owns local polyglot.db)"]
+    HUB["polyglot-server (Go)\n(Local UDS / WS · Owns pluggable Store: None / SQLite / Postgres)"]
+    TOP["Top Contract: Polyglot Node/Hub Protocol v1\n(Normalized snapshots, 16 ms deltas, approvals, hydrate, queue, sync seq)"]
+    CORE["crates/acpd-core (Rust — Pure Stateless-Disk Compute Runtime)\nACP Client · Provider YAML · Session Reducer · 3-Tier Resume · In-Memory Sync Ring"]
     BOT["Bottom Contract: Raw ACP + Extensions + spec/providers/*.yaml"]
     AGENTS["agy acp · codex-acp · grok · Custom ACP"]
 
@@ -18,16 +18,25 @@ flowchart TB
     BOT <--> AGENTS
 ```
 
-### Bottom Contract (Raw ACP + Provider Presets)
-- Only `acpd-core` speaks raw ACP (`stdin`/`stdout` NDJSON JSON-RPC 2.0) to coding agent CLIs.
-- Declarative launch profiles, fallback paths, config-slot mappings (`model`, `thought_level`, `speed`, `mode`, `collaboration_mode`), extension RPC names (`_session/goal`, `_codex/session/goal_control`, steer, question prompts), and auth stderr regexes live in `spec/providers/*.yaml`.
+### Core Architectural Principle: Compute vs. Storage Separation
+- **`acpd-core` is a pure, stateless-disk ACP compute and protocol runtime.** It intentionally holds **no database dependency** (no SQLite / `rusqlite`) and **zero desktop-shell concepts** (no browser, computer-use, pet, local shell highlighter, or file editor logic).
+- **Persistence belongs to the Control Plane / Host:**
+  - **Desktop standalone / C2C Host (`polyglot-client`):** Keeps authoritative local storage in `polyglot.db` (SQLite + FTS5) and hydrates cold sessions into `acpd-core` via `session.hydrate`.
+  - **Self-hosted Server & Cloud (`polyglot-server` / Cloud Control Plane):** Pure C2C relay runs database-free (pairing credentials only); headless server hosting and future cloud deployments back `polyglot-server` behind a pluggable `Store` interface (pure-Go SQLite `modernc.org/sqlite` for single-node self-hosting, PostgreSQL / cloud DB for multi-node cloud scaling).
+- Because `acpd-core` never owns disk databases, `acpd-daemon` workers can be restarted, replaced, or scaled horizontally in cloud deployments, and `acpd-ffi` binaries stay compact without bundling C `libsqlite3`.
 
-### Top Contract (Polyglot Node/Hub Protocol v1)
-- Normalized, delta-only interface shared by `acpd-ffi` (Desktop) and `acpd-daemon` (Server).
-- Emits 16 ms coalesced transcript deltas, structured tool/diff updates, single-winner permission requests, project/worktree inventories, and prompt-queue events so neither `polyglot-server` (Go) nor remote clients (Web / Phone) ever deal with raw ACP quirks.
+### Bottom Contract (Raw ACP + External Provider Layer)
+- Only `acpd-core` speaks raw ACP (`stdin`/`stdout` NDJSON JSON-RPC 2.0) to coding agent CLIs.
+- Declarative launch profiles, fallback paths, config-slot mappings (`model`, `thought_level`, `speed`, `mode`, `collaboration_mode`), extension RPC names (`_session/goal`, `_codex/session/goal_control`, steer, question prompts), and auth stderr regexes live in external `spec/providers/*.yaml` manifests (plus runtime `providers.upsert` / `providers.remove` overrides for custom profiles or API keys).
+- Standard ACP inputs (`mcpServers`, `systemPrompt`, `envOverrides`, multimodal `ContentBlock[]`) pass transparently through `acpd-core` without coupling core logic to host-specific MCP servers or UI plugins.
+
+### Top Contract (Polyglot Node/Hub Protocol v1 + Application-Layer Sync)
+- Normalized, delta-only interface shared identically by `acpd-ffi` (Desktop) and `acpd-daemon` (Server).
+- Emits 16 ms coalesced transcript deltas, structured tool/diff updates, single-winner permission/elicitation requests, prompt-queue updates, and provider-affinity updates so neither `polyglot-server` (Go) nor clients (Desktop / Web / Phone) ever deal with raw ACP quirks.
+- **Application-Layer Sync Protocol:** Enforces per-session monotonic `seq`, in-memory bounded `DeltaRingBuffer` (`fromSeq` catch-up replay / `up_to_date` / snapshot fallback), and `IdempotencyWindow` (`clientMessageId` dedup) cleanly above raw ACP.
 
 ## Scaling & Systems Targets
-- **Low deterministic RAM:** Immediately release large tool-output/diff buffers on `Drop`; keep idle RSS minimal across dozens of warm sessions.
+- **Zero-DB, low deterministic RAM:** Immediately release large tool-output/diff buffers on `Drop`; zero SQLite file-lock contention or duplicate database files.
 - **Zero-GC burst handling:** Bounded `tokio` channels + streaming NDJSON parsing so multi-MB tool outputs never stall approvals or heartbeats.
-- **Process-tree hygiene:** Windows Job Objects and Unix process groups guarantee zero orphan agent subprocesses on exit or disconnect.
-- **SQLite WAL + FTS5:** Single-writer batched `O(Δ)` transaction actor to eliminate `SQLITE_BUSY` contention.
+- **Process-tree hygiene:** Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and Unix process groups (`setpgid`/`killpg`) plus `--exit-on-stdin-eof` watchdog guarantee zero orphan agent subprocesses on exit or crash.
+- **Cold resume without DB coupling:** Callers pass saved `providerAffinities`, `initialSeq`, and optional `handoffSummary` via `session.hydrate`; `acpd-core` executes the 3-tier cold resume (`session/resume` → `session/load` with replay dedup → `session/new` + handoff) and reports updated affinities back to the caller for persistence.
