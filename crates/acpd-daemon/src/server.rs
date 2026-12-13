@@ -9,7 +9,9 @@ use acpd_core::hub::Envelope;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, warn};
 
 /// Runs the Hub Protocol v1 session bridge for one connected peer over arbitrary framed channels.
@@ -159,6 +161,153 @@ pub async fn serve_ws(
             }
         }
     }
+    Ok(())
+}
+
+/// Connects outbound to a remote `polyglot-server` Hub WebSocket endpoint (`/v1/ws`) using an
+/// optional Bearer token (`pgw_*` ephemeral worker token or `pgt_*` headless node device token).
+/// Automatically reconnects with exponential backoff on transient drops and exits cleanly on
+/// shutdown or HTTP 401/403 rejection (e.g. revoked or expired ephemeral worker token).
+pub async fn connect_outbound_ws(
+    hub_ws_url: String,
+    bearer_token: Option<String>,
+    engine: AcpdEngine,
+    heartbeat_interval: Duration,
+    max_backoff: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let initial_backoff = Duration::from_millis(500);
+    let cap_backoff = max_backoff.max(initial_backoff);
+    let mut backoff = initial_backoff;
+
+    info!(
+        url = %hub_ws_url,
+        has_token = bearer_token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+        "Starting outbound worker WebSocket loop (Node/Hub Protocol v1)"
+    );
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut req = hub_ws_url.as_str().into_client_request().map_err(|err| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+        })?;
+
+        if let Some(ref token) = bearer_token {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                let header_val =
+                    HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|err| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+                    })?;
+                req.headers_mut().insert(AUTHORIZATION, header_val);
+            }
+        }
+
+        let connect_outcome = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio_tungstenite::connect_async(req) => res,
+        };
+
+        match connect_outcome {
+            Ok((ws_stream, _resp)) => {
+                info!(url = %hub_ws_url, "Connected outbound worker to Hub WebSocket");
+                backoff = initial_backoff;
+
+                let (mut ws_sink, mut ws_read) = ws_stream.split();
+                let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
+                let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+
+                let reader_task = tokio::spawn(async move {
+                    while let Some(msg_res) = ws_read.next().await {
+                        match msg_res {
+                            Ok(Message::Text(text)) => {
+                                match serde_json::from_str::<Envelope>(&text) {
+                                    Ok(env) => {
+                                        if in_tx.send(env).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "Invalid Hub envelope on outbound WS");
+                                    }
+                                }
+                            }
+                            Ok(Message::Close(_)) => break,
+                            Ok(_) => {}
+                            Err(err) => {
+                                debug!(error = %err, "Outbound WS read ended");
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let writer_task = tokio::spawn(async move {
+                    while let Some(payload) = out_rx.recv().await {
+                        if ws_sink.send(Message::Text(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = ws_sink.close().await;
+                });
+
+                serve_hub_peer(
+                    engine.clone(),
+                    in_rx,
+                    out_tx,
+                    heartbeat_interval,
+                    shutdown_rx.clone(),
+                )
+                .await;
+
+                reader_task.abort();
+                writer_task.abort();
+
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                warn!(url = %hub_ws_url, backoff_ms = backoff.as_millis() as u64, "Outbound Hub connection closed; reconnecting");
+            }
+            Err(WsError::Http(resp))
+                if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+            {
+                warn!(
+                    url = %hub_ws_url,
+                    status = resp.status().as_u16(),
+                    "Hub rejected worker authentication (revoked or expired token); exiting cleanly"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(
+                    url = %hub_ws_url,
+                    error = %err,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "Outbound Hub WebSocket connect failed; retrying"
+                );
+            }
+        }
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(cap_backoff);
+    }
+
+    info!("Outbound worker WebSocket loop stopped");
     Ok(())
 }
 
@@ -530,5 +679,119 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn outbound_worker_connects_with_bearer_header_and_exchanges_envelopes() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "worker-outbound-1".to_string(),
+            node_name: "Outbound Worker".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_handle = tokio::spawn(connect_outbound_ws(
+            format!("ws://{addr}/v1/ws"),
+            Some("pgw_test_ephemeral_token".to_string()),
+            engine.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            shutdown_rx,
+        ));
+
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept");
+
+        let captured_auth = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let auth_clone = std::sync::Arc::clone(&captured_auth);
+        let mut ws =
+            tokio_tungstenite::accept_hdr_async(tcp, move |req: &Request, resp: Response| {
+                let auth_val = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                *auth_clone.lock().unwrap() = auth_val;
+                Ok(resp)
+            })
+            .await
+            .expect("accept ws");
+
+        assert_eq!(
+            captured_auth.lock().unwrap().as_deref(),
+            Some("Bearer pgw_test_ephemeral_token")
+        );
+
+        let reg_msg = ws.next().await.unwrap().unwrap();
+        let reg: Envelope = serde_json::from_str(reg_msg.to_text().unwrap()).unwrap();
+        assert_eq!(reg.message_type, "node.register");
+        assert_eq!(reg.payload["nodeId"], "worker-outbound-1");
+
+        let inv_msg = ws.next().await.unwrap().unwrap();
+        let inv: Envelope = serde_json::from_str(inv_msg.to_text().unwrap()).unwrap();
+        assert_eq!(inv.message_type, "node.inventory");
+
+        let _ = shutdown_tx.send(true);
+        let res = tokio::time::timeout(Duration::from_secs(3), worker_handle)
+            .await
+            .expect("worker stop timeout")
+            .expect("worker join");
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn outbound_worker_stops_cleanly_on_401_unauthorized() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "worker-unauth".to_string(),
+            node_name: "Unauth Worker".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let hub_stub = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tcp.read(&mut buf).await;
+            let _ = tcp
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_outbound_ws(
+                format!("ws://{addr}/v1/ws"),
+                Some("pgw_revoked".to_string()),
+                engine,
+                Duration::from_secs(30),
+                Duration::from_secs(1),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("401 should exit immediately without hanging");
+        assert!(res.is_ok());
+        let _ = hub_stub.await;
     }
 }

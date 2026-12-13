@@ -2400,11 +2400,10 @@ impl AcpdEngine {
             return;
         };
         let cwd = req.working_directory.unwrap_or_default();
-        let empty_env = BTreeMap::new();
         let connected = match self
             .inner
             .transport_factory
-            .connect(&manifest, &cwd, &empty_env)
+            .connect(&manifest, &cwd, &req.env_overrides)
             .await
         {
             Ok(c) => c,
@@ -2504,11 +2503,10 @@ impl AcpdEngine {
             return;
         };
         let cwd = req.working_directory.unwrap_or_default();
-        let empty_env = BTreeMap::new();
         let connected = match self
             .inner
             .transport_factory
-            .connect(&manifest, &cwd, &empty_env)
+            .connect(&manifest, &cwd, &req.env_overrides)
             .await
         {
             Ok(c) => c,
@@ -2553,11 +2551,10 @@ impl AcpdEngine {
             return;
         };
         let cwd = req.working_directory.unwrap_or_default();
-        let empty_env = BTreeMap::new();
         let connected = match self
             .inner
             .transport_factory
-            .connect(&manifest, &cwd, &empty_env)
+            .connect(&manifest, &cwd, &req.env_overrides)
             .await
         {
             Ok(c) => c,
@@ -4547,5 +4544,166 @@ launch:
         .await
         .expect("final snapshot");
         assert_eq!(final_snap.payload["header"]["title"], "Auto Title from agy");
+    }
+
+    #[tokio::test]
+    async fn provider_auth_logout_and_query_forward_env_overrides() {
+        struct RecordingEnvFactory {
+            recorded: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        }
+
+        impl AgentTransportFactory for RecordingEnvFactory {
+            fn connect<'a>(
+                &'a self,
+                _manifest: &'a ProviderManifest,
+                _working_dir: &'a str,
+                env_overrides: &'a BTreeMap<String, String>,
+            ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+                let recorded = Arc::clone(&self.recorded);
+                let snapshot = env_overrides.clone();
+                Box::pin(async move {
+                    recorded.lock().await.push(snapshot);
+                    let (client_read, mut server_write) = tokio::io::duplex(8192);
+                    let (server_read, client_write) = tokio::io::duplex(8192);
+
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(server_read);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    line.clear();
+                                    continue;
+                                }
+                            };
+                            line.clear();
+                            let resp = match frame.method.as_deref() {
+                                Some("initialize") => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": { "auth": { "logout": true } },
+                                        "agentInfo": { "name": "MockEnvAgent", "version": "1.0.0" }
+                                    }
+                                }),
+                                Some("authenticate") | Some("logout") => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {}
+                                }),
+                                Some("_test/ping") => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "pong": true }
+                                }),
+                                _ => continue,
+                            };
+                            if server_write
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+
+                    let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                    Ok(ConnectedTransport {
+                        peer,
+                        events,
+                        stderr: None,
+                        child: None,
+                    })
+                })
+            }
+        }
+
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let engine = AcpdEngine::with_transport_factory(
+            EngineConfig {
+                node_id: "node-env-test".to_string(),
+                node_name: "Env Test".to_string(),
+                manifests: vec![manifest],
+                ..Default::default()
+            },
+            Arc::new(RecordingEnvFactory {
+                recorded: Arc::clone(&recorded),
+            }),
+        )
+        .await
+        .expect("engine");
+
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .handle_envelope(Envelope::new(
+                "auth-1",
+                "provider.auth",
+                now_rfc3339(),
+                json!({
+                    "providerId": "agy",
+                    "methodId": "api_key",
+                    "envOverrides": { "GEMINI_API_KEY": "secret-auth" }
+                }),
+            ))
+            .await;
+        engine
+            .handle_envelope(Envelope::new(
+                "logout-1",
+                "provider.logout",
+                now_rfc3339(),
+                json!({
+                    "providerId": "agy",
+                    "envOverrides": { "HOME": "/tmp/user-isolated-home" }
+                }),
+            ))
+            .await;
+        engine
+            .handle_envelope(Envelope::new(
+                "query-1",
+                "provider.query",
+                now_rfc3339(),
+                json!({
+                    "providerId": "agy",
+                    "extensionMethods": ["_test/ping"],
+                    "envOverrides": { "X_CUSTOM_TOKEN": "secret-query" }
+                }),
+            ))
+            .await;
+
+        let mut acks = BTreeMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while acks.len() < 3 && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                if ev.message_type == "ack" {
+                    if let Some(cid) = ev.correlation_id {
+                        acks.insert(cid, ev.payload);
+                    }
+                }
+            }
+        }
+        assert!(acks.contains_key("auth-1"));
+        assert!(acks.contains_key("logout-1"));
+        assert!(acks.contains_key("query-1"));
+
+        let seen = recorded.lock().await.clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[0].get("GEMINI_API_KEY").map(String::as_str),
+            Some("secret-auth")
+        );
+        assert_eq!(
+            seen[1].get("HOME").map(String::as_str),
+            Some("/tmp/user-isolated-home")
+        );
+        assert_eq!(
+            seen[2].get("X_CUSTOM_TOKEN").map(String::as_str),
+            Some("secret-query")
+        );
     }
 }

@@ -34,6 +34,28 @@ struct DaemonArgs {
     #[arg(long, default_value_t = false)]
     also_listen_ws: bool,
 
+    /// Outbound worker mode: dial a remote `polyglot-server` Hub WebSocket URL (`/v1/ws`) instead
+    /// of listening locally. Falls back to `POLYGLOT_HUB_WS_URL` when omitted.
+    #[arg(long)]
+    connect_ws: Option<String>,
+
+    /// Path to a mode-0600 file containing the Bearer token for `--connect-ws` (keeps secrets off
+    /// process argv). Takes precedence over `--token` and `--worker-token-env`.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+
+    /// Optional direct Bearer token for `--connect-ws` (prefer `--token-file` or env in production).
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Environment variable name holding the Bearer token for `--connect-ws`.
+    #[arg(long, default_value = "POLYGLOT_WORKER_TOKEN")]
+    worker_token_env: String,
+
+    /// Maximum reconnect backoff in seconds for `--connect-ws` mode.
+    #[arg(long, default_value_t = 30)]
+    reconnect_max_secs: u64,
+
     /// Directory containing declarative provider manifests (`*.yaml`).
     #[arg(long, default_value = "spec/providers")]
     providers_dir: PathBuf,
@@ -191,26 +213,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let heartbeat = Duration::from_secs(args.heartbeat_secs.max(1));
 
-    match (&args.listen_uds, args.also_listen_ws) {
-        (Some(uds_path), false) => {
-            server::serve_uds(uds_path.clone(), engine.clone(), heartbeat, shutdown_rx).await?;
-        }
-        (Some(uds_path), true) => {
-            let listener = TcpListener::bind(args.listen_ws).await?;
-            let ws_task =
-                server::serve_ws(listener, engine.clone(), heartbeat, shutdown_rx.clone());
-            let uds_task =
-                server::serve_uds(uds_path.clone(), engine.clone(), heartbeat, shutdown_rx);
-            tokio::try_join!(uds_task, ws_task)?;
-        }
-        (None, _) => {
-            let listener = TcpListener::bind(args.listen_ws).await?;
-            server::serve_ws(listener, engine.clone(), heartbeat, shutdown_rx).await?;
+    let connect_ws_url = args
+        .connect_ws
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("POLYGLOT_HUB_WS_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
+
+    if let Some(hub_ws_url) = connect_ws_url {
+        let bearer_token = resolve_worker_token(&args)?;
+        server::connect_outbound_ws(
+            hub_ws_url,
+            bearer_token,
+            engine.clone(),
+            heartbeat,
+            Duration::from_secs(args.reconnect_max_secs.max(1)),
+            shutdown_rx,
+        )
+        .await?;
+    } else {
+        match (&args.listen_uds, args.also_listen_ws) {
+            (Some(uds_path), false) => {
+                server::serve_uds(uds_path.clone(), engine.clone(), heartbeat, shutdown_rx).await?;
+            }
+            (Some(uds_path), true) => {
+                let listener = TcpListener::bind(args.listen_ws).await?;
+                let ws_task =
+                    server::serve_ws(listener, engine.clone(), heartbeat, shutdown_rx.clone());
+                let uds_task =
+                    server::serve_uds(uds_path.clone(), engine.clone(), heartbeat, shutdown_rx);
+                tokio::try_join!(uds_task, ws_task)?;
+            }
+            (None, _) => {
+                let listener = TcpListener::bind(args.listen_ws).await?;
+                server::serve_ws(listener, engine.clone(), heartbeat, shutdown_rx).await?;
+            }
         }
     }
 
     engine.shutdown().await;
     Ok(())
+}
+
+fn resolve_worker_token(args: &DaemonArgs) -> std::io::Result<Option<String>> {
+    if let Some(ref path) = args.token_file {
+        let raw = std::fs::read_to_string(path)?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if let Some(ref direct) = args.token {
+        let trimmed = direct.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if !args.worker_token_env.trim().is_empty() {
+        if let Ok(val) = std::env::var(args.worker_token_env.trim()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
