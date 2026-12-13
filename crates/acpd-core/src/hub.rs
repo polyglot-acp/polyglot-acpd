@@ -1164,6 +1164,8 @@ pub struct ProviderAuthRequest {
     pub meta: Option<Value>,
     #[serde(default)]
     pub logout_first: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 /// `provider.auth.cancel` request payload (aborts an in-flight `provider.auth`).
@@ -1180,6 +1182,8 @@ pub struct ProviderLogoutRequest {
     pub provider_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 /// `provider.query` request payload (runs a short-lived ACP provider query such as
@@ -1199,6 +1203,8 @@ pub struct ProviderQueryRequest {
     /// Optional one-shot prompt text executed inside a temporary session (`session/new` + `session/prompt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 /// `session.config.set` request payload.
