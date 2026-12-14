@@ -24,9 +24,9 @@ use uuid::Uuid;
 
 use crate::acp::{
     encode_grok_ask_user_response, error_codes, normalize_grok_ask_user_question,
-    parse_session_update, ContentBlock, ElicitationRequest, ElicitationResponse,
-    GrokAskUserQuestionParams, InitializeResult, JsonRpcError, PermissionOption, PermissionRequest,
-    SessionUpdateNotification,
+    parse_session_update, AvailableCommand, ConfigOption, ContentBlock, ElicitationRequest,
+    ElicitationResponse, GrokAskUserQuestionParams, InitializeResult, JsonRpcError,
+    PermissionOption, PermissionRequest, SessionUpdateNotification,
 };
 use crate::client::AcpClient;
 use crate::coalescer::DeltaCoalescer;
@@ -252,6 +252,9 @@ struct ManagedSession {
     system_prompt: Option<Value>,
     env_overrides: BTreeMap<String, String>,
     bypass_permissions: bool,
+    preferred_model_id: Option<String>,
+    preferred_thought_level: Option<String>,
+    preferred_mode_id: Option<String>,
     queued_prompts: VecDeque<QueuedPrompt>,
     is_queue_paused: bool,
     queue_pause_reason: Option<String>,
@@ -281,6 +284,9 @@ impl ManagedSession {
             system_prompt,
             env_overrides,
             bypass_permissions,
+            preferred_model_id: None,
+            preferred_thought_level: None,
+            preferred_mode_id: None,
             queued_prompts: VecDeque::new(),
             is_queue_paused: false,
             queue_pause_reason: None,
@@ -319,6 +325,7 @@ struct EngineInner {
     started_at: Instant,
     manifests: Mutex<Vec<ProviderManifest>>,
     agents: Mutex<Vec<AgentDescriptor>>,
+    agents_dirty: AtomicBool,
     transport_factory: Arc<dyn AgentTransportFactory>,
     outbound_tx: broadcast::Sender<Envelope>,
     projects: Mutex<Vec<ProjectRecord>>,
@@ -369,6 +376,7 @@ impl AcpdEngine {
                 started_at: Instant::now(),
                 manifests: Mutex::new(manifests),
                 agents: Mutex::new(agents),
+                agents_dirty: AtomicBool::new(false),
                 transport_factory,
                 outbound_tx,
                 projects: Mutex::new(Vec::new()),
@@ -479,8 +487,24 @@ impl AcpdEngine {
 
     /// Builds a `node.inventory` envelope reflecting current projects, sessions, and agents.
     pub async fn build_node_inventory_envelope(&self) -> Envelope {
+        self.build_node_inventory_envelope_with_agents(true).await
+    }
+
+    /// Builds an incremental `node.inventory` envelope that omits `agents` unless agent
+    /// descriptors changed since the previous broadcast (O(1) dirty flag check).
+    async fn build_incremental_inventory_envelope(&self) -> Envelope {
+        let include_agents = self.inner.agents_dirty.swap(false, Ordering::AcqRel);
+        self.build_node_inventory_envelope_with_agents(include_agents)
+            .await
+    }
+
+    async fn build_node_inventory_envelope_with_agents(&self, include_agents: bool) -> Envelope {
         let projects = self.inner.projects.lock().await.clone();
-        let agents = self.inner.agents.lock().await.clone();
+        let agents = if include_agents {
+            self.inner.agents.lock().await.clone()
+        } else {
+            Vec::new()
+        };
         let sessions: Vec<SessionHeader> = self
             .inner
             .sessions
@@ -505,6 +529,50 @@ impl AcpdEngine {
         );
         env.node_id = Some(self.inner.config.node_id.clone());
         env
+    }
+
+    /// Caches live ACP capabilities observed during `provider.probe` or `session/new`
+    /// onto the matching `AgentDescriptor` and flips `agents_dirty` when updated.
+    async fn cache_agent_capabilities(
+        &self,
+        agent_id: &str,
+        config_options: &[ConfigOption],
+        model_config_options: Option<BTreeMap<String, Vec<ConfigOption>>>,
+        tier_label: Option<String>,
+        commands: Option<Vec<AvailableCommand>>,
+    ) -> bool {
+        let mut agents = self.inner.agents.lock().await;
+        let Some(agent) = agents.iter_mut().find(|a| a.id == agent_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if !config_options.is_empty() && agent.config_options != config_options {
+            agent.config_options = config_options.to_vec();
+            changed = true;
+        }
+        if let Some(by_model) = model_config_options {
+            let slim = slim_model_config_options(&by_model);
+            if !slim.is_empty() && agent.model_config_options != slim {
+                agent.model_config_options = slim;
+                changed = true;
+            }
+        }
+        if let Some(tier) = tier_label.filter(|t| !t.trim().is_empty()) {
+            if agent.tier_label.as_deref() != Some(tier.as_str()) {
+                agent.tier_label = Some(tier);
+                changed = true;
+            }
+        }
+        if let Some(cmds) = commands {
+            if !cmds.is_empty() && agent.available_commands != cmds {
+                agent.available_commands = cmds;
+                changed = true;
+            }
+        }
+        if changed {
+            self.inner.agents_dirty.store(true, Ordering::Release);
+        }
+        changed
     }
 
     /// Builds a `node.heartbeat` envelope with live session and approval counters.
@@ -591,7 +659,7 @@ impl AcpdEngine {
                     };
                     self.inner.projects.lock().await.push(project);
                     self.emit_ack(corr_id, Some("project_added".to_string()), None);
-                    self.emit(self.build_node_inventory_envelope().await);
+                    self.emit(self.build_incremental_inventory_envelope().await);
                 }
                 Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
             },
@@ -609,7 +677,7 @@ impl AcpdEngine {
                             }
                             drop(list);
                             self.emit_ack(corr_id, Some("project_updated".to_string()), None);
-                            self.emit(self.build_node_inventory_envelope().await);
+                            self.emit(self.build_incremental_inventory_envelope().await);
                         } else {
                             self.emit_error(
                                 corr_id,
@@ -630,7 +698,7 @@ impl AcpdEngine {
                             .await
                             .retain(|p| p.id != req.project_id);
                         self.emit_ack(corr_id, Some("project_removed".to_string()), None);
-                        self.emit(self.build_node_inventory_envelope().await);
+                        self.emit(self.build_incremental_inventory_envelope().await);
                     }
                     Err(err) => self.emit_error(corr_id, "invalid_payload", err.to_string()),
                 }
@@ -891,12 +959,27 @@ impl AcpdEngine {
             .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
         let now = now_rfc3339();
 
+        let preferred_model_id = req
+            .model_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let preferred_thought_level = req
+            .thought_level
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let preferred_mode_id = req
+            .mode_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let bypass_permissions = req.bypass_permissions
+            || preferred_mode_id.as_deref() == Some(BYPASS_PERMISSIONS_MODE_ID);
+
         let mut state = SessionState::new(
             session_id.clone(),
             Some(self.inner.config.node_id.clone()),
             req.project_id,
             workspace_path,
-            agent_id,
+            agent_id.clone(),
             title,
             &now,
         );
@@ -905,30 +988,64 @@ impl AcpdEngine {
         }
         if !req.config_options.is_empty() {
             state.config_options = req.config_options;
-            state.refresh_header_config_fields();
+        } else {
+            let cached_agent = {
+                let agents = self.inner.agents.lock().await;
+                agents.iter().find(|a| a.id == agent_id).cloned()
+            };
+            if let Some(agent) = cached_agent {
+                if !agent.config_options.is_empty() {
+                    state.config_options = project_config_options_for_model(
+                        &agent.config_options,
+                        &agent.model_config_options,
+                        preferred_model_id.as_deref(),
+                    );
+                }
+                if req.available_commands.is_empty() && !agent.available_commands.is_empty() {
+                    state.available_commands = agent.available_commands;
+                }
+            }
         }
         if !req.available_commands.is_empty() {
             state.available_commands = req.available_commands;
         }
+        apply_preferences_to_config_options(
+            &mut state.config_options,
+            preferred_model_id.as_deref(),
+            preferred_thought_level.as_deref(),
+            preferred_mode_id.as_deref(),
+        );
+        if !state.config_options.is_empty() {
+            state.refresh_header_config_fields();
+        }
+        if let Some(ref m) = preferred_model_id {
+            state.header.current_model_id = Some(m.clone());
+        }
+        if bypass_permissions {
+            state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+        } else if let Some(ref mode) = preferred_mode_id {
+            state.header.current_mode_id = Some(mode.clone());
+        }
         let header = state.header.clone();
 
         {
-            let mut map = self.inner.sessions.lock().await;
-            map.insert(
-                session_id,
-                ManagedSession::new(
-                    state,
-                    self.inner.config.coalesce_window_ms,
-                    req.mcp_servers,
-                    req.system_prompt,
-                    req.env_overrides,
-                    req.bypass_permissions,
-                ),
+            let mut managed = ManagedSession::new(
+                state,
+                self.inner.config.coalesce_window_ms,
+                req.mcp_servers,
+                req.system_prompt,
+                req.env_overrides,
+                bypass_permissions,
             );
+            managed.preferred_model_id = preferred_model_id;
+            managed.preferred_thought_level = preferred_thought_level;
+            managed.preferred_mode_id = preferred_mode_id;
+            let mut map = self.inner.sessions.lock().await;
+            map.insert(session_id, managed);
         }
 
         self.emit_ack(corr_id, Some("session_created".to_string()), Some(header));
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_session_hydrate(&self, corr_id: String, req: SessionHydrateRequest) {
@@ -1076,7 +1193,7 @@ impl AcpdEngine {
         }
 
         self.emit_ack(corr_id, Some("session_updated".to_string()), Some(header));
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
@@ -1092,7 +1209,7 @@ impl AcpdEngine {
             }
         }
         self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_session_disconnect(&self, corr_id: String, req: SessionDisconnectRequest) {
@@ -1190,7 +1307,7 @@ impl AcpdEngine {
 
         self.inner.sessions.lock().await.insert(new_id, managed);
         self.emit_ack(corr_id, Some("session_forked".to_string()), Some(header));
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_session_switch_provider(
@@ -1349,7 +1466,7 @@ impl AcpdEngine {
         }
 
         self.emit_ack(corr_id, Some("provider_switched".to_string()), Some(header));
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_session_goal_control(&self, corr_id: String, req: SessionGoalControlRequest) {
@@ -1629,10 +1746,21 @@ impl AcpdEngine {
                     return;
                 };
                 sess.bypass_permissions = true;
+                sess.preferred_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
                 sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                for opt in &mut sess.state.config_options {
+                    if is_mode_config_option(opt) {
+                        opt.current_value = BYPASS_PERMISSIONS_MODE_ID.to_string();
+                    }
+                }
+                let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
+                    config_options: sess.state.config_options.clone(),
+                }];
+                self.push_ops_and_maybe_flush(sess, ops);
                 sess.state.header.clone()
             };
             self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+            self.emit(self.build_incremental_inventory_envelope().await);
             return;
         }
 
@@ -1674,7 +1802,7 @@ impl AcpdEngine {
                         let header = sess.state.header.clone();
                         drop(map);
                         self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
-                        self.emit(self.build_node_inventory_envelope().await);
+                        self.emit(self.build_incremental_inventory_envelope().await);
                         return;
                     }
                 }
@@ -1701,17 +1829,34 @@ impl AcpdEngine {
         // Update local config choice cleanly (cold session or legacy set_model/set_mode).
         let mut map = self.inner.sessions.lock().await;
         if let Some(sess) = map.get_mut(&req.session_id) {
+            let mut matched_slot = None;
             for opt in &mut sess.state.config_options {
                 if opt.id == req.config_id {
                     opt.current_value = req.value.clone();
+                    if is_model_config_option(opt) {
+                        matched_slot = Some("model");
+                    } else if is_thought_config_option(opt) {
+                        matched_slot = Some("thought");
+                    } else if is_mode_config_option(opt) {
+                        matched_slot = Some("mode");
+                    }
                 }
             }
-            sess.state.refresh_header_config_fields();
-            if req.config_id == "model" {
+            let lower_id = req.config_id.to_ascii_lowercase();
+            if matched_slot == Some("model") || lower_id == "model" {
+                sess.preferred_model_id = Some(req.value.clone());
                 sess.state.header.current_model_id = Some(req.value.clone());
-            } else if req.config_id == "mode" {
+            } else if matched_slot == Some("thought")
+                || lower_id == "thought_level"
+                || lower_id == "reasoning_effort"
+                || lower_id == "thinking_level"
+            {
+                sess.preferred_thought_level = Some(req.value.clone());
+            } else if matched_slot == Some("mode") || lower_id == "mode" {
+                sess.preferred_mode_id = Some(req.value.clone());
                 sess.state.header.current_mode_id = Some(req.value.clone());
             }
+            sess.state.refresh_header_config_fields();
             let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
                 config_options: sess.state.config_options.clone(),
             }];
@@ -1719,6 +1864,7 @@ impl AcpdEngine {
             let header = sess.state.header.clone();
             drop(map);
             self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+            self.emit(self.build_incremental_inventory_envelope().await);
         }
     }
 
@@ -2240,10 +2386,14 @@ impl AcpdEngine {
         }
         let refreshed = probe_agents(&manifests);
         drop(manifests);
-        *self.inner.agents.lock().await = refreshed;
+        {
+            let mut agents = self.inner.agents.lock().await;
+            *agents = merge_preserved_agent_capabilities(&agents, refreshed);
+        }
+        self.inner.agents_dirty.store(true, Ordering::Release);
 
         self.emit_ack(corr_id, Some("provider_upserted".to_string()), None);
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_provider_remove(&self, corr_id: String, req: ProviderRemoveRequest) {
@@ -2251,10 +2401,14 @@ impl AcpdEngine {
         manifests.retain(|m| m.id != req.provider_id);
         let refreshed = probe_agents(&manifests);
         drop(manifests);
-        *self.inner.agents.lock().await = refreshed;
+        {
+            let mut agents = self.inner.agents.lock().await;
+            *agents = merge_preserved_agent_capabilities(&agents, refreshed);
+        }
+        self.inner.agents_dirty.store(true, Ordering::Release);
 
         self.emit_ack(corr_id, Some("provider_removed".to_string()), None);
-        self.emit(self.build_node_inventory_envelope().await);
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     async fn handle_provider_probe(&self, corr_id: String, req: ProviderProbeRequest) {
@@ -2320,6 +2474,12 @@ impl AcpdEngine {
         .await;
 
         let mut extra = BTreeMap::new();
+        let mut probed_caps: Option<(
+            Vec<ConfigOption>,
+            Option<BTreeMap<String, Vec<ConfigOption>>>,
+            Option<String>,
+            Vec<AvailableCommand>,
+        )> = None;
         let outcome: Result<()> = match init_res {
             Ok(Ok(init)) => {
                 extra.insert("providerId".to_string(), json!(manifest.id));
@@ -2337,17 +2497,24 @@ impl AcpdEngine {
                             .await
                     {
                         extra.insert("configOptions".to_string(), json!(sess.config_options));
-                        extra.insert("tierName".to_string(), json!(sess.tier_name()));
+                        let tier_name = sess.tier_name();
+                        extra.insert("tierName".to_string(), json!(tier_name));
 
+                        let mut by_model_typed: Option<BTreeMap<String, Vec<ConfigOption>>> = None;
                         if req.include_model_config_probe {
                             if let Some(model_opt) = sess.config_options.iter().find(|opt| {
                                 opt.category.as_deref() == Some("model")
                                     || opt.id.eq_ignore_ascii_case("model")
                             }) {
                                 let mut by_model = serde_json::Map::new();
+                                let mut typed = BTreeMap::new();
                                 by_model.insert(
                                     model_opt.current_value.clone(),
                                     json!(sess.config_options),
+                                );
+                                typed.insert(
+                                    model_opt.current_value.clone(),
+                                    sess.config_options.clone(),
                                 );
                                 for choice in &model_opt.options {
                                     if choice.value == model_opt.current_value {
@@ -2368,6 +2535,10 @@ impl AcpdEngine {
                                                 choice.value.clone(),
                                                 json!(updated.config_options),
                                             );
+                                            typed.insert(
+                                                choice.value.clone(),
+                                                updated.config_options,
+                                            );
                                         }
                                     }
                                 }
@@ -2375,12 +2546,15 @@ impl AcpdEngine {
                                     "modelConfigOptions".to_string(),
                                     Value::Object(by_model),
                                 );
+                                by_model_typed = Some(typed);
                             }
                         }
 
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         let cmds = collected_commands.lock().await.clone();
                         extra.insert("commands".to_string(), json!(cmds));
+                        probed_caps =
+                            Some((sess.config_options, by_model_typed, tier_name, cmds));
                     }
                 }
                 Ok(())
@@ -2396,6 +2570,15 @@ impl AcpdEngine {
         pump.abort();
         if let Some(mut c) = child.take() {
             c.kill_tree().await;
+        }
+
+        if let Some((cfg_opts, by_model, tier_name, cmds)) = probed_caps {
+            if self
+                .cache_agent_capabilities(&manifest.id, &cfg_opts, by_model, tier_name, Some(cmds))
+                .await
+            {
+                self.emit(self.build_incremental_inventory_envelope().await);
+            }
         }
 
         match outcome {
@@ -3097,8 +3280,11 @@ impl AcpdEngine {
         };
 
         let acp_sid = session_result.session_id.clone();
-        {
+        let observed_config_options = session_result.config_options.clone();
+        let observed_tier = session_result.tier_name();
+        let (pref_model, pref_thought, pref_mode) = {
             let mut map = self.inner.sessions.lock().await;
+            let mut prefs = (None, None, None);
             if let Some(sess) = map.get_mut(session_id) {
                 let mut ops = sess
                     .state
@@ -3111,13 +3297,17 @@ impl AcpdEngine {
                         .map(|a| a.synced_entry_count)
                         .unwrap_or(0);
                     sess.provider_affinities.insert(
-                        agent_id,
+                        agent_id.clone(),
                         ProviderAffinityRecord {
                             acp_session_id: acp_sid.clone(),
                             synced_entry_count: synced,
                         },
                     );
                     ops.push(sess.affinities_replace_op());
+                }
+                if sess.bypass_permissions {
+                    sess.state.header.current_mode_id =
+                        Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
                 }
                 self.push_ops_and_maybe_flush(sess, ops);
                 if sess.pending_handoff_context.is_none() {
@@ -3136,9 +3326,127 @@ impl AcpdEngine {
                     init_result,
                     child: connected.child,
                 });
+                prefs = (
+                    sess.preferred_model_id.take(),
+                    sess.preferred_thought_level.take(),
+                    sess.preferred_mode_id.take(),
+                );
+            }
+            prefs
+        };
+
+        // Lazily hydrate AgentDescriptor capabilities from live ACP sessions so headless
+        // `acpd-daemon` nodes advertise real models/effort/modes with zero startup spawn cost.
+        if !observed_config_options.is_empty() || observed_tier.is_some() {
+            if self
+                .cache_agent_capabilities(
+                    &agent_id,
+                    &observed_config_options,
+                    None,
+                    observed_tier,
+                    None,
+                )
+                .await
+            {
+                self.emit(self.build_incremental_inventory_envelope().await);
             }
         }
+
+        // Apply any initial or cold-session preferences (model -> thought_level -> mode)
+        // onto the newly connected ACP session before the first prompt executes.
+        if !acp_sid.is_empty()
+            && (pref_model.is_some() || pref_thought.is_some() || pref_mode.is_some())
+        {
+            self.apply_initial_session_preferences(
+                session_id,
+                &client,
+                &acp_sid,
+                pref_model,
+                pref_thought,
+                pref_mode,
+            )
+            .await;
+        }
+
         Ok((client, acp_sid))
+    }
+
+    async fn apply_initial_session_preferences(
+        &self,
+        session_id: &str,
+        client: &AcpClient,
+        acp_sid: &str,
+        pref_model: Option<String>,
+        pref_thought: Option<String>,
+        pref_mode: Option<String>,
+    ) {
+        let targets = [
+            ("model", pref_model),
+            ("thought", pref_thought),
+            ("mode", pref_mode),
+        ];
+        for (slot, desired_opt) in targets {
+            let Some(desired) = desired_opt else {
+                continue;
+            };
+            if slot == "mode" && desired == BYPASS_PERMISSIONS_MODE_ID {
+                continue;
+            }
+            let resolved_id_and_current = {
+                let map = self.inner.sessions.lock().await;
+                map.get(session_id).and_then(|sess| {
+                    sess.state
+                        .config_options
+                        .iter()
+                        .find(|opt| match slot {
+                            "model" => is_model_config_option(opt),
+                            "thought" => is_thought_config_option(opt),
+                            "mode" => is_mode_config_option(opt),
+                            _ => false,
+                        })
+                        .map(|opt| (opt.id.clone(), opt.current_value.clone()))
+                })
+            };
+            let (config_id, current_val) = match resolved_id_and_current {
+                Some((id, cur)) => (id, cur),
+                None if slot == "model" => ("model".to_string(), String::new()),
+                None if slot == "mode" => ("mode".to_string(), String::new()),
+                None => continue,
+            };
+            if !current_val.is_empty() && current_val == desired {
+                continue;
+            }
+            match client.set_config_option(acp_sid, &config_id, &desired).await {
+                Ok(res) => {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(session_id) {
+                        let now = now_rfc3339();
+                        let ops = sess.state.apply_update(
+                            &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
+                                config_options: res.config_options,
+                            },
+                            &now,
+                        );
+                        self.push_ops_and_maybe_flush(sess, ops);
+                    }
+                }
+                Err(err) if err.is_method_not_found() => {
+                    let legacy = if slot == "model" {
+                        client.set_model(acp_sid, &desired).await
+                    } else if slot == "mode" {
+                        client.set_mode(acp_sid, &desired).await
+                    } else {
+                        Err(err)
+                    };
+                    if let Err(lerr) = legacy {
+                        debug!(session_id, slot, error = %lerr, "Initial preference legacy fallback failed");
+                    }
+                }
+                Err(err) => {
+                    debug!(session_id, slot, error = %err, "Initial preference apply failed");
+                }
+            }
+        }
     }
 
     fn spawn_peer_event_pump(&self, session_id: String, mut events: mpsc::Receiver<PeerEvent>) {
@@ -3714,9 +4022,126 @@ fn probe_agents(manifests: &[ProviderManifest]) -> Vec<AgentDescriptor> {
                 supports_native_steer: false,
                 config_options: Vec::new(),
                 available_commands: Vec::new(),
+                model_config_options: BTreeMap::new(),
             }
         })
         .collect()
+}
+
+fn is_model_config_option(opt: &ConfigOption) -> bool {
+    opt.category
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+        || opt.id.eq_ignore_ascii_case("model")
+}
+
+fn is_thought_config_option(opt: &ConfigOption) -> bool {
+    let cat = opt.category.as_deref().unwrap_or("");
+    cat.eq_ignore_ascii_case("thought_level")
+        || opt.id.eq_ignore_ascii_case("thought_level")
+        || opt.id.eq_ignore_ascii_case("reasoning_effort")
+        || opt.id.eq_ignore_ascii_case("thinking_level")
+}
+
+fn is_mode_config_option(opt: &ConfigOption) -> bool {
+    opt.category
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("mode"))
+        || opt.id.eq_ignore_ascii_case("mode")
+}
+
+fn slim_model_config_options(
+    by_model: &BTreeMap<String, Vec<ConfigOption>>,
+) -> BTreeMap<String, Vec<ConfigOption>> {
+    let mut out = BTreeMap::new();
+    for (model_id, opts) in by_model {
+        let non_model: Vec<ConfigOption> = opts
+            .iter()
+            .filter(|o| !is_model_config_option(o))
+            .cloned()
+            .collect();
+        if !non_model.is_empty() {
+            out.insert(model_id.clone(), non_model);
+        }
+    }
+    out
+}
+
+fn project_config_options_for_model(
+    base: &[ConfigOption],
+    model_overrides: &BTreeMap<String, Vec<ConfigOption>>,
+    model_id: Option<&str>,
+) -> Vec<ConfigOption> {
+    let mut projected = base.to_vec();
+    let Some(mid) = model_id else {
+        return projected;
+    };
+    if let Some(overrides) = model_overrides.get(mid) {
+        for ov in overrides {
+            if is_model_config_option(ov) {
+                continue;
+            }
+            if let Some(existing) = projected.iter_mut().find(|o| o.id == ov.id) {
+                *existing = ov.clone();
+            } else {
+                projected.push(ov.clone());
+            }
+        }
+    }
+    projected
+}
+
+fn apply_preferences_to_config_options(
+    options: &mut [ConfigOption],
+    model_id: Option<&str>,
+    thought_level: Option<&str>,
+    mode_id: Option<&str>,
+) {
+    for opt in options.iter_mut() {
+        if let Some(m) = model_id {
+            if is_model_config_option(opt) {
+                opt.current_value = m.to_string();
+                continue;
+            }
+        }
+        if let Some(t) = thought_level {
+            if is_thought_config_option(opt) {
+                opt.current_value = t.to_string();
+                continue;
+            }
+        }
+        if let Some(mode) = mode_id {
+            if is_mode_config_option(opt) {
+                opt.current_value = mode.to_string();
+            }
+        }
+    }
+}
+
+fn merge_preserved_agent_capabilities(
+    previous: &[AgentDescriptor],
+    mut refreshed: Vec<AgentDescriptor>,
+) -> Vec<AgentDescriptor> {
+    for agent in &mut refreshed {
+        if let Some(prev) = previous.iter().find(|p| p.id == agent.id) {
+            if agent.config_options.is_empty() {
+                agent.config_options = prev.config_options.clone();
+            }
+            if agent.model_config_options.is_empty() {
+                agent.model_config_options = prev.model_config_options.clone();
+            }
+            if agent.available_commands.is_empty() {
+                agent.available_commands = prev.available_commands.clone();
+            }
+            if agent.tier_label.is_none() {
+                agent.tier_label = prev.tier_label.clone();
+            }
+            if agent.version.is_none() {
+                agent.version = prev.version.clone();
+            }
+        }
+    }
+    refreshed
 }
 
 fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool) -> Option<String> {

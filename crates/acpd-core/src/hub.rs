@@ -110,6 +110,8 @@ pub struct AgentDescriptor {
     pub config_options: Vec<ConfigOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<AvailableCommand>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_config_options: BTreeMap<String, Vec<ConfigOption>>,
 }
 
 /// Capabilities supported by a registered Node.
@@ -871,6 +873,12 @@ pub struct SessionCreateRequest {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
     #[serde(default)]
     pub select: bool,
     #[serde(default)]

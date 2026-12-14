@@ -462,6 +462,13 @@
         "availableCommands": {
           "type": "array",
           "items": { "$ref": "#/$defs/AvailableCommand" }
+        },
+        "modelConfigOptions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/ConfigOption" }
+          }
         }
       }
     },
@@ -1422,6 +1429,9 @@
         "workspacePath": { "type": "string" },
         "agentId": { "type": "string" },
         "title": { "type": "string" },
+        "modelId": { "type": "string" },
+        "thoughtLevel": { "type": "string" },
+        "modeId": { "type": "string" },
         "select": { "type": "boolean", "default": true },
         "createFolderIfMissing": { "type": "boolean", "default": false }
       }

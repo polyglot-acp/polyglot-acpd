@@ -112,6 +112,7 @@ fn build_node_register(args: &DaemonArgs, manifests: &[ProviderManifest]) -> Nod
             supports_native_steer: false,
             config_options: Vec::new(),
             available_commands: Vec::new(),
+            model_config_options: std::collections::BTreeMap::new(),
         })
         .collect();
 
