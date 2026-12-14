@@ -1080,6 +1080,8 @@ impl AcpdEngine {
     }
 
     async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
+        self.cancel_pending_approvals_for_session(&req.session_id)
+            .await;
         let removed = { self.inner.sessions.lock().await.remove(&req.session_id) };
         if let Some(mut sess) = removed {
             if let Some(mut live) = sess.live.take() {
@@ -1088,17 +1090,14 @@ impl AcpdEngine {
                     child.kill_tree().await;
                 }
             }
-            self.inner
-                .approvals
-                .lock()
-                .await
-                .retain(|_, a| a.event.session_id != req.session_id);
         }
         self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
         self.emit(self.build_node_inventory_envelope().await);
     }
 
     async fn handle_session_disconnect(&self, corr_id: String, req: SessionDisconnectRequest) {
+        self.cancel_pending_approvals_for_session(&req.session_id)
+            .await;
         let live_opt = {
             let mut map = self.inner.sessions.lock().await;
             if req.evict {
@@ -1113,13 +1112,6 @@ impl AcpdEngine {
                 None
             }
         };
-        if req.evict {
-            self.inner
-                .approvals
-                .lock()
-                .await
-                .retain(|_, a| a.event.session_id != req.session_id);
-        }
         if let Some(mut live) = live_opt {
             live.client.close().await;
             if let Some(mut child) = live.child.take() {
@@ -1526,8 +1518,14 @@ impl AcpdEngine {
 
     async fn handle_session_subscribe(&self, corr_id: String, req: SessionSubscribeRequest) {
         enum SubReply {
-            UpToDate { seq: u64 },
-            Replay(Vec<crate::hub::SessionDelta>),
+            UpToDate {
+                seq: u64,
+                pending: Vec<ApprovalRequestedEvent>,
+            },
+            Replay {
+                deltas: Vec<crate::hub::SessionDelta>,
+                pending: Vec<ApprovalRequestedEvent>,
+            },
             Snapshot(Box<SessionSnapshotEvent>),
         }
 
@@ -1545,10 +1543,20 @@ impl AcpdEngine {
 
             if let Some(from_seq) = req.from_seq {
                 match sess.delta_ring.replay_since(from_seq) {
-                    ReplayDecision::UpToDate if from_seq == sess.state.seq => SubReply::UpToDate {
-                        seq: sess.state.seq,
-                    },
-                    ReplayDecision::Deltas(missed) => SubReply::Replay(missed),
+                    ReplayDecision::UpToDate if from_seq == sess.state.seq => {
+                        let pending = self.pending_approvals_for(&req.session_id).await;
+                        SubReply::UpToDate {
+                            seq: sess.state.seq,
+                            pending,
+                        }
+                    }
+                    ReplayDecision::Deltas(missed) => {
+                        let pending = self.pending_approvals_for(&req.session_id).await;
+                        SubReply::Replay {
+                            deltas: missed,
+                            pending,
+                        }
+                    }
                     ReplayDecision::UpToDate | ReplayDecision::NeedSnapshot => {
                         let pending = self.pending_approvals_for(&req.session_id).await;
                         SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
@@ -1561,19 +1569,25 @@ impl AcpdEngine {
         };
 
         match reply {
-            SubReply::UpToDate { seq } => {
+            SubReply::UpToDate { seq, pending } => {
                 let mut extra = BTreeMap::new();
                 extra.insert("sessionId".to_string(), json!(req.session_id));
                 extra.insert("seq".to_string(), json!(seq));
                 self.emit_ack_extra(corr_id, Some("up_to_date".to_string()), None, extra);
+                for event in pending {
+                    self.emit_approval_requested(&event);
+                }
             }
-            SubReply::Replay(deltas) => {
+            SubReply::Replay { deltas, pending } => {
                 let mut extra = BTreeMap::new();
                 extra.insert("sessionId".to_string(), json!(req.session_id));
                 extra.insert("count".to_string(), json!(deltas.len()));
                 self.emit_ack_extra(corr_id, Some("replayed".to_string()), None, extra);
                 for delta in deltas {
                     self.emit_delta(delta);
+                }
+                for event in pending {
+                    self.emit_approval_requested(&event);
                 }
             }
             SubReply::Snapshot(snapshot) => {
@@ -1910,6 +1924,8 @@ impl AcpdEngine {
     }
 
     async fn handle_prompt_cancel(&self, corr_id: String, req: PromptCancelRequest) {
+        self.cancel_pending_approvals_for_session(&req.session_id)
+            .await;
         let (client_opt, acp_sid_opt) = {
             let mut map = self.inner.sessions.lock().await;
             match map.get_mut(&req.session_id) {
@@ -2852,6 +2868,9 @@ impl AcpdEngine {
             let turn_start = Instant::now();
             let prompt_res = client.prompt(&acp_sid, prompt_blocks).await;
 
+            // Ensure no orphaned pending approvals linger after a turn settles or aborts.
+            self.cancel_pending_approvals_for_session(&session_id).await;
+
             // 4. Finalize turn, update in-memory provider affinity, and drain FIFO queue if unpaused.
             match prompt_res {
                 Ok(res) => {
@@ -3368,6 +3387,92 @@ impl AcpdEngine {
         }
     }
 
+    fn emit_approval_requested(&self, event: &ApprovalRequestedEvent) {
+        let mut env = Envelope::new(
+            new_msg_id(),
+            "approval.requested",
+            now_rfc3339(),
+            serde_json::to_value(event).unwrap_or_else(|_| json!({})),
+        );
+        env.node_id = Some(self.inner.config.node_id.clone());
+        self.emit(env);
+    }
+
+    async fn cancel_pending_approvals_for_session(&self, session_id: &str) {
+        let drained: Vec<PendingApprovalEntry> = {
+            let mut approvals = self.inner.approvals.lock().await;
+            let keys: Vec<String> = approvals
+                .iter()
+                .filter(|(_, entry)| entry.event.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| approvals.remove(&k))
+                .collect()
+        };
+
+        if drained.is_empty() {
+            return;
+        }
+
+        {
+            let mut map = self.inner.sessions.lock().await;
+            if let Some(sess) = map.get_mut(session_id) {
+                sess.state.header.has_pending_permission = false;
+                sess.state.header.has_pending_question = false;
+                if sess.state.header.status == SessionStatus::NeedsPermission {
+                    sess.state.header.status = SessionStatus::Running;
+                    sess.state.header.activity_state = AgentActivityState::Working;
+                    self.push_ops_and_maybe_flush(
+                        sess,
+                        vec![TranscriptDeltaOp::StatusUpdate {
+                            status: SessionStatus::Running,
+                            activity_state: AgentActivityState::Working,
+                            detail: None,
+                            last_stop_reason: None,
+                        }],
+                    );
+                }
+            }
+        }
+
+        for entry in drained {
+            let (wire_result, outcome) = match entry.kind {
+                ApprovalResponderKind::Permission => (
+                    json!({ "outcome": { "outcome": "cancelled" } }),
+                    ApprovalOutcome::PermissionCancelled,
+                ),
+                ApprovalResponderKind::Elicitation => (
+                    json!({ "action": "cancel" }),
+                    ApprovalOutcome::ElicitationCancel,
+                ),
+                ApprovalResponderKind::GrokAskUser { .. } => (
+                    json!({ "outcome": "cancelled" }),
+                    ApprovalOutcome::ElicitationCancel,
+                ),
+            };
+            let _ = entry.responder.reply_result(wire_result).await;
+
+            let resolved = ApprovalResolvedEvent {
+                approval_id: entry.event.approval_id,
+                node_id: Some(self.inner.config.node_id.clone()),
+                session_id: entry.event.session_id,
+                winner_device_id: None,
+                resolved_at: now_rfc3339(),
+                outcome,
+                already_resolved: false,
+            };
+            let mut env = Envelope::new(
+                new_msg_id(),
+                "approval.resolved",
+                now_rfc3339(),
+                serde_json::to_value(resolved).unwrap_or_else(|_| json!({})),
+            );
+            env.node_id = Some(self.inner.config.node_id.clone());
+            self.emit(env);
+        }
+    }
+
     async fn register_and_emit_approval(
         &self,
         session_id: &str,
@@ -3398,14 +3503,7 @@ impl AcpdEngine {
             }
         }
 
-        let mut env = Envelope::new(
-            new_msg_id(),
-            "approval.requested",
-            now_rfc3339(),
-            serde_json::to_value(&event).unwrap_or_else(|_| json!({})),
-        );
-        env.node_id = Some(self.inner.config.node_id.clone());
-
+        let event_for_emit = event.clone();
         self.inner.approvals.lock().await.insert(
             approval_id,
             PendingApprovalEntry {
@@ -3414,7 +3512,7 @@ impl AcpdEngine {
                 kind,
             },
         );
-        self.emit(env);
+        self.emit_approval_requested(&event_for_emit);
     }
 
     async fn mark_session_error(&self, session_id: &str, message: String) {
@@ -4705,5 +4803,234 @@ launch:
             seen[2].get("X_CUSTOM_TOKEN").map(String::as_str),
             Some("secret-query")
         );
+    }
+
+    #[tokio::test]
+    async fn subscribe_up_to_date_reemits_pending_approvals_and_cancel_clears_them() {
+        struct PendingApprovalMockFactory;
+
+        impl AgentTransportFactory for PendingApprovalMockFactory {
+            fn connect(
+                &self,
+                _manifest: &ProviderManifest,
+                _workspace_path: &str,
+                _env_overrides: &BTreeMap<String, String>,
+            ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + '_>> {
+                Box::pin(async {
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    let (client_read, client_write) = tokio::io::split(client_io);
+                    let (server_read, mut server_write) = tokio::io::split(server_io);
+
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(server_read);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                            let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    line.clear();
+                                    continue;
+                                }
+                            };
+                            line.clear();
+                            match frame.method.as_deref() {
+                                Some("initialize") => {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": {
+                                            "protocolVersion": 1,
+                                            "agentCapabilities": {},
+                                            "agentInfo": { "name": "MockAgent", "version": "1.0.0" }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await;
+                                }
+                                Some("session/new") => {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "sessionId": "acp-cancel-1" }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await;
+                                }
+                                Some("session/prompt") => {
+                                    let perm = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 99,
+                                        "method": "session/request_permission",
+                                        "params": {
+                                            "sessionId": "acp-cancel-1",
+                                            "toolCall": { "toolCallId": "tc-push", "title": "git push", "kind": "execute" },
+                                            "options": [
+                                                { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" }
+                                            ]
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{perm}\n").as_bytes())
+                                        .await;
+                                    let _ = server_write.flush().await;
+
+                                    let mut perm_reply = String::new();
+                                    let _ = reader.read_line(&mut perm_reply).await;
+                                    let reply_frame: JsonRpcFrame =
+                                        serde_json::from_str(perm_reply.trim()).unwrap();
+                                    assert_eq!(
+                                        reply_frame.result.unwrap()["outcome"]["outcome"],
+                                        "cancelled"
+                                    );
+
+                                    let done = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "stopReason": "cancelled" }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{done}\n").as_bytes())
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                            let _ = server_write.flush().await;
+                        }
+                    });
+
+                    let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                    Ok(ConnectedTransport {
+                        peer,
+                        events,
+                        stderr: None,
+                        child: None,
+                    })
+                })
+            }
+        }
+
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::with_transport_factory(
+            EngineConfig {
+                node_id: "node-cancel-test".to_string(),
+                node_name: "Cancel Test".to_string(),
+                manifests: vec![manifest],
+                ..Default::default()
+            },
+            Arc::new(PendingApprovalMockFactory),
+        )
+        .await
+        .expect("engine");
+        let mut rx = engine.subscribe_events();
+
+        engine
+            .handle_envelope(Envelope::new(
+                "create-1",
+                "session.create",
+                now_rfc3339(),
+                json!({ "agentId": "agy", "workspacePath": "/tmp/ws" }),
+            ))
+            .await;
+        let session_id = loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("create-1") {
+                break ev.payload["session"]["id"].as_str().unwrap().to_string();
+            }
+        };
+
+        engine
+            .handle_envelope(Envelope::new(
+                "prompt-1",
+                "prompt.send",
+                now_rfc3339(),
+                json!({ "sessionId": session_id, "prompt": "Push changes" }),
+            ))
+            .await;
+
+        let mut approval_id = String::new();
+        let mut latest_seq = 0u64;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = rx.recv().await {
+                if ev.message_type == "session.delta" {
+                    if let Some(s) = ev.payload["seq"].as_u64() {
+                        latest_seq = latest_seq.max(s);
+                    }
+                } else if ev.message_type == "approval.requested" {
+                    approval_id = ev.payload["approvalId"].as_str().unwrap().to_string();
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("approval requested");
+        assert!(!approval_id.is_empty());
+
+        // Drain any flushed status delta to capture current seq.
+        let current_seq = {
+            let map = engine.inner.sessions.lock().await;
+            map.get(&session_id).unwrap().state.seq
+        };
+        let _ = latest_seq;
+
+        // Re-subscribing with fromSeq == current_seq hits UpToDate AND must re-emit approval.requested.
+        engine
+            .handle_envelope(Envelope::new(
+                "sub-uptodate",
+                "session.subscribe",
+                now_rfc3339(),
+                json!({ "sessionId": session_id, "fromSeq": current_seq }),
+            ))
+            .await;
+
+        let mut saw_uptodate = false;
+        let mut saw_reemitted_approval = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(saw_uptodate && saw_reemitted_approval) {
+                let ev = rx.recv().await.unwrap();
+                if ev.message_type == "ack"
+                    && ev.correlation_id.as_deref() == Some("sub-uptodate")
+                    && ev.payload["detail"] == "up_to_date"
+                {
+                    saw_uptodate = true;
+                } else if ev.message_type == "approval.requested"
+                    && ev.payload["approvalId"] == approval_id
+                {
+                    saw_reemitted_approval = true;
+                }
+            }
+        })
+        .await
+        .expect("up_to_date + re-emitted approval.requested");
+
+        // Cancelling the prompt must cancel the pending approval, emit approval.resolved,
+        // and leave zero pending approvals in the engine.
+        engine
+            .handle_envelope(Envelope::new(
+                "cancel-1",
+                "prompt.cancel",
+                now_rfc3339(),
+                json!({ "sessionId": session_id }),
+            ))
+            .await;
+
+        let mut saw_resolved = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = rx.recv().await {
+                if ev.message_type == "approval.resolved"
+                    && ev.payload["approvalId"] == approval_id
+                    && ev.payload["outcome"]["kind"] == "permission_cancelled"
+                {
+                    saw_resolved = true;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("approval.resolved on prompt.cancel");
+        assert!(saw_resolved);
+        assert!(engine.pending_approvals_for(&session_id).await.is_empty());
     }
 }
