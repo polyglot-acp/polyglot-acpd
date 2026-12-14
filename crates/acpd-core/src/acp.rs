@@ -560,7 +560,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .map(ToString::to_string);
             let status = update
                 .get("status")
-                .and_then(|v| serde_json::from_value::<ToolCallStatus>(v.clone()).ok())
+                .and_then(parse_tool_call_status)
                 .unwrap_or(ToolCallStatus::Pending);
             let locations = update
                 .get("locations")
@@ -594,9 +594,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .get("kind")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let status = update
-                .get("status")
-                .and_then(|v| serde_json::from_value::<ToolCallStatus>(v.clone()).ok());
+            let parsed_status = update.get("status").and_then(parse_tool_call_status);
             let locations = update
                 .get("locations")
                 .and_then(|v| serde_json::from_value::<Vec<ToolCallLocation>>(v.clone()).ok());
@@ -628,6 +626,15 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .and_then(|e| e.get("exit_code").or_else(|| e.get("exitCode")))
                 .and_then(Value::as_i64)
                 .map(|c| c as i32);
+            let status = parsed_status.or_else(|| {
+                terminal_exit_code.map(|code| {
+                    if code == 0 {
+                        ToolCallStatus::Completed
+                    } else {
+                        ToolCallStatus::Failed
+                    }
+                })
+            });
 
             ParsedSessionUpdate::ToolCallUpdate {
                 tool_call_id,
@@ -978,6 +985,28 @@ pub enum ToolCallStatus {
     InProgress,
     Completed,
     Failed,
+}
+
+/// Parses canonical ACP `ToolCallStatus` values plus common provider aliases
+/// (`running`, `done`, `success`, `error`, `cancelled`, etc.) so non-standard
+/// updates never leave tool calls stuck in `in_progress`.
+pub fn parse_tool_call_status(val: &Value) -> Option<ToolCallStatus> {
+    if let Ok(parsed) = serde_json::from_value::<ToolCallStatus>(val.clone()) {
+        return Some(parsed);
+    }
+    let raw = val.as_str()?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "pending" | "queued" | "waiting" => Some(ToolCallStatus::Pending),
+        "in_progress" | "inprogress" | "running" | "active" | "executing" | "started" => {
+            Some(ToolCallStatus::InProgress)
+        }
+        "completed" | "complete" | "done" | "success" | "succeeded" | "ok" | "finished" => {
+            Some(ToolCallStatus::Completed)
+        }
+        "failed" | "fail" | "error" | "errored" | "cancelled" | "canceled" | "aborted"
+        | "denied" | "rejected" => Some(ToolCallStatus::Failed),
+        _ => None,
+    }
 }
 
 /// Content block used in prompts and streamed chunks.

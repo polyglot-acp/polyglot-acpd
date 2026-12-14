@@ -34,6 +34,7 @@ flowchart TB
 - Normalized, delta-only interface shared identically by `acpd-ffi` (Desktop) and `acpd-daemon` (Server).
 - Emits 16 ms coalesced transcript deltas, structured tool/diff updates, single-winner permission/elicitation requests, prompt-queue updates, and provider-affinity updates so neither `polyglot-server` (Go) nor clients (Desktop / Web / Phone) ever deal with raw ACP quirks.
 - **Application-Layer Sync Protocol:** Enforces per-session monotonic `seq`, in-memory bounded `DeltaRingBuffer` (`fromSeq` catch-up replay / `up_to_date` / snapshot fallback), and `IdempotencyWindow` (`clientMessageId` dedup) cleanly above raw ACP.
+- **Turn & Tool Settlement Boundary:** `acpd-core` never kills live background/daemon tasks while a turn runs; only once `session/prompt` settles (`end_turn`, `cancelled`, error, or unexpected agent disconnect) does the reducer finalize all open streaming entries and unresolved `pending`/`in_progress` tool calls (while keeping `toolCallId` patchable by late updates). Consumers (`polyglot-client`, `polyglot-web`) also enforce `status: idle | error` as a defensive settlement barrier on snapshots, deltas, and inventory updates. See [`spec/README.md`](../spec/README.md#cross-repo-normative-invariants-all-4-repos).
 
 ## Scaling & Systems Targets
 - **Zero-DB, low deterministic RAM:** Immediately release large tool-output/diff buffers on `Drop`; zero SQLite file-lock contention or duplicate database files.

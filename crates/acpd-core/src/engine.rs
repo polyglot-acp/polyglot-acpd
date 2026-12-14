@@ -2473,13 +2473,14 @@ impl AcpdEngine {
         )
         .await;
 
-        let mut extra = BTreeMap::new();
-        let mut probed_caps: Option<(
+        type ProbedCaps = (
             Vec<ConfigOption>,
             Option<BTreeMap<String, Vec<ConfigOption>>>,
             Option<String>,
             Vec<AvailableCommand>,
-        )> = None;
+        );
+        let mut extra = BTreeMap::new();
+        let mut probed_caps: Option<ProbedCaps> = None;
         let outcome: Result<()> = match init_res {
             Ok(Ok(init)) => {
                 extra.insert("providerId".to_string(), json!(manifest.id));
@@ -2553,8 +2554,7 @@ impl AcpdEngine {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         let cmds = collected_commands.lock().await.clone();
                         extra.insert("commands".to_string(), json!(cmds));
-                        probed_caps =
-                            Some((sess.config_options, by_model_typed, tier_name, cmds));
+                        probed_caps = Some((sess.config_options, by_model_typed, tier_name, cmds));
                     }
                 }
                 Ok(())
@@ -3337,8 +3337,8 @@ impl AcpdEngine {
 
         // Lazily hydrate AgentDescriptor capabilities from live ACP sessions so headless
         // `acpd-daemon` nodes advertise real models/effort/modes with zero startup spawn cost.
-        if !observed_config_options.is_empty() || observed_tier.is_some() {
-            if self
+        if (!observed_config_options.is_empty() || observed_tier.is_some())
+            && self
                 .cache_agent_capabilities(
                     &agent_id,
                     &observed_config_options,
@@ -3347,9 +3347,8 @@ impl AcpdEngine {
                     None,
                 )
                 .await
-            {
-                self.emit(self.build_incremental_inventory_envelope().await);
-            }
+        {
+            self.emit(self.build_incremental_inventory_envelope().await);
         }
 
         // Apply any initial or cold-session preferences (model -> thought_level -> mode)
@@ -3416,7 +3415,10 @@ impl AcpdEngine {
             if !current_val.is_empty() && current_val == desired {
                 continue;
             }
-            match client.set_config_option(acp_sid, &config_id, &desired).await {
+            match client
+                .set_config_option(acp_sid, &config_id, &desired)
+                .await
+            {
                 Ok(res) => {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(session_id) {
@@ -3495,10 +3497,39 @@ impl AcpdEngine {
                         warn!(session_id = %session_id, error = %msg, "ACP protocol error");
                     }
                     PeerEvent::Closed => {
+                        engine
+                            .cancel_pending_approvals_for_session(&session_id)
+                            .await;
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
+                            let was_live = sess.live.take().is_some();
                             sess.state.header.is_connected = false;
-                            sess.live = None;
+                            if was_live
+                                && matches!(
+                                    sess.state.header.status,
+                                    SessionStatus::Running
+                                        | SessionStatus::Connecting
+                                        | SessionStatus::NeedsPermission
+                                )
+                            {
+                                let now = now_rfc3339();
+                                let mut ops = sess.state.finalize_all_open_entries(
+                                    &now,
+                                    crate::acp::ToolCallStatus::Failed,
+                                );
+                                sess.state.header.status = SessionStatus::Error;
+                                sess.state.header.activity_state = AgentActivityState::Error;
+                                sess.state.header.updated_at = Some(now);
+                                ops.push(TranscriptDeltaOp::StatusUpdate {
+                                    status: SessionStatus::Error,
+                                    activity_state: AgentActivityState::Error,
+                                    detail: Some(
+                                        "Agent connection closed unexpectedly.".to_string(),
+                                    ),
+                                    last_stop_reason: None,
+                                });
+                                engine.push_ops_and_maybe_flush(sess, ops);
+                            }
                         }
                         break;
                     }
@@ -3824,16 +3855,22 @@ impl AcpdEngine {
     }
 
     async fn mark_session_error(&self, session_id: &str, message: String) {
+        self.cancel_pending_approvals_for_session(session_id).await;
         let mut map = self.inner.sessions.lock().await;
         if let Some(sess) = map.get_mut(session_id) {
+            let now = now_rfc3339();
+            let mut ops = sess
+                .state
+                .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
             sess.state.header.status = SessionStatus::Error;
             sess.state.header.activity_state = AgentActivityState::Error;
-            let mut ops = vec![TranscriptDeltaOp::StatusUpdate {
+            sess.state.header.updated_at = Some(now);
+            ops.push(TranscriptDeltaOp::StatusUpdate {
                 status: SessionStatus::Error,
                 activity_state: AgentActivityState::Error,
                 detail: Some(message),
                 last_stop_reason: None,
-            }];
+            });
             if !sess.queued_prompts.is_empty() {
                 sess.is_queue_paused = true;
                 sess.queue_pause_reason = Some("error".to_string());

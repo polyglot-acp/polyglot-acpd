@@ -708,7 +708,12 @@ impl SessionState {
         now: &str,
         turn_duration_ms: Option<u64>,
     ) -> Vec<TranscriptDeltaOp> {
-        let mut ops = self.finalize_streaming_tail(now);
+        let tool_terminal_status = if result.stop_reason == StopReason::Cancelled {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        };
+        let mut ops = self.finalize_all_open_entries(now, tool_terminal_status);
         self.turn_stop_reasons.push(result.stop_reason);
         if let Some(usage) = &result.usage {
             self.usage.last_turn_usage = Some(usage.clone());
@@ -789,6 +794,76 @@ impl SessionState {
                 });
             }
             _ => {}
+        }
+        ops
+    }
+
+    /// Closes every lingering streaming thought / assistant message and settles
+    /// any unresolved `pending` / `in_progress` tool calls to `tool_terminal_status`.
+    ///
+    /// Called on turn completion, cancellation, error, and unexpected agent disconnect
+    /// so async background commands whose ACP provider omits a final `tool_call_update`
+    /// never remain permanently stuck in `in_progress` across snapshots.
+    pub fn finalize_all_open_entries(
+        &mut self,
+        now: &str,
+        tool_terminal_status: ToolCallStatus,
+    ) -> Vec<TranscriptDeltaOp> {
+        let mut ops = Vec::new();
+        for entry in &mut self.entries {
+            match entry {
+                TranscriptEntry::Thought {
+                    id, completed_at, ..
+                } if completed_at.is_none() => {
+                    *completed_at = Some(now.to_string());
+                    ops.push(TranscriptDeltaOp::EntryFinalize {
+                        entry_id: id.clone(),
+                        completed_at: Some(now.to_string()),
+                        is_streaming: false,
+                        exit_code: None,
+                        duration_ms: None,
+                        turn_usage: None,
+                        turn_duration_ms: None,
+                    });
+                }
+                TranscriptEntry::AssistantMessage {
+                    id, is_streaming, ..
+                } if *is_streaming => {
+                    *is_streaming = false;
+                    ops.push(TranscriptDeltaOp::EntryFinalize {
+                        entry_id: id.clone(),
+                        completed_at: Some(now.to_string()),
+                        is_streaming: false,
+                        exit_code: None,
+                        duration_ms: None,
+                        turn_usage: None,
+                        turn_duration_ms: None,
+                    });
+                }
+                TranscriptEntry::ToolCall {
+                    id,
+                    tool_call_id,
+                    status,
+                    ..
+                } if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                    *status = tool_terminal_status;
+                    ops.push(TranscriptDeltaOp::ToolCallPatch {
+                        entry_id: id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        title: None,
+                        kind: None,
+                        status: Some(tool_terminal_status),
+                        locations: None,
+                        content: None,
+                        raw_input: None,
+                        raw_output: None,
+                        terminal_output_delta: None,
+                        terminal_meta_id: None,
+                        terminal_exit_code: None,
+                    });
+                }
+                _ => {}
+            }
         }
         ops
     }
@@ -1323,5 +1398,146 @@ mod tests {
                 other => panic!("unexpected frame {idx}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parses_tool_call_status_aliases_and_infers_terminal_exit_status() {
+        let done_update = parse_session_update(&serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_alias_1",
+            "status": "done"
+        }));
+        assert!(matches!(
+            done_update,
+            ParsedSessionUpdate::ToolCallUpdate {
+                status: Some(ToolCallStatus::Completed),
+                ..
+            }
+        ));
+
+        let cancelled_update = parse_session_update(&serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_alias_2",
+            "status": "cancelled"
+        }));
+        assert!(matches!(
+            cancelled_update,
+            ParsedSessionUpdate::ToolCallUpdate {
+                status: Some(ToolCallStatus::Failed),
+                ..
+            }
+        ));
+
+        let term_exit_update = parse_session_update(&serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc_term_1",
+            "_meta": { "terminal_exit": { "terminal_id": "term_1", "exit_code": 0 } }
+        }));
+        assert!(matches!(
+            term_exit_update,
+            ParsedSessionUpdate::ToolCallUpdate {
+                status: Some(ToolCallStatus::Completed),
+                terminal_exit_code: Some(0),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn apply_turn_result_settles_lingering_in_progress_tool_calls() {
+        let now = "2026-12-14T16:50:00Z";
+        let mut state = SessionState::new("s_bg", None, None, "/repo", "agy", "Test", now);
+        state.apply_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "bg_cmd_1".to_string(),
+                title: "hostname".to_string(),
+                kind: Some("execute".to_string()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+            },
+            now,
+        );
+        state.apply_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "All done!".to_string(),
+                message_id: None,
+                phase: None,
+            },
+            now,
+        );
+
+        let ops = state.apply_turn_result(
+            &SessionPromptResult {
+                stop_reason: StopReason::EndTurn,
+                usage: None,
+                meta: None,
+            },
+            now,
+            Some(1200),
+        );
+
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            TranscriptDeltaOp::ToolCallPatch {
+                tool_call_id,
+                status: Some(ToolCallStatus::Completed),
+                ..
+            } if tool_call_id == "bg_cmd_1"
+        )));
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            TranscriptDeltaOp::EntryFinalize {
+                is_streaming: false,
+                ..
+            }
+        )));
+        assert!(matches!(
+            &state.entries[0],
+            TranscriptEntry::ToolCall {
+                status: ToolCallStatus::Completed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &state.entries[1],
+            TranscriptEntry::AssistantMessage {
+                is_streaming: false,
+                ..
+            }
+        ));
+
+        // Cancelled turn settles unresolved tool calls as Failed.
+        state.apply_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "bg_cmd_2".to_string(),
+                title: "sleep 60".to_string(),
+                kind: Some("execute".to_string()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+            },
+            now,
+        );
+        state.apply_turn_result(
+            &SessionPromptResult {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+                meta: None,
+            },
+            now,
+            Some(500),
+        );
+        assert!(matches!(
+            state.entries.last(),
+            Some(TranscriptEntry::ToolCall {
+                status: ToolCallStatus::Failed,
+                ..
+            })
+        ));
     }
 }
