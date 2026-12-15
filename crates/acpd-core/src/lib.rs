@@ -10,6 +10,7 @@ pub mod hub;
 pub mod process;
 pub mod provider;
 pub mod reducer;
+pub mod semantic;
 pub mod sync;
 pub mod transfer;
 pub mod transport;

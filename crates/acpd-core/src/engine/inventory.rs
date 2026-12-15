@@ -121,6 +121,7 @@ impl AcpdEngine {
         model_config_options: Option<BTreeMap<String, Vec<ConfigOption>>>,
         tier_label: Option<String>,
         commands: Option<Vec<AvailableCommand>>,
+        supports_native_steer: Option<bool>,
     ) -> bool {
         let mut agents = self.inner.agents.lock().await;
         let Some(agent) = agents.iter_mut().find(|a| a.id == agent_id) else {
@@ -147,6 +148,12 @@ impl AcpdEngine {
         if let Some(cmds) = commands {
             if !cmds.is_empty() && agent.available_commands != cmds {
                 agent.available_commands = cmds;
+                changed = true;
+            }
+        }
+        if let Some(native_steer) = supports_native_steer {
+            if agent.supports_native_steer != native_steer {
+                agent.supports_native_steer = native_steer;
                 changed = true;
             }
         }

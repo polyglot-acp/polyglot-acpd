@@ -33,18 +33,19 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::acp::{ContentBlock, InitializeResult};
+use crate::acp::{ContentBlock, InitializeResult, TokenUsage};
 use crate::client::AcpClient;
 use crate::coalescer::DeltaCoalescer;
 use crate::error::{AcpdError, Result};
 use crate::hub::{
     AckPayload, AgentDescriptor, ApprovalRequestedEvent, Envelope, ErrorPayload, InboundCommand,
     InboundParseError, NodeKind, PlatformKind, ProjectRecord, PromptAttachmentSummary,
-    ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, TranscriptDeltaOp,
+    ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase, TranscriptDeltaOp,
 };
 use crate::process::{ManagedChild, SpawnConfig};
 use crate::provider::{load_providers_from_dir, ProviderManifest};
 use crate::reducer::SessionState;
+use crate::semantic::SemanticEventAggregator;
 use crate::sync::{DeltaRingBuffer, IdempotencyWindow};
 use crate::transfer::FileTransferManager;
 use crate::transport::{JsonRpcPeer, PeerEvent, RequestResponder};
@@ -176,6 +177,8 @@ pub(super) struct QueuedPrompt {
     pub(super) source_session_title: Option<String>,
     pub(super) delegation_depth: Option<u32>,
     pub(super) delegation_chain: Vec<String>,
+    pub(super) config_overrides: BTreeMap<String, String>,
+    pub(super) restore_config_after_turn: BTreeMap<String, String>,
     pub(super) created_at: String,
 }
 
@@ -192,6 +195,8 @@ impl QueuedPrompt {
             source_session_title: self.source_session_title.clone(),
             delegation_depth: self.delegation_depth,
             delegation_chain: self.delegation_chain.clone(),
+            config_overrides: self.config_overrides.clone(),
+            restore_config_after_turn: self.restore_config_after_turn.clone(),
             created_at: Some(self.created_at.clone()),
         }
     }
@@ -210,6 +215,8 @@ impl QueuedPrompt {
             source_session_title: rec.source_session_title,
             delegation_depth: rec.delegation_depth,
             delegation_chain: rec.delegation_chain,
+            config_overrides: rec.config_overrides,
+            restore_config_after_turn: rec.restore_config_after_turn,
             created_at: rec.created_at.unwrap_or_else(now_rfc3339),
         }
     }
@@ -251,6 +258,23 @@ pub(super) struct ManagedSession {
     pub(super) queued_prompts: VecDeque<QueuedPrompt>,
     pub(super) is_queue_paused: bool,
     pub(super) queue_pause_reason: Option<String>,
+    /// Dedicated mid-turn steer buffer (strictly separate from FIFO `queued_prompts`, ADR-0002).
+    pub(super) steer_buffer: VecDeque<QueuedPrompt>,
+    pub(super) steer_phase: SteerPhase,
+    /// Synchronous L1 -> L2 semantic event aggregator (`tool.*`, `background.*`).
+    pub(super) semantic: SemanticEventAggregator,
+    /// Monotonic generation incremented each time a foreground turn starts.
+    pub(super) active_turn_gen: u64,
+    /// Monotonic tick incremented on every inbound L1 update to debounce background-wait yields.
+    pub(super) last_update_tick: u64,
+    /// Oneshot fired when L2 confirms the foreground turn yielded to detached background waiting.
+    pub(super) foreground_yield_tx: Option<oneshot::Sender<()>>,
+    /// Turn generation of a lingering `session/prompt` RPC waiting solely on background tasks.
+    pub(super) detached_bg_wait_gen: Option<u64>,
+    /// Most recent per-step `turnUsage` observed in `usage_update` (used on soft background yield).
+    pub(super) last_step_turn_usage: Option<TokenUsage>,
+    /// Config updates requested while a turn is busy, deferred safely to turn boundaries.
+    pub(super) deferred_config_updates: BTreeMap<String, String>,
     pub(super) pending_handoff_context: Option<String>,
     pub(super) hydrated_fallback_summary: Option<String>,
     pub(super) replaying_load: bool,
@@ -283,6 +307,15 @@ impl ManagedSession {
             queued_prompts: VecDeque::new(),
             is_queue_paused: false,
             queue_pause_reason: None,
+            steer_buffer: VecDeque::new(),
+            steer_phase: SteerPhase::Idle,
+            semantic: SemanticEventAggregator::default(),
+            active_turn_gen: 0,
+            last_update_tick: 0,
+            foreground_yield_tx: None,
+            detached_bg_wait_gen: None,
+            last_step_turn_usage: None,
+            deferred_config_updates: BTreeMap::new(),
             pending_handoff_context: None,
             hydrated_fallback_summary: None,
             replaying_load: false,
@@ -302,6 +335,26 @@ impl ManagedSession {
             queued_prompts: self.queue_records(),
             is_paused: self.is_queue_paused,
             pause_reason: self.queue_pause_reason.clone(),
+        }
+    }
+
+    pub(super) fn steer_buffer_records(&self) -> Vec<QueuedPromptRecord> {
+        self.steer_buffer
+            .iter()
+            .map(QueuedPrompt::to_record)
+            .collect()
+    }
+
+    pub(super) fn steer_state_update_op(&self) -> TranscriptDeltaOp {
+        TranscriptDeltaOp::SteerStateUpdate {
+            phase: self.steer_phase,
+            buffered_prompts: self.steer_buffer_records(),
+        }
+    }
+
+    pub(super) fn background_tasks_replace_op(&self) -> TranscriptDeltaOp {
+        TranscriptDeltaOp::BackgroundTasksReplace {
+            tasks: self.semantic.background_tasks_snapshot(),
         }
     }
 

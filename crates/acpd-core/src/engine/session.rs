@@ -10,9 +10,9 @@ use crate::hub::{
     SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
     SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest, SessionHeader,
     SessionHydrateRequest, SessionIdRequest, SessionListResult, SessionSearchHit,
-    SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent, SessionSubscribeRequest,
-    SessionSwitchProviderRequest, SessionUnsubscribeRequest, SessionUpdateRequest,
-    TranscriptDeltaOp, TranscriptEntry,
+    SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent, SessionStatus,
+    SessionSubscribeRequest, SessionSwitchProviderRequest, SessionUnsubscribeRequest,
+    SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
 use crate::reducer::{entry_id_of, entry_searchable_text, SessionState};
@@ -220,7 +220,14 @@ impl AcpdEngine {
             .into_iter()
             .map(QueuedPrompt::from_record)
             .collect();
+        managed.is_queue_paused = req.is_queue_paused;
+        managed.queue_pause_reason = req.queue_pause_reason;
         managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
+        if let Some(manifest) = self.find_manifest(&req.agent_id).await {
+            managed
+                .semantic
+                .set_background_tool_names(manifest.extensions.background_tool_names);
+        }
         let header = managed.state.header.clone();
 
         {
@@ -445,6 +452,11 @@ impl AcpdEngine {
             let agents = self.inner.agents.lock().await;
             agents.iter().find(|a| a.id == req.target_agent_id).cloned()
         };
+        let target_manifest_bg_tools = self
+            .find_manifest(&req.target_agent_id)
+            .await
+            .map(|m| m.extensions.background_tool_names)
+            .unwrap_or_default();
         let (header, old_live, snapshot_to_emit) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
@@ -455,6 +467,18 @@ impl AcpdEngine {
                 );
                 return;
             };
+            if matches!(
+                sess.state.header.status,
+                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
+            ) {
+                drop(map);
+                self.emit_error(
+                    corr_id,
+                    "session_busy",
+                    "cannot switch provider while a turn is running".to_string(),
+                );
+                return;
+            }
             let from_agent_id = sess.state.header.agent_id.clone();
             if from_agent_id == req.target_agent_id {
                 let h = sess.state.header.clone();
@@ -464,6 +488,9 @@ impl AcpdEngine {
             }
             let old_live = sess.live.take();
             sess.state.header.is_connected = false;
+            sess.deferred_config_updates.clear();
+            sess.semantic
+                .set_background_tool_names(target_manifest_bg_tools);
             let target_affinity = sess.provider_affinities.get(&req.target_agent_id).cloned();
             sess.state.acp_session_id = target_affinity.as_ref().map(|a| a.acp_session_id.clone());
             sess.state.header.is_cold_restored = target_affinity.is_some();
@@ -946,7 +973,7 @@ impl AcpdEngine {
             return;
         }
 
-        let (live_client, acp_sid) = {
+        let (live_client, acp_sid, is_busy) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -959,51 +986,66 @@ impl AcpdEngine {
             if req.config_id == "mode" {
                 sess.bypass_permissions = false;
             }
+            let busy = matches!(
+                sess.state.header.status,
+                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
+            );
+            if busy {
+                // Defer live ACP `session/set_config_option` until the turn boundary (ADR-0002)
+                // while immediately updating staged session config for UI & upcoming queued prompts.
+                sess.deferred_config_updates
+                    .insert(req.config_id.clone(), req.value.clone());
+            } else {
+                sess.deferred_config_updates.remove(&req.config_id);
+            }
             (
                 sess.live.as_ref().map(|l| l.client.clone()),
                 sess.state.acp_session_id.clone(),
+                busy,
             )
         };
 
-        if let (Some(client), Some(acp_sid)) = (live_client, acp_sid) {
-            match client
-                .set_config_option(&acp_sid, &req.config_id, &req.value)
-                .await
-            {
-                Ok(res) => {
-                    let mut map = self.inner.sessions.lock().await;
-                    if let Some(sess) = map.get_mut(&req.session_id) {
-                        let now = now_rfc3339();
-                        let ops = sess.state.apply_update(
-                            &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
-                                config_options: res.config_options,
-                            },
-                            &now,
-                        );
-                        self.push_ops_and_maybe_flush(sess, ops);
-                        let header = sess.state.header.clone();
-                        drop(map);
-                        self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
-                        self.emit(self.build_incremental_inventory_envelope().await);
+        if !is_busy {
+            if let (Some(client), Some(acp_sid)) = (live_client, acp_sid) {
+                match client
+                    .set_config_option(&acp_sid, &req.config_id, &req.value)
+                    .await
+                {
+                    Ok(res) => {
+                        let mut map = self.inner.sessions.lock().await;
+                        if let Some(sess) = map.get_mut(&req.session_id) {
+                            let now = now_rfc3339();
+                            let ops = sess.state.apply_update(
+                                &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
+                                    config_options: res.config_options,
+                                },
+                                &now,
+                            );
+                            self.push_ops_and_maybe_flush(sess, ops);
+                            let header = sess.state.header.clone();
+                            drop(map);
+                            self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+                            self.emit(self.build_incremental_inventory_envelope().await);
+                            return;
+                        }
+                    }
+                    Err(err) if err.is_method_not_found() => {
+                        let legacy = if req.config_id == "model" {
+                            client.set_model(&acp_sid, &req.value).await
+                        } else if req.config_id == "mode" {
+                            client.set_mode(&acp_sid, &req.value).await
+                        } else {
+                            Err(err)
+                        };
+                        if let Err(lerr) = legacy {
+                            self.emit_error(corr_id, "config_update_failed", lerr.to_string());
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        self.emit_error(corr_id, "config_update_failed", err.to_string());
                         return;
                     }
-                }
-                Err(err) if err.is_method_not_found() => {
-                    let legacy = if req.config_id == "model" {
-                        client.set_model(&acp_sid, &req.value).await
-                    } else if req.config_id == "mode" {
-                        client.set_mode(&acp_sid, &req.value).await
-                    } else {
-                        Err(err)
-                    };
-                    if let Err(lerr) = legacy {
-                        self.emit_error(corr_id, "config_update_failed", lerr.to_string());
-                        return;
-                    }
-                }
-                Err(err) => {
-                    self.emit_error(corr_id, "config_update_failed", err.to_string());
-                    return;
                 }
             }
         }
@@ -1071,6 +1113,9 @@ pub(super) fn build_session_snapshot(
         is_queue_paused: sess.is_queue_paused,
         queue_pause_reason: sess.queue_pause_reason.clone(),
         bypass_permissions: sess.bypass_permissions,
+        steer_phase: sess.steer_phase,
+        steer_buffer: sess.steer_buffer_records(),
+        background_tasks: sess.semantic.background_tasks_snapshot(),
     }
 }
 

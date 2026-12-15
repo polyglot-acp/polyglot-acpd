@@ -340,7 +340,7 @@ impl SessionState {
                     commands: commands.clone(),
                 }]
             }
-            ParsedSessionUpdate::UsageUpdate { used, size } => {
+            ParsedSessionUpdate::UsageUpdate { used, size, .. } => {
                 self.usage.context_used = *used;
                 if *size > 0 {
                     self.usage.context_size = *size;
@@ -490,6 +490,7 @@ impl SessionState {
                 content,
                 raw_input,
                 raw_output,
+                ..
             } => {
                 let mut ops = self.finalize_streaming_tail(now);
                 // If a tool call with the same ID already exists, patch it instead of duplicating.
@@ -572,6 +573,7 @@ impl SessionState {
                 terminal_meta_id,
                 terminal_output_delta,
                 terminal_exit_code,
+                ..
             } => {
                 if let Some(TranscriptEntry::ToolCall {
                     id,
@@ -736,6 +738,7 @@ impl SessionState {
                 }
                 ops
             }
+            ParsedSessionUpdate::StateUpdate { .. } => Vec::new(),
             ParsedSessionUpdate::Unknown { update_type, .. } => {
                 self.unknown_updates_ignored.push(update_type.clone());
                 Vec::new()
@@ -743,19 +746,32 @@ impl SessionState {
         }
     }
 
-    /// Finalizes a completed `session/prompt` turn.
+    /// Finalizes a completed `session/prompt` turn, settling all unresolved foreground
+    /// entries while preserving detached background tool calls in `background_tool_ids`.
     pub fn apply_turn_result(
         &mut self,
         result: &SessionPromptResult,
         now: &str,
         turn_duration_ms: Option<u64>,
     ) -> Vec<TranscriptDeltaOp> {
+        let empty = std::collections::BTreeSet::new();
+        self.apply_turn_result_with_background(result, now, turn_duration_ms, &empty)
+    }
+
+    pub fn apply_turn_result_with_background(
+        &mut self,
+        result: &SessionPromptResult,
+        now: &str,
+        turn_duration_ms: Option<u64>,
+        background_tool_ids: &std::collections::BTreeSet<String>,
+    ) -> Vec<TranscriptDeltaOp> {
         let tool_terminal_status = if result.stop_reason == StopReason::Cancelled {
             ToolCallStatus::Failed
         } else {
             ToolCallStatus::Completed
         };
-        let mut ops = self.finalize_all_open_entries(now, tool_terminal_status);
+        let mut ops =
+            self.finalize_open_entries_excluding(now, tool_terminal_status, background_tool_ids);
         self.turn_stop_reasons.push(result.stop_reason);
         if let Some(usage) = &result.usage {
             self.usage.last_turn_usage = Some(usage.clone());
@@ -851,6 +867,18 @@ impl SessionState {
         now: &str,
         tool_terminal_status: ToolCallStatus,
     ) -> Vec<TranscriptDeltaOp> {
+        let empty = std::collections::BTreeSet::new();
+        self.finalize_open_entries_excluding(now, tool_terminal_status, &empty)
+    }
+
+    /// Closes open streaming thoughts/messages and settles unresolved foreground
+    /// `pending`/`in_progress` tool calls while excluding detached `background_tool_ids`.
+    pub fn finalize_open_entries_excluding(
+        &mut self,
+        now: &str,
+        tool_terminal_status: ToolCallStatus,
+        excluded_tool_ids: &std::collections::BTreeSet<String>,
+    ) -> Vec<TranscriptDeltaOp> {
         let mut ops = Vec::new();
         for entry in &mut self.entries {
             match entry {
@@ -887,7 +915,9 @@ impl SessionState {
                     tool_call_id,
                     status,
                     ..
-                } if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                } if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress)
+                    && !excluded_tool_ids.contains(tool_call_id) =>
+                {
                     *status = tool_terminal_status;
                     ops.push(TranscriptDeltaOp::ToolCallPatch {
                         entry_id: id.clone(),
@@ -1499,6 +1529,7 @@ mod tests {
                 content: vec![],
                 raw_input: None,
                 raw_output: None,
+                is_background_meta: false,
             },
             now,
         );
@@ -1562,6 +1593,7 @@ mod tests {
                 content: vec![],
                 raw_input: None,
                 raw_output: None,
+                is_background_meta: false,
             },
             now,
         );

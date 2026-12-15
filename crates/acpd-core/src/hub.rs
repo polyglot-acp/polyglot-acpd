@@ -709,6 +709,74 @@ pub enum TranscriptDeltaOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session_id: Option<String>,
     },
+    SteerStateUpdate {
+        phase: SteerPhase,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        buffered_prompts: Vec<QueuedPromptRecord>,
+    },
+    BackgroundTasksReplace {
+        tasks: Vec<BackgroundTaskRecord>,
+    },
+}
+
+/// Mid-turn steering lifecycle phase for Tier-2 graceful / hard interruption (ADR-0002).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerPhase {
+    #[default]
+    Idle,
+    AwaitingToolBoundary,
+    Cancelling,
+}
+
+impl SteerPhase {
+    pub fn is_idle(&self) -> bool {
+        *self == Self::Idle
+    }
+}
+
+/// Kind of detached / long-running background activity tracked independently of foreground turns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskKind {
+    Timer,
+    Cron,
+    Daemon,
+    Monitor,
+    Subagent,
+    Terminal,
+    ToolCall,
+    #[default]
+    Other,
+}
+
+/// Lifecycle status of a detached background task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// Detached background / scheduled / monitoring task tracked outside foreground turn settlement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub kind: BackgroundTaskKind,
+    #[serde(default)]
+    pub status: BackgroundTaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Per-provider native ACP session affinity returned to the Control Plane / Host for storage.
@@ -742,6 +810,10 @@ pub struct QueuedPromptRecord {
     pub delegation_depth: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restore_config_after_turn: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
@@ -881,6 +953,12 @@ pub struct PromptSendRequest {
     pub env_overrides: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_permissions: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restore_config_after_turn: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_interrupt: bool,
 }
 
 /// `orchestration.send_to_session` cross-session/cross-device dispatch request.
@@ -1025,6 +1103,10 @@ pub struct SessionHydrateRequest {
     pub bypass_permissions: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<QueuedPromptRecord>,
+    #[serde(default)]
+    pub is_queue_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1054,6 +1136,12 @@ pub struct SessionUpdateRequest {
     pub env_overrides: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_permissions: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restore_config_after_turn: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub force_interrupt: bool,
 }
 
 /// `session.delete` request payload.
@@ -1186,10 +1274,6 @@ pub struct PromptQueueControlRequest {
     pub blocks: Option<Vec<ContentBlock>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_mode_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub old_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
 }
@@ -1386,6 +1470,12 @@ pub struct SessionSnapshotEvent {
     pub queue_pause_reason: Option<String>,
     #[serde(default)]
     pub bypass_permissions: bool,
+    #[serde(default, skip_serializing_if = "SteerPhase::is_idle")]
+    pub steer_phase: SteerPhase,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steer_buffer: Vec<QueuedPromptRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<BackgroundTaskRecord>,
 }
 
 /// `prompt.cancel` request payload.

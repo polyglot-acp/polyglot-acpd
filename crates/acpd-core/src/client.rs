@@ -10,6 +10,21 @@ use crate::error::Result;
 use crate::transport::JsonRpcPeer;
 use crate::ACP_PROTOCOL_VERSION;
 
+/// Outcome returned by native mid-turn steering (`_session/steering` or custom steer RPC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// Prompt was natively injected into the active running turn.
+    Injected,
+    /// Session was already idle (opt-in `idleBehavior: "promptRequired"`); caller should send a standard `session/prompt`.
+    PromptRequired,
+    /// Adapter started a new turn directly from the steering prompt (legacy behavior).
+    StartedNewTurn,
+    /// Adapter accepted the RPC but rejected the steer payload (`outcome: "failed"`).
+    Failed,
+    /// Server replied `-32601 Method not found`; caller should try fallback method or Tier-2 graceful interrupt.
+    UnsupportedMethod,
+}
+
 /// Typed client speaking ACP v1 + Polyglot extension RPCs over a [`JsonRpcPeer`].
 #[derive(Clone)]
 pub struct AcpClient {
@@ -214,32 +229,49 @@ impl AcpClient {
             .await
     }
 
-    /// Sends a native mid-turn steering prompt (`session/steer` or custom method).
-    /// Returns `Ok(false)` when the server replies `-32601 Method not found`.
+    /// Sends a native mid-turn steering prompt (`_session/steering` with
+    /// `_meta.steering.idleBehavior: "promptRequired"`, or a custom `steerMethod`).
     pub async fn steer_prompt(
         &self,
         session_id: &str,
         prompt: Vec<ContentBlock>,
         method: &str,
-    ) -> Result<bool> {
+    ) -> Result<SteerOutcome> {
         let method = if method.trim().is_empty() {
-            "session/steer"
+            "_session/steering"
         } else {
-            method
+            method.trim()
         };
-        match self
-            .peer
-            .send_request(
-                method,
-                Some(json!({
-                    "sessionId": session_id,
-                    "prompt": prompt,
-                })),
-            )
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(err) if err.is_method_not_found() => Ok(false),
+        let mut params = json!({
+            "sessionId": session_id,
+            "prompt": prompt,
+        });
+        if method == "_session/steering" {
+            params["_meta"] = json!({
+                "steering": {
+                    "idleBehavior": "promptRequired"
+                }
+            });
+        }
+        match self.peer.send_request(method, Some(params)).await {
+            Ok(raw) => {
+                let outcome_str = raw
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                match outcome_str.as_deref() {
+                    Some("injected") | None => Ok(SteerOutcome::Injected),
+                    Some("promptrequired") | Some("prompt_required") => {
+                        Ok(SteerOutcome::PromptRequired)
+                    }
+                    Some("startednewturn") | Some("started_new_turn") => {
+                        Ok(SteerOutcome::StartedNewTurn)
+                    }
+                    Some("failed") => Ok(SteerOutcome::Failed),
+                    Some(_) => Ok(SteerOutcome::Injected),
+                }
+            }
+            Err(err) if err.is_method_not_found() => Ok(SteerOutcome::UnsupportedMethod),
             Err(err) => Err(err),
         }
     }

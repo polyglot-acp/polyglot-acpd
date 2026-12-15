@@ -928,7 +928,40 @@
           "type": "array",
           "items": { "type": "string" }
         },
+        "configOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "restoreConfigAfterTurn": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "senderDeviceName": { "type": ["string", "null"] },
+        "createdAt": { "type": ["string", "null"], "format": "date-time" },
         "createdAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SteerPhase": {
+      "type": "string",
+      "enum": ["idle", "awaiting_tool_boundary", "cancelling"],
+      "default": "idle"
+    },
+    "BackgroundTaskKind": {
+      "type": "string",
+      "enum": ["timer", "cron", "daemon", "monitor", "subagent", "terminal", "tool_call", "other"]
+    },
+    "BackgroundTaskRecord": {
+      "type": "object",
+      "required": ["id", "title", "kind", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "toolCallId": { "type": ["string", "null"] },
+        "title": { "type": "string" },
+        "kind": { "$ref": "#/$defs/BackgroundTaskKind" },
+        "status": { "type": "string", "enum": ["running", "completed", "failed", "stopped"] },
+        "startedAt": { "type": ["string", "null"], "format": "date-time" },
+        "detail": { "type": ["string", "null"] }
       }
     },
     "ToolCallLocation": {
@@ -1242,6 +1275,15 @@
         },
         "isQueuePaused": { "type": "boolean", "default": false },
         "queuePauseReason": { "$ref": "#/$defs/PromptQueuePauseReason" },
+        "steerPhase": { "$ref": "#/$defs/SteerPhase" },
+        "steerBuffer": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/QueuedPromptItem" }
+        },
+        "backgroundTasks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BackgroundTaskRecord" }
+        },
         "consolidatedDiffs": {
           "type": "array",
           "items": { "$ref": "#/$defs/SessionDiffEntry" }
@@ -1410,7 +1452,7 @@
           }
         },
         {
-          "description": "Canonical full-queue replacement emitted by acpd-core whenever prompts are enqueued, drained, paused, resumed, promoted, reordered, removed, or cleared.",
+          "description": "Canonical full-queue replacement emitted by acpd-core whenever prompts are enqueued, drained, paused, resumed, updated, removed, or cleared.",
           "type": "object",
           "required": ["op", "queuedPrompts", "isPaused"],
           "additionalProperties": false,
@@ -1437,6 +1479,31 @@
             "activeTierLabel": { "type": ["string", "null"] },
             "agentId": { "type": "string" },
             "bypassPermissions": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "phase"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "steer_state_update" },
+            "phase": { "$ref": "#/$defs/SteerPhase" },
+            "bufferedPrompts": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/QueuedPromptItem" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "tasks"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "background_tasks_replace" },
+            "tasks": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/BackgroundTaskRecord" }
+            }
           }
         }
       ]
@@ -1609,7 +1676,7 @@
       }
     },
     "PromptSendRequest": {
-      "description": "Sends a prompt to a session. Clients MUST keep input active while a turn is running: `enqueue` queues the prompt to auto-drain after the active turn; `steer` injects mid-turn via native `session/steer` or falls back to cancel + front-of-queue immediate execution.",
+      "description": "Sends a prompt to a session. Clients MUST keep input active while a turn is running: `enqueue` appends to the strict FIFO queue; `steer` bypasses the queue via native `_session/steering` or Tier-2 tool-boundary graceful interrupt (escalating to immediate cancel on `forceInterrupt` or repeat trigger).",
       "type": "object",
       "required": ["sessionId", "prompt"],
       "additionalProperties": false,
@@ -1626,7 +1693,17 @@
           "enum": ["normal", "steer", "enqueue"],
           "default": "normal"
         },
-        "clientMessageId": { "type": "string" }
+        "clientMessageId": { "type": "string" },
+        "senderDeviceName": { "type": ["string", "null"] },
+        "configOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "restoreConfigAfterTurn": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "forceInterrupt": { "type": "boolean", "default": false }
       }
     },
     "PromptCancelRequest": {
@@ -1645,13 +1722,12 @@
         "sessionId": { "type": "string", "minLength": 1 },
         "action": {
           "type": "string",
-          "enum": ["pause", "resume", "remove", "reorder", "clear", "promote", "update"]
+          "enum": ["pause", "resume", "remove", "clear", "update"]
         },
         "itemId": { "type": "string" },
         "text": { "type": "string" },
-        "targetIndex": { "type": "integer", "minimum": 0 },
-        "oldIndex": { "type": "integer", "minimum": 0 },
-        "newIndex": { "type": "integer", "minimum": 0 },
+        "blocks": { "type": "array" },
+        "workflowModeName": { "type": ["string", "null"] },
         "pauseReason": { "type": ["string", "null"] }
       }
     },

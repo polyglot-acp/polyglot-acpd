@@ -73,6 +73,8 @@ impl DeltaCoalescer {
                 | TranscriptDeltaOp::TitleUpdate { .. }
                 | TranscriptDeltaOp::QueueReplace { .. }
                 | TranscriptDeltaOp::AffinitiesReplace { .. }
+                | TranscriptDeltaOp::SteerStateUpdate { .. }
+                | TranscriptDeltaOp::BackgroundTasksReplace { .. }
         );
 
         match (self.pending.last_mut(), &op) {

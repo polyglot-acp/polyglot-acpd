@@ -512,7 +512,7 @@
       }
     },
     "SteerPromptParams": {
-      "description": "Parameters for native mid-turn steering (`session/steer` or provider-advertised custom `steerMethod`). Server responds with -32601 Method not found when unsupported, triggering cancel-and-send fallback.",
+      "description": "Parameters for native mid-turn steering (`_session/steering` with `_meta.steering.idleBehavior: \"promptRequired\"`, or provider-advertised custom `steerMethod`). Server responds with `outcome: injected | promptRequired | startedNewTurn | failed`, or -32601 Method not found when unsupported (triggering Tier-2 tool-boundary graceful interrupt).",
       "type": "object",
       "required": ["sessionId", "prompt"],
       "additionalProperties": false,
@@ -521,6 +521,10 @@
         "prompt": {
           "type": "array",
           "items": { "$ref": "#/$defs/ContentBlock" }
+        },
+        "_meta": {
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },

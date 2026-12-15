@@ -10,9 +10,11 @@ use crate::acp::{parse_session_update, SessionUpdateNotification};
 use crate::client::AcpClient;
 use crate::error::{AcpdError, Result};
 use crate::hub::{
-    AgentActivityState, ProviderAffinityRecord, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
+    AgentActivityState, ProviderAffinityRecord, SessionStatus, SteerPhase, TranscriptDeltaOp,
+    TranscriptEntry,
 };
 use crate::now_rfc3339;
+use crate::semantic::SemanticEvent;
 use crate::transport::PeerEvent;
 
 use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
@@ -193,10 +195,13 @@ impl AcpdEngine {
         let acp_sid = session_result.session_id.clone();
         let observed_config_options = session_result.config_options.clone();
         let observed_tier = session_result.tier_name();
+        let observed_native_steer = init_result.supports_native_steer();
+        let manifest_bg_tools = manifest.extensions.background_tool_names.clone();
         let (pref_model, pref_thought, pref_mode) = {
             let mut map = self.inner.sessions.lock().await;
             let mut prefs = (None, None, None);
             if let Some(sess) = map.get_mut(session_id) {
+                sess.semantic.set_background_tool_names(manifest_bg_tools);
                 let mut ops = sess
                     .state
                     .apply_session_new(&session_result, &now_rfc3339());
@@ -247,17 +252,17 @@ impl AcpdEngine {
         };
 
         // Lazily hydrate AgentDescriptor capabilities from live ACP sessions so headless
-        // `acpd-daemon` nodes advertise real models/effort/modes with zero startup spawn cost.
-        if (!observed_config_options.is_empty() || observed_tier.is_some())
-            && self
-                .cache_agent_capabilities(
-                    &agent_id,
-                    &observed_config_options,
-                    None,
-                    observed_tier,
-                    None,
-                )
-                .await
+        // `acpd-daemon` nodes advertise real models/effort/modes/steer with zero startup spawn cost.
+        if self
+            .cache_agent_capabilities(
+                &agent_id,
+                &observed_config_options,
+                None,
+                observed_tier,
+                None,
+                Some(observed_native_steer),
+            )
+            .await
         {
             self.emit(self.build_incremental_inventory_envelope().await);
         }
@@ -385,23 +390,129 @@ impl AcpdEngine {
                                 continue;
                             };
                             let parsed = parse_session_update(&notif.update);
-                            let mut map = engine.inner.sessions.lock().await;
-                            if let Some(sess) = map.get_mut(&session_id) {
-                                // During Tier-2 `session/load`, suppress replayed chat entries that
-                                // are already hydrated while still accepting metadata/config.
-                                if sess.replaying_load
-                                    && matches!(
-                                        parsed,
-                                        crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
-                                            | crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
-                                            | crate::acp::ParsedSessionUpdate::ToolCall { .. }
-                                            | crate::acp::ParsedSessionUpdate::ToolCallUpdate { .. }
-                                    )
-                                {
-                                    continue;
+                            let mut boundary_cancel: Option<(AcpClient, String)> = None;
+                            let mut schedule_bg_yield: Option<(u64, u64)> = None;
+                            {
+                                let mut map = engine.inner.sessions.lock().await;
+                                if let Some(sess) = map.get_mut(&session_id) {
+                                    // During Tier-2 `session/load`, suppress replayed chat entries that
+                                    // are already hydrated while still accepting metadata/config.
+                                    if sess.replaying_load
+                                        && matches!(
+                                            parsed,
+                                            crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
+                                                | crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
+                                                | crate::acp::ParsedSessionUpdate::ToolCall { .. }
+                                                | crate::acp::ParsedSessionUpdate::ToolCallUpdate { .. }
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    sess.last_update_tick = sess.last_update_tick.wrapping_add(1);
+                                    if let crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                        turn_usage: Some(ref tu),
+                                        ..
+                                    } = parsed
+                                    {
+                                        sess.last_step_turn_usage = Some(tu.clone());
+                                    }
+                                    let now = now_rfc3339();
+                                    let mut ops = Vec::new();
+                                    // Proactive background-timer wakeup: if the foreground turn had
+                                    // yielded cleanly to `Idle` while a detached `session/prompt`
+                                    // waited on background tasks, wake the session cleanly back to
+                                    // `Running` as soon as the agent streams new output/thoughts/tools.
+                                    if sess.state.header.status == SessionStatus::Idle
+                                        && sess.detached_bg_wait_gen.is_some()
+                                        && matches!(
+                                            parsed,
+                                            crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
+                                                | crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
+                                                | crate::acp::ParsedSessionUpdate::ToolCall { .. }
+                                        )
+                                    {
+                                        let next_act = match parsed {
+                                            crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. } => {
+                                                AgentActivityState::Thinking
+                                            }
+                                            crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. } => {
+                                                AgentActivityState::Talking
+                                            }
+                                            _ => AgentActivityState::Working,
+                                        };
+                                        sess.state.header.status = SessionStatus::Running;
+                                        sess.state.header.activity_state = next_act;
+                                        ops.push(TranscriptDeltaOp::StatusUpdate {
+                                            status: SessionStatus::Running,
+                                            activity_state: next_act,
+                                            detail: None,
+                                            last_stop_reason: None,
+                                        });
+                                    }
+                                    ops.extend(sess.state.apply_update(&parsed, &now));
+                                    let semantic_events = sess.semantic.observe_update(&parsed, &now);
+                                    if sess.semantic.take_background_dirty() {
+                                        ops.push(sess.background_tasks_replace_op());
+                                    }
+                                    let reached_boundary = semantic_events.iter().any(|ev| {
+                                        matches!(ev, SemanticEvent::ToolBoundaryReached { .. })
+                                    });
+                                    if reached_boundary
+                                        && sess.steer_phase == SteerPhase::AwaitingToolBoundary
+                                        && !sess.steer_buffer.is_empty()
+                                    {
+                                        sess.steer_phase = SteerPhase::Cancelling;
+                                        ops.push(sess.steer_state_update_op());
+                                        if let (Some(live), Some(acp_sid)) =
+                                            (sess.live.as_ref(), sess.state.acp_session_id.clone())
+                                        {
+                                            boundary_cancel = Some((live.client.clone(), acp_sid));
+                                        }
+                                    }
+                                    let bg_wait_candidate = semantic_events.iter().any(|ev| {
+                                        matches!(ev, SemanticEvent::BackgroundWaitCandidate { .. })
+                                    });
+                                    if bg_wait_candidate
+                                        && matches!(
+                                            sess.state.header.status,
+                                            SessionStatus::Running | SessionStatus::Connecting
+                                        )
+                                        && sess.foreground_yield_tx.is_some()
+                                    {
+                                        schedule_bg_yield =
+                                            Some((sess.active_turn_gen, sess.last_update_tick));
+                                    }
+                                    engine.push_ops_and_maybe_flush(sess, ops);
                                 }
-                                let ops = sess.state.apply_update(&parsed, &now_rfc3339());
-                                engine.push_ops_and_maybe_flush(sess, ops);
+                            }
+                            if let Some((expected_gen, expected_tick)) = schedule_bg_yield {
+                                let engine_yield = engine.clone();
+                                let sid_yield = session_id.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    let mut map = engine_yield.inner.sessions.lock().await;
+                                    if let Some(sess) = map.get_mut(&sid_yield) {
+                                        if sess.active_turn_gen == expected_gen
+                                            && sess.last_update_tick == expected_tick
+                                            && matches!(
+                                                sess.state.header.status,
+                                                SessionStatus::Running | SessionStatus::Connecting
+                                            )
+                                            && !sess.semantic.has_active_foreground_tools()
+                                            && sess.semantic.active_background_count() > 0
+                                        {
+                                            if let Some(tx) = sess.foreground_yield_tx.take() {
+                                                let _ = tx.send(());
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some((client, acp_sid)) = boundary_cancel {
+                                engine
+                                    .cancel_pending_approvals_for_session(&session_id)
+                                    .await;
+                                let _ = client.cancel(&acp_sid).await;
                             }
                         }
                     }
@@ -418,7 +529,15 @@ impl AcpdEngine {
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
                             let was_live = sess.live.take().is_some();
+                            sess.foreground_yield_tx = None;
+                            sess.detached_bg_wait_gen = None;
                             sess.state.header.is_connected = false;
+                            let _ = sess.semantic.on_agent_disconnected();
+                            let bg_dirty = sess.semantic.take_background_dirty();
+                            let steer_was_active = sess.steer_phase != SteerPhase::Idle;
+                            if steer_was_active {
+                                sess.steer_phase = SteerPhase::Idle;
+                            }
                             if was_live
                                 && matches!(
                                     sess.state.header.status,
@@ -443,6 +562,21 @@ impl AcpdEngine {
                                     ),
                                     last_stop_reason: None,
                                 });
+                                if bg_dirty {
+                                    ops.push(sess.background_tasks_replace_op());
+                                }
+                                if steer_was_active {
+                                    ops.push(sess.steer_state_update_op());
+                                }
+                                engine.push_ops_and_maybe_flush(sess, ops);
+                            } else if bg_dirty || steer_was_active {
+                                let mut ops = Vec::new();
+                                if bg_dirty {
+                                    ops.push(sess.background_tasks_replace_op());
+                                }
+                                if steer_was_active {
+                                    ops.push(sess.steer_state_update_op());
+                                }
                                 engine.push_ops_and_maybe_flush(sess, ops);
                             }
                         }

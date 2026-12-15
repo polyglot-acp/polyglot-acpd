@@ -134,6 +134,20 @@ fn estimate_op_bytes(op: &TranscriptDeltaOp) -> usize {
             provider_affinities,
             ..
         } => 32 + provider_affinities.len() * 64,
+        TranscriptDeltaOp::SteerStateUpdate {
+            buffered_prompts, ..
+        } => {
+            32 + buffered_prompts
+                .iter()
+                .map(|q| 64 + q.id.len() + q.text.len())
+                .sum::<usize>()
+        }
+        TranscriptDeltaOp::BackgroundTasksReplace { tasks } => {
+            32 + tasks
+                .iter()
+                .map(|t| 64 + t.id.len() + t.title.len())
+                .sum::<usize>()
+        }
     }
 }
 

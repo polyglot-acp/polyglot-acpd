@@ -28,19 +28,20 @@ This directory is the language-agnostic source of truth consumed by:
 
 ## Cross-Repo Normative Invariants (All 4 Repos)
 
-### 1. Turn & Tool Settlement Contract
+### 1. Turn, Tool & Background Work Settlement Contract (ADR-0002)
 - **Engine (`polyglot-acpd`):**
-  - While `session/prompt` is active, async/background tool calls remain `in_progress` and background/daemon OS processes are never interrupted by settlement logic.
-  - Once a turn actually terminates (`end_turn`, `cancelled`, turn error, or unexpected `PeerEvent::Closed`), the engine MUST settle every open streaming `thought` / `assistant_message` (`entry_finalize`) and every lingering `pending` / `in_progress` `tool_call` (`tool_call_patch`: `completed` on normal `end_turn`, `failed` on `cancelled` / error / disconnect) before emitting the terminal `status_update`.
+  - Tool calls are classified into **Foreground Blocking** tools vs. **Background / Detached / Scheduled** work (via ACP v2 `state_update.background`, `_meta.asyncTasks`, `rawInput` hints such as `IsDaemon` / `run_in_background` / `DurationSeconds` / `CronExpression`, and manifest `background_tool_names`).
+  - While `session/prompt` is active, background/daemon OS processes and scheduled timers/monitors are never interrupted by settlement logic and MUST NOT block foreground turn completion or Tier-2 tool-boundary steering.
+  - Once a turn terminates (`end_turn`, `cancelled`, turn error, or unexpected `PeerEvent::Closed`), the engine MUST settle every open streaming `thought` / `assistant_message` (`entry_finalize`) and every lingering `pending` / `in_progress` **Foreground** `tool_call` (`tool_call_patch`: `completed` on normal `end_turn`, `failed` on `cancelled` / error / disconnect) before emitting the terminal `status_update`. Detached background tasks continue tracking in `backgroundTasks` across turns (only failing on unexpected agent disconnect).
   - Late `tool_call_update` notifications arriving in subsequent turns MUST still patch the existing entry by `toolCallId`.
   - Raw ACP parsers normalize provider status aliases (`running`/`active`/`executing` → `in_progress`; `done`/`success`/`finished` → `completed`; `error`/`cancelled`/`aborted`/`denied`/`rejected` → `failed`) and infer terminal status from `_meta.terminal_exit.exit_code` when `status` is omitted.
 - **Consumers (`polyglot-client`, `polyglot-web`):**
-  - Consumers MUST treat `status: "idle"` or `status: "error"` on `session.snapshot`, `status_update`, and `node.inventory` as authoritative settlement barriers: defensively clearing stale `isStreaming: true` / uncompleted `thought` entries and settling stale historical `pending` / `in_progress` tool calls for backward compatibility with older desktop hosts.
+  - Consumers MUST treat `status: "idle"` or `status: "error"` on `session.snapshot`, `status_update`, and `node.inventory` as authoritative foreground settlement barriers while preserving detached `backgroundTasks`.
 
-### 2. Busy-Turn Dispatch & Queue Parity Contract
+### 2. Busy-Turn Dispatch, Steering & Strict FIFO Queue Contract (ADR-0002)
 - Clients (`polyglot-client`, `polyglot-web`) MUST keep the prompt composer interactive during `running` turns and expose:
-  - **Enqueue** (`prompt.send` with `dispatchMode: "enqueue"`) to append follow-up prompts that auto-drain on turn completion;
-  - **Steer** (`prompt.send` with `dispatchMode: "steer"`) for mid-turn native steering (or automatic cancel + front-of-queue fallback);
-  - **Cancel** (`prompt.cancel`) as an independent stop control;
-  - **Queue Control** (`prompt.queue.control`: `pause`, `resume`, `promote`, `remove`, `clear`, `reorder`, `update`) synchronized via `session.snapshot.queuedPrompts` and `queue_replace` deltas.
+  - **Enqueue** (`prompt.send` with `dispatchMode: "enqueue"`) to append materialized follow-up prompts (preserving `blocks`, `attachments`, and `configOverrides`) into a strict FIFO queue that auto-drains on normal turn completion;
+  - **Steer** (`prompt.send` with `dispatchMode: "steer"`) bypassing the FIFO queue: Tier-1 native `_session/steering` (`_meta.steering.idleBehavior: "promptRequired"`) when advertised and config-compatible, or Tier-2 tool-boundary graceful interrupt buffered in `steerBuffer` (`steerPhase`: `idle` | `awaiting_tool_boundary` | `cancelling`) with manual hard-interrupt escalation (`forceInterrupt: true` or repeat steer);
+  - **Cancel** (`prompt.cancel`) as an independent hard stop that cancels pending approvals, clears `steerBuffer`, pauses `queuedPrompts`, and sends `session/cancel`;
+  - **FIFO Queue Control** (`prompt.queue.control`: `pause`, `resume`, `remove`, `clear`, `update`) synchronized via `session.snapshot.queuedPrompts` and `queue_replace` deltas.
 
