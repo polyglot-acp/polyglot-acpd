@@ -313,6 +313,62 @@ pub struct PromptAttachmentSummary {
     pub workspace_path: Option<String>,
 }
 
+/// Full composer attachment payload accepted on `prompt.send` (aligned with Hub Protocol v1
+/// `ComposerAttachment`, including inline base64 image bytes).
+///
+/// Converted into lightweight [`PromptAttachmentSummary`] before persisting into transcripts
+/// or broadcasting deltas so raw base64 payloads never bloat `polyglot.db` or delta rings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptAttachmentInput {
+    pub kind: ComposerAttachmentKind,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+}
+
+impl PromptAttachmentInput {
+    /// Strips binary payload fields and returns the persisted transcript summary.
+    pub fn into_summary(self) -> PromptAttachmentSummary {
+        PromptAttachmentSummary {
+            kind: self.kind,
+            display_name: self.display_name,
+            path: self.path.or(self.relative_path),
+            size_label: self.size_label,
+            source_session_id: self.source_session_id,
+            source_entry_id: self.source_entry_id,
+            turn_index: self.turn_index,
+            quoted_text: self.quoted_text,
+            project_name: self.project_name,
+            workspace_path: self.workspace_path,
+        }
+    }
+}
+
 /// Context window and token usage metrics for a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -764,7 +820,7 @@ pub struct PromptSendRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<ContentBlock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<PromptAttachmentSummary>,
+    pub attachments: Vec<PromptAttachmentInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoked_skill_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

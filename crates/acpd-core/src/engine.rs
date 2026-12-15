@@ -33,19 +33,20 @@ use crate::coalescer::DeltaCoalescer;
 use crate::error::{AcpdError, Result};
 use crate::hub::{
     AckPayload, AgentActivityState, AgentAuthStatus, AgentDescriptor, ApprovalDecideRequest,
-    ApprovalKind, ApprovalOutcome, ApprovalRequestedEvent, ApprovalResolvedEvent, Envelope,
-    ErrorPayload, NodeCapabilities, NodeHeartbeat, NodeInventory, NodeKind, NodeRegister,
-    NodeStatus, PendingPermissionPayload, PlatformKind, ProjectAddRequest, ProjectRecord,
-    ProjectRemoveRequest, ProjectUpdateRequest, PromptAttachmentSummary, PromptCancelRequest,
-    PromptDispatchMode, PromptQueueControlRequest, PromptSendRequest, ProviderAffinityRecord,
-    ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest,
-    ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest, QueuedPromptRecord,
-    SendToSessionRequest, SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
-    SessionDiffsResult, SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
-    SessionGoalControlRequest, SessionHeader, SessionHydrateRequest, SessionIdRequest,
-    SessionSearchHit, SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent,
-    SessionStatus, SessionSubscribeRequest, SessionSwitchProviderRequest,
-    SessionUnsubscribeRequest, SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
+    ApprovalKind, ApprovalOutcome, ApprovalRequestedEvent, ApprovalResolvedEvent,
+    ComposerAttachmentKind, Envelope, ErrorPayload, NodeCapabilities, NodeHeartbeat, NodeInventory,
+    NodeKind, NodeRegister, NodeStatus, PendingPermissionPayload, PlatformKind, ProjectAddRequest,
+    ProjectRecord, ProjectRemoveRequest, ProjectUpdateRequest, PromptAttachmentInput,
+    PromptAttachmentSummary, PromptCancelRequest, PromptDispatchMode, PromptQueueControlRequest,
+    PromptSendRequest, ProviderAffinityRecord, ProviderAuthCancelRequest, ProviderAuthRequest,
+    ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest,
+    ProviderUpsertRequest, QueuedPromptRecord, SendToSessionRequest, SessionConfigSetRequest,
+    SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
+    SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest, SessionHeader,
+    SessionHydrateRequest, SessionIdRequest, SessionSearchHit, SessionSearchRequest,
+    SessionSearchResult, SessionSnapshotEvent, SessionStatus, SessionSubscribeRequest,
+    SessionSwitchProviderRequest, SessionUnsubscribeRequest, SessionUpdateRequest,
+    TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::process::{resolve_executable, ManagedChild, SpawnConfig};
 use crate::provider::{
@@ -1938,11 +1939,22 @@ impl AcpdEngine {
             }
         }
 
+        let blocks = if req.blocks.is_empty() && !req.attachments.is_empty() {
+            build_blocks_from_attachments(&req.prompt, &req.attachments)
+        } else {
+            req.blocks
+        };
+        let attachment_summaries = req
+            .attachments
+            .into_iter()
+            .map(PromptAttachmentInput::into_summary)
+            .collect();
+
         let item = QueuedPrompt {
             id: format!("q_{}", Uuid::new_v4().simple()),
             prompt: req.prompt,
-            blocks: req.blocks,
-            attachments: req.attachments,
+            blocks,
+            attachments: attachment_summaries,
             invoked_skill_label: req.invoked_skill_label,
             compat_notice: req.compat_notice,
             workflow_mode_name: req.workflow_mode_name,
@@ -4329,6 +4341,146 @@ fn new_msg_id() -> String {
     format!("msg_{}", Uuid::new_v4().simple())
 }
 
+/// Converts Hub Protocol v1 `ComposerAttachment` payloads on `prompt.send` into ACP
+/// [`ContentBlock`] items when the sender (such as `polyglot-web`) does not pre-build `blocks`.
+fn build_blocks_from_attachments(
+    prompt: &str,
+    attachments: &[PromptAttachmentInput],
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::new();
+    let mut context_notes = Vec::new();
+
+    for att in attachments {
+        match att.kind {
+            ComposerAttachmentKind::Image => {
+                if let Some(raw_b64) = att
+                    .bytes_base64
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (parsed_mime, data) = if let Some(rest) = raw_b64.strip_prefix("data:") {
+                        if let Some((header, payload)) = rest.split_once(',') {
+                            let mime = header
+                                .split(';')
+                                .next()
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                                .map(str::to_string);
+                            (mime, payload.trim().to_string())
+                        } else {
+                            (None, raw_b64.to_string())
+                        }
+                    } else {
+                        (None, raw_b64.to_string())
+                    };
+                    if !data.is_empty() {
+                        let mime_type = att
+                            .mime_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or(parsed_mime)
+                            .unwrap_or_else(|| "image/png".to_string());
+                        blocks.push(ContentBlock::Image {
+                            data,
+                            mime_type,
+                            uri: None,
+                        });
+                        continue;
+                    }
+                }
+                context_notes.push(format!("[Attached image: {}]", att.display_name));
+            }
+            ComposerAttachmentKind::File | ComposerAttachmentKind::Folder => {
+                if let Some(raw_path) = att
+                    .path
+                    .as_deref()
+                    .or(att.relative_path.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let uri = if raw_path.starts_with('/') {
+                        format!("file://{raw_path}")
+                    } else {
+                        raw_path.to_string()
+                    };
+                    let name = att
+                        .relative_path
+                        .as_deref()
+                        .unwrap_or(&att.display_name)
+                        .to_string();
+                    blocks.push(ContentBlock::ResourceLink {
+                        uri,
+                        name,
+                        title: None,
+                        description: if att.kind == ComposerAttachmentKind::Folder {
+                            Some("Workspace folder reference".to_string())
+                        } else {
+                            None
+                        },
+                        mime_type: att.mime_type.clone(),
+                        size: att.byte_size,
+                    });
+                }
+            }
+            ComposerAttachmentKind::Quote => {
+                if let Some(quoted) = att
+                    .quoted_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut attrs = Vec::new();
+                    if let Some(sid) = att.source_session_id.as_deref().filter(|s| !s.is_empty()) {
+                        attrs.push(format!("session_id=\"{sid}\""));
+                    }
+                    if let Some(eid) = att.source_entry_id.as_deref().filter(|s| !s.is_empty()) {
+                        attrs.push(format!("entry_id=\"{eid}\""));
+                    }
+                    if let Some(turn) = att.turn_index {
+                        attrs.push(format!("turn=\"{turn}\""));
+                    }
+                    if let Some(agent) = att.agent_id.as_deref().filter(|s| !s.is_empty()) {
+                        attrs.push(format!("agent=\"{agent}\""));
+                    }
+                    let open = if attrs.is_empty() {
+                        "<polyglot_quote>".to_string()
+                    } else {
+                        format!("<polyglot_quote {}>", attrs.join(" "))
+                    };
+                    context_notes.push(format!("{open}\n{quoted}\n</polyglot_quote>"));
+                }
+            }
+            ComposerAttachmentKind::Session => {
+                if let Some(sid) = att.source_session_id.as_deref().filter(|s| !s.is_empty()) {
+                    context_notes.push(format!(
+                        "[Referenced Session: {} (id={sid})]",
+                        att.display_name
+                    ));
+                } else {
+                    context_notes.push(format!("[Referenced Session: {}]", att.display_name));
+                }
+            }
+        }
+    }
+
+    let trimmed_prompt = prompt.trim();
+    let final_text = if context_notes.is_empty() {
+        trimmed_prompt.to_string()
+    } else if trimmed_prompt.is_empty() {
+        context_notes.join("\n\n")
+    } else {
+        format!("{}\n\n{trimmed_prompt}", context_notes.join("\n\n"))
+    };
+
+    if !final_text.is_empty() || blocks.is_empty() {
+        blocks.insert(0, ContentBlock::Text { text: final_text });
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -5494,5 +5646,101 @@ launch:
         .expect("approval.resolved on prompt.cancel");
         assert!(saw_resolved);
         assert!(engine.pending_approvals_for(&session_id).await.is_empty());
+    }
+
+    #[test]
+    fn remote_prompt_attachments_build_image_and_strip_base64_from_summary() {
+        let raw = json!({
+            "sessionId": "sess-img",
+            "prompt": "Look at this screenshot",
+            "attachments": [
+                {
+                    "id": "att_img_1",
+                    "kind": "image",
+                    "displayName": "image.png",
+                    "mimeType": "image/png",
+                    "byteSize": 1234,
+                    "bytesBase64": "iVBORw0KGgoAAAANSUhEUg=="
+                },
+                {
+                    "id": "att_q_1",
+                    "kind": "quote",
+                    "displayName": "Quote",
+                    "sourceSessionId": "sess-img",
+                    "sourceEntryId": "msg_1",
+                    "turnIndex": 2,
+                    "agentId": "agy",
+                    "quotedText": "line 42"
+                }
+            ]
+        });
+
+        let req: PromptSendRequest =
+            serde_json::from_value(raw).expect("deserialize PromptSendRequest with base64 image");
+        assert!(req.blocks.is_empty());
+        assert_eq!(req.attachments.len(), 2);
+
+        let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+        assert_eq!(blocks.len(), 2);
+        match &blocks[0] {
+            ContentBlock::Text { text } => {
+                assert!(text.contains("<polyglot_quote session_id=\"sess-img\" entry_id=\"msg_1\" turn=\"2\" agent=\"agy\">"));
+                assert!(text.contains("line 42"));
+                assert!(text.ends_with("Look at this screenshot"));
+            }
+            other => panic!("expected Text block at index 0, got {other:?}"),
+        }
+        match &blocks[1] {
+            ContentBlock::Image {
+                data,
+                mime_type,
+                uri,
+            } => {
+                assert_eq!(data, "iVBORw0KGgoAAAANSUhEUg==");
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(uri, &None);
+            }
+            other => panic!("expected Image block at index 1, got {other:?}"),
+        }
+
+        let summaries: Vec<PromptAttachmentSummary> = req
+            .attachments
+            .into_iter()
+            .map(PromptAttachmentInput::into_summary)
+            .collect();
+        let serialized = serde_json::to_string(&summaries).expect("serialize summaries");
+        assert!(!serialized.contains("iVBORw0KGgo"));
+        assert!(!serialized.contains("bytesBase64"));
+        assert_eq!(summaries[0].display_name, "image.png");
+    }
+
+    #[test]
+    fn image_only_remote_prompt_strips_data_url_prefix_and_omits_empty_text() {
+        let raw = json!({
+            "sessionId": "sess-img-only",
+            "prompt": "   ",
+            "attachments": [
+                {
+                    "kind": "image",
+                    "displayName": "shot.jpg",
+                    "bytesBase64": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+                }
+            ]
+        });
+        let req: PromptSendRequest = serde_json::from_value(raw).expect("deserialize");
+        let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            ContentBlock::Image {
+                data,
+                mime_type,
+                uri,
+            } => {
+                assert_eq!(data, "/9j/4AAQSkZJRg==");
+                assert_eq!(mime_type, "image/jpeg");
+                assert_eq!(uri, &None);
+            }
+            other => panic!("expected sole Image block, got {other:?}"),
+        }
     }
 }
