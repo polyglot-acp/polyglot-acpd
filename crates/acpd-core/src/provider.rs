@@ -198,6 +198,8 @@ pub struct ProviderExtensions {
     #[serde(default = "default_steer_method")]
     pub default_steer_method: String,
     #[serde(default)]
+    pub background_tool_names: Vec<String>,
+    #[serde(default)]
     pub incoming_client_rpcs: Vec<String>,
     #[serde(default)]
     pub notification_aliases: Vec<String>,
@@ -210,7 +212,7 @@ pub struct ProviderExtensions {
 }
 
 fn default_steer_method() -> String {
-    "session/steer".to_string()
+    "_session/steering".to_string()
 }
 
 /// Declarative strategy for zero-token subscription quota inspection.

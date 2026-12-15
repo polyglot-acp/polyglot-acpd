@@ -1,0 +1,1082 @@
+//! Synchronous, deterministic L1 -> L2 semantic event aggregator (ADR-0002).
+//!
+//! Aggregates fine-grained atomic ACP `session/update` notifications into high-level
+//! business-semantic events (starting with the `tool.*` and `background.*` families):
+//! - Distinguishes **Foreground Blocking** tools from **Background / Detached / Scheduled**
+//!   work (`schedule`, `CronCreate`, `ScheduleWakeup`, `Monitor`, `IsDaemon`, `run_in_background`,
+//!   ACP v2 `state_update.background`, `_meta.asyncTasks`).
+//! - Emits [`SemanticEvent::ToolBoundaryReached`] at the exact atomic transition where the
+//!   active foreground tool count drops from `> 0` to `0`, carrying `settled_tool_ids`,
+//!   `touched_paths`, and `has_diffs` for Tier-2 graceful steering and future `rewind` checkpoints.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::acp::{
+    AcpBackgroundWorkItem, ParsedSessionUpdate, StopReason, ToolCallContent, ToolCallLocation,
+    ToolCallStatus,
+};
+use crate::hub::{BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus};
+
+/// Built-in cross-provider background/scheduled/monitoring tool names (case-insensitive).
+const DEFAULT_BACKGROUND_TOOL_NAMES: &[&str] = &[
+    "schedule",
+    "croncreate",
+    "schedulewakeup",
+    "monitor",
+];
+
+/// Classification of a tool call into foreground blocking work vs. detached background work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionClass {
+    Foreground,
+    Background(BackgroundTaskKind),
+}
+
+impl ToolExecutionClass {
+    pub fn is_background(self) -> bool {
+        matches!(self, Self::Background(_))
+    }
+
+    pub fn background_kind(self) -> Option<BackgroundTaskKind> {
+        match self {
+            Self::Foreground => None,
+            Self::Background(k) => Some(k),
+        }
+    }
+}
+
+/// High-level L2 domain events aggregated deterministically from atomic L1 ACP updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticEvent {
+    ToolStarted {
+        tool_call_id: String,
+        title: String,
+        class: ToolExecutionClass,
+    },
+    ToolSettled {
+        tool_call_id: String,
+        class: ToolExecutionClass,
+        status: ToolCallStatus,
+        touched_paths: Vec<String>,
+        has_diffs: bool,
+    },
+    /// Fired when the active foreground blocking tool count transitions `0 -> 1`.
+    ToolBatchOpened { active_foreground_count: usize },
+    /// Fired at the exact atomic window when active foreground blocking tools drop `>0 -> 0`.
+    /// Detached background/scheduled/monitor tasks never block this boundary.
+    ToolBoundaryReached {
+        settled_tool_ids: Vec<String>,
+        touched_paths: Vec<String>,
+        has_diffs: bool,
+        active_background_count: usize,
+    },
+    BackgroundTaskDetached { task: BackgroundTaskRecord },
+    BackgroundTaskSettled {
+        task_id: String,
+        status: BackgroundTaskStatus,
+    },
+    /// Fired when an LLM step finishes (`usage_update` with `turnUsage`) after producing
+    /// assistant text, with zero active foreground tools and at least one running background
+    /// task (e.g. `agy acp` holding `session/prompt` open while waiting on a `schedule` timer).
+    BackgroundWaitCandidate { active_background_count: usize },
+}
+
+/// Stateless classifier resolving foreground vs. detached background work using
+/// protocol metadata, structured tool input hints, and provider manifest rules.
+#[derive(Debug, Clone, Default)]
+pub struct ToolClassifier {
+    extra_background_names: Vec<String>,
+}
+
+impl ToolClassifier {
+    pub fn new(background_tool_names: Vec<String>) -> Self {
+        let normalized = background_tool_names
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self {
+            extra_background_names: normalized,
+        }
+    }
+
+    pub fn classify(
+        &self,
+        title: &str,
+        kind: Option<&str>,
+        raw_input: Option<&Value>,
+        is_background_meta: bool,
+    ) -> ToolExecutionClass {
+        let title_lower = title.trim().to_ascii_lowercase();
+
+        // 1. Structured rawInput hints (highest semantic fidelity for kind)
+        if let Some(obj) = raw_input.and_then(Value::as_object) {
+            let has_cron = obj
+                .get("CronExpression")
+                .or_else(|| obj.get("cronExpression"))
+                .or_else(|| obj.get("cron_expression"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_cron {
+                return ToolExecutionClass::Background(BackgroundTaskKind::Cron);
+            }
+
+            let is_daemon = obj
+                .get("IsDaemon")
+                .or_else(|| obj.get("isDaemon"))
+                .or_else(|| obj.get("is_daemon"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if is_daemon {
+                return ToolExecutionClass::Background(BackgroundTaskKind::Daemon);
+            }
+
+            let run_in_bg = obj
+                .get("run_in_background")
+                .or_else(|| obj.get("runInBackground"))
+                .or_else(|| obj.get("background"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if run_in_bg {
+                let bg_kind = if kind.is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
+                    || title_lower.contains("subagent")
+                    || title_lower == "agent"
+                {
+                    BackgroundTaskKind::Subagent
+                } else {
+                    BackgroundTaskKind::Daemon
+                };
+                return ToolExecutionClass::Background(bg_kind);
+            }
+
+            let has_duration = obj
+                .get("DurationSeconds")
+                .or_else(|| obj.get("durationSeconds"))
+                .or_else(|| obj.get("duration_seconds"))
+                .or_else(|| obj.get("delaySeconds"))
+                .or_else(|| obj.get("delay_seconds"))
+                .is_some();
+            if has_duration
+                && (title_lower.contains("schedule")
+                    || title_lower.contains("timer")
+                    || title_lower.contains("wakeup")
+                    || obj.get("Prompt").or_else(|| obj.get("prompt")).is_some())
+            {
+                return ToolExecutionClass::Background(BackgroundTaskKind::Timer);
+            }
+        }
+
+        // 2. Explicit protocol _meta background flag
+        if is_background_meta {
+            let bg_kind = infer_kind_from_title_or_kind(&title_lower, kind);
+            return ToolExecutionClass::Background(bg_kind);
+        }
+
+        // 3. Declarative manifest + built-in background/polling tool names
+        if self.matches_background_name(&title_lower) {
+            let bg_kind = infer_kind_from_title_or_kind(&title_lower, kind);
+            return ToolExecutionClass::Background(bg_kind);
+        }
+
+        ToolExecutionClass::Foreground
+    }
+
+    fn matches_background_name(&self, title_lower: &str) -> bool {
+        let matches_one = |name: &str| {
+            title_lower == name
+                || title_lower == format!("run {name}")
+                || title_lower.ends_with(&format!(" {name}"))
+                || title_lower.starts_with(&format!("{name}:"))
+                || title_lower.starts_with(&format!("{name} "))
+                || title_lower.starts_with(&format!("{name}("))
+        };
+        DEFAULT_BACKGROUND_TOOL_NAMES.iter().any(|n| matches_one(n))
+            || self
+                .extra_background_names
+                .iter()
+                .any(|n| matches_one(n.as_str()))
+    }
+}
+
+fn infer_kind_from_title_or_kind(title_lower: &str, kind: Option<&str>) -> BackgroundTaskKind {
+    if title_lower.contains("cron") {
+        return BackgroundTaskKind::Cron;
+    }
+    if title_lower.contains("schedule") || title_lower.contains("timer") || title_lower.contains("wakeup") {
+        return BackgroundTaskKind::Timer;
+    }
+    if title_lower.contains("monitor") || title_lower.contains("watch") {
+        return BackgroundTaskKind::Monitor;
+    }
+    if title_lower.contains("subagent")
+        || kind.is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
+    {
+        return BackgroundTaskKind::Subagent;
+    }
+    if kind.is_some_and(|k| k.eq_ignore_ascii_case("execute") || k.eq_ignore_ascii_case("terminal"))
+    {
+        return BackgroundTaskKind::Terminal;
+    }
+    BackgroundTaskKind::ToolCall
+}
+
+fn map_v2_background_kind(raw: &str) -> BackgroundTaskKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "timer" => BackgroundTaskKind::Timer,
+        "cron" => BackgroundTaskKind::Cron,
+        "daemon" => BackgroundTaskKind::Daemon,
+        "monitor" => BackgroundTaskKind::Monitor,
+        "subagent" => BackgroundTaskKind::Subagent,
+        "terminal" => BackgroundTaskKind::Terminal,
+        "tool_call" | "toolcall" => BackgroundTaskKind::ToolCall,
+        _ => BackgroundTaskKind::Other,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ForegroundToolTracker {
+    title: String,
+    kind: Option<String>,
+    touched_paths: BTreeSet<String>,
+    has_diffs: bool,
+}
+
+/// Deterministic, synchronous per-session L2 semantic event aggregator.
+#[derive(Debug, Clone, Default)]
+pub struct SemanticEventAggregator {
+    classifier: ToolClassifier,
+    active_foreground: BTreeMap<String, ForegroundToolTracker>,
+    batch_settled_ids: Vec<String>,
+    batch_touched_paths: BTreeSet<String>,
+    batch_has_diffs: bool,
+    background_tasks: BTreeMap<String, BackgroundTaskRecord>,
+    background_tool_call_ids: BTreeSet<String>,
+    spoke_after_detach: BTreeSet<String>,
+    saw_assistant_output_in_step: bool,
+    background_dirty: bool,
+}
+
+impl SemanticEventAggregator {
+    pub fn new(background_tool_names: Vec<String>) -> Self {
+        Self {
+            classifier: ToolClassifier::new(background_tool_names),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_background_tool_names(&mut self, names: Vec<String>) {
+        self.classifier = ToolClassifier::new(names);
+    }
+
+    /// Resets per-turn step tracking when a new foreground turn begins.
+    pub fn on_turn_started(&mut self) {
+        self.saw_assistant_output_in_step = false;
+    }
+
+    /// True if at least one Foreground Blocking tool call is currently executing.
+    /// Background/scheduled/monitoring tasks are strictly excluded.
+    pub fn has_active_foreground_tools(&self) -> bool {
+        !self.active_foreground.is_empty()
+    }
+
+    /// Number of currently running detached background tasks.
+    pub fn active_background_count(&self) -> usize {
+        self.background_tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .count()
+    }
+
+    /// Set of `tool_call_id`s classified as detached background work (excluded from
+    /// foreground turn-end `failed` settlement).
+    pub fn background_tool_call_ids(&self) -> &BTreeSet<String> {
+        &self.background_tool_call_ids
+    }
+
+    /// Returns active running background tasks for Hub snapshot / delta projection.
+    pub fn background_tasks_snapshot(&self) -> Vec<BackgroundTaskRecord> {
+        self.background_tasks
+            .values()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .cloned()
+            .collect()
+    }
+
+    /// Consumes the dirty flag indicating `background_tasks_snapshot()` changed.
+    pub fn take_background_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.background_dirty)
+    }
+
+    /// Observes one atomic L1 ACP `ParsedSessionUpdate` synchronously and returns
+    /// any aggregated L2 [`SemanticEvent`]s produced by this transition.
+    pub fn observe_update(
+        &mut self,
+        update: &ParsedSessionUpdate,
+        now: &str,
+    ) -> Vec<SemanticEvent> {
+        match update {
+            ParsedSessionUpdate::ToolCall {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+                content,
+                raw_input,
+                is_background_meta,
+                ..
+            } => self.handle_tool_call(
+                tool_call_id,
+                title,
+                kind.as_deref(),
+                *status,
+                locations,
+                content,
+                raw_input.as_ref(),
+                *is_background_meta,
+                now,
+            ),
+            ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                title,
+                kind,
+                status,
+                locations,
+                content,
+                raw_input,
+                is_background_meta,
+                ..
+            } => self.handle_tool_call_update(
+                tool_call_id,
+                title.as_deref(),
+                kind.as_deref(),
+                *status,
+                locations.as_deref(),
+                content.as_deref(),
+                raw_input.as_ref(),
+                *is_background_meta,
+                now,
+            ),
+            ParsedSessionUpdate::StateUpdate {
+                background: Some(items),
+                ..
+            } => self.reconcile_v2_background(items, now),
+            ParsedSessionUpdate::SubagentActivity {
+                subagent_id,
+                description,
+                is_active,
+                status,
+                ..
+            } => self.handle_subagent_activity(
+                subagent_id,
+                description.as_deref(),
+                *is_active,
+                status.as_deref(),
+                now,
+            ),
+            ParsedSessionUpdate::AgentMessageChunk { text, .. } => {
+                if !text.is_empty() {
+                    self.saw_assistant_output_in_step = true;
+                    for (id, task) in &self.background_tasks {
+                        if task.status == BackgroundTaskStatus::Running {
+                            self.spoke_after_detach.insert(id.clone());
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            ParsedSessionUpdate::UsageUpdate {
+                turn_usage: Some(_),
+                ..
+            } => {
+                let active_bg = self.active_background_count();
+                if self.saw_assistant_output_in_step && self.active_foreground.is_empty() && active_bg > 0
+                {
+                    vec![SemanticEvent::BackgroundWaitCandidate {
+                        active_background_count: active_bg,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_tool_call(
+        &mut self,
+        tool_call_id: &str,
+        title: &str,
+        kind: Option<&str>,
+        status: ToolCallStatus,
+        locations: &[ToolCallLocation],
+        content: &[ToolCallContent],
+        raw_input: Option<&Value>,
+        is_background_meta: bool,
+        now: &str,
+    ) -> Vec<SemanticEvent> {
+        let mut events = Vec::new();
+        let class = self
+            .classifier
+            .classify(title, kind, raw_input, is_background_meta);
+        let (touched, has_diffs) = collect_paths_and_diffs(locations, content);
+
+        match class {
+            ToolExecutionClass::Foreground => {
+                self.saw_assistant_output_in_step = false;
+                if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) {
+                    let was_empty = self.active_foreground.is_empty();
+                    self.active_foreground.insert(
+                        tool_call_id.to_string(),
+                        ForegroundToolTracker {
+                            title: title.to_string(),
+                            kind: kind.map(ToString::to_string),
+                            touched_paths: touched,
+                            has_diffs,
+                        },
+                    );
+                    if was_empty {
+                        events.push(SemanticEvent::ToolBatchOpened {
+                            active_foreground_count: self.active_foreground.len(),
+                        });
+                    }
+                    events.push(SemanticEvent::ToolStarted {
+                        tool_call_id: tool_call_id.to_string(),
+                        title: title.to_string(),
+                        class,
+                    });
+                } else {
+                    events.push(SemanticEvent::ToolSettled {
+                        tool_call_id: tool_call_id.to_string(),
+                        class,
+                        status,
+                        touched_paths: touched.into_iter().collect(),
+                        has_diffs,
+                    });
+                }
+            }
+            ToolExecutionClass::Background(bg_kind) => {
+                self.background_tool_call_ids
+                    .insert(tool_call_id.to_string());
+                let bg_status = if matches!(status, ToolCallStatus::Failed) {
+                    BackgroundTaskStatus::Failed
+                } else if matches!(status, ToolCallStatus::Completed)
+                    && !matches!(
+                        bg_kind,
+                        BackgroundTaskKind::Timer
+                            | BackgroundTaskKind::Cron
+                            | BackgroundTaskKind::Daemon
+                            | BackgroundTaskKind::Monitor
+                    )
+                {
+                    BackgroundTaskStatus::Completed
+                } else {
+                    // Timers, crons, daemons, and monitors return immediately as tool calls
+                    // while their scheduled/background execution continues across turns.
+                    BackgroundTaskStatus::Running
+                };
+                let task = BackgroundTaskRecord {
+                    id: tool_call_id.to_string(),
+                    tool_call_id: Some(tool_call_id.to_string()),
+                    title: title.to_string(),
+                    kind: bg_kind,
+                    status: bg_status,
+                    started_at: Some(now.to_string()),
+                    detail: extract_background_detail(raw_input),
+                };
+                if self.background_tasks.get(&task.id) != Some(&task) {
+                    self.background_tasks.insert(task.id.clone(), task.clone());
+                    self.background_dirty = true;
+                }
+                events.push(SemanticEvent::ToolStarted {
+                    tool_call_id: tool_call_id.to_string(),
+                    title: title.to_string(),
+                    class,
+                });
+                if bg_status == BackgroundTaskStatus::Running {
+                    events.push(SemanticEvent::BackgroundTaskDetached { task });
+                }
+            }
+        }
+
+        events
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_tool_call_update(
+        &mut self,
+        tool_call_id: &str,
+        title: Option<&str>,
+        kind: Option<&str>,
+        status: Option<ToolCallStatus>,
+        locations: Option<&[ToolCallLocation]>,
+        content: Option<&[ToolCallContent]>,
+        raw_input: Option<&Value>,
+        is_background_meta: bool,
+        now: &str,
+    ) -> Vec<SemanticEvent> {
+        let mut events = Vec::new();
+        let (new_paths, new_diffs) = collect_paths_and_diffs(
+            locations.unwrap_or(&[]),
+            content.unwrap_or(&[]),
+        );
+
+        // Check if an active foreground tool just revealed background metadata/input and detached.
+        if let Some(tracker) = self.active_foreground.get(tool_call_id) {
+            let eff_title = title.unwrap_or(&tracker.title);
+            let eff_kind = kind.or(tracker.kind.as_deref());
+            let reclassified =
+                self.classifier
+                    .classify(eff_title, eff_kind, raw_input, is_background_meta);
+            if let ToolExecutionClass::Background(bg_kind) = reclassified {
+                let removed = self.active_foreground.remove(tool_call_id).unwrap();
+                self.background_tool_call_ids
+                    .insert(tool_call_id.to_string());
+                let task = BackgroundTaskRecord {
+                    id: tool_call_id.to_string(),
+                    tool_call_id: Some(tool_call_id.to_string()),
+                    title: title.unwrap_or(&removed.title).to_string(),
+                    kind: bg_kind,
+                    status: BackgroundTaskStatus::Running,
+                    started_at: Some(now.to_string()),
+                    detail: extract_background_detail(raw_input),
+                };
+                self.background_tasks.insert(task.id.clone(), task.clone());
+                self.background_dirty = true;
+                events.push(SemanticEvent::BackgroundTaskDetached { task });
+                if self.active_foreground.is_empty() {
+                    events.push(self.emit_tool_boundary());
+                }
+                return events;
+            }
+        }
+
+        // Update tracked foreground tool call.
+        if let Some(tracker) = self.active_foreground.get_mut(tool_call_id) {
+            if let Some(t) = title {
+                tracker.title = t.to_string();
+            }
+            if let Some(k) = kind {
+                tracker.kind = Some(k.to_string());
+            }
+            tracker.touched_paths.extend(new_paths.clone());
+            tracker.has_diffs |= new_diffs;
+
+            if let Some(st @ (ToolCallStatus::Completed | ToolCallStatus::Failed)) = status {
+                let finished = self.active_foreground.remove(tool_call_id).unwrap();
+                let paths_vec: Vec<String> = finished.touched_paths.iter().cloned().collect();
+                self.batch_settled_ids.push(tool_call_id.to_string());
+                self.batch_touched_paths.extend(finished.touched_paths);
+                self.batch_has_diffs |= finished.has_diffs;
+                events.push(SemanticEvent::ToolSettled {
+                    tool_call_id: tool_call_id.to_string(),
+                    class: ToolExecutionClass::Foreground,
+                    status: st,
+                    touched_paths: paths_vec,
+                    has_diffs: finished.has_diffs,
+                });
+                if self.active_foreground.is_empty() {
+                    events.push(self.emit_tool_boundary());
+                }
+            }
+            return events;
+        }
+
+        // Update tracked background task if terminal status arrived.
+        if let Some(bg) = self.background_tasks.get_mut(tool_call_id) {
+            if let Some(t) = title {
+                bg.title = t.to_string();
+                self.background_dirty = true;
+            }
+            if let Some(st @ (ToolCallStatus::Completed | ToolCallStatus::Failed)) = status {
+                // For trigger tools (timers/crons/daemons/monitors), a `Completed` update
+                // BEFORE the assistant speaks merely means the trigger was armed (e.g. Claude
+                // `CronCreate`); once the assistant has spoken after detachment, `Completed`
+                // signals the timer/trigger actually fired and finished (e.g. `agy` `schedule`).
+                let is_trigger_tool = matches!(
+                    bg.kind,
+                    BackgroundTaskKind::Timer
+                        | BackgroundTaskKind::Cron
+                        | BackgroundTaskKind::Daemon
+                        | BackgroundTaskKind::Monitor
+                );
+                let fired_after_reply = self.spoke_after_detach.contains(tool_call_id);
+                if st == ToolCallStatus::Failed || !is_trigger_tool || fired_after_reply {
+                    let next_status = if st == ToolCallStatus::Failed {
+                        BackgroundTaskStatus::Failed
+                    } else {
+                        BackgroundTaskStatus::Completed
+                    };
+                    self.spoke_after_detach.remove(tool_call_id);
+                    if bg.status != next_status {
+                        bg.status = next_status;
+                        self.background_dirty = true;
+                        events.push(SemanticEvent::BackgroundTaskSettled {
+                            task_id: tool_call_id.to_string(),
+                            status: next_status,
+                        });
+                    }
+                }
+            }
+        }
+
+        events
+    }
+
+    fn reconcile_v2_background(
+        &mut self,
+        items: &[AcpBackgroundWorkItem],
+        now: &str,
+    ) -> Vec<SemanticEvent> {
+        let mut events = Vec::new();
+        let mut live_ids = BTreeSet::new();
+        let mut detached_foreground = false;
+
+        for item in items {
+            live_ids.insert(item.id.clone());
+            if let Some(tcid) = item.tool_call_id.as_deref() {
+                self.background_tool_call_ids.insert(tcid.to_string());
+                if self.active_foreground.remove(tcid).is_some() {
+                    detached_foreground = true;
+                }
+            } else if self.active_foreground.remove(&item.id).is_some() {
+                self.background_tool_call_ids.insert(item.id.clone());
+                detached_foreground = true;
+            }
+
+            let kind = map_v2_background_kind(&item.kind);
+            let title = item
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("{} {}", item.kind, item.id));
+            let record = BackgroundTaskRecord {
+                id: item.id.clone(),
+                tool_call_id: item.tool_call_id.clone(),
+                title,
+                kind,
+                status: BackgroundTaskStatus::Running,
+                started_at: self
+                    .background_tasks
+                    .get(&item.id)
+                    .and_then(|prev| prev.started_at.clone())
+                    .or_else(|| Some(now.to_string())),
+                detail: None,
+            };
+            let is_new = !matches!(
+                self.background_tasks.get(&item.id),
+                Some(prev) if prev.status == BackgroundTaskStatus::Running
+            );
+            if self.background_tasks.get(&item.id) != Some(&record) {
+                self.background_tasks.insert(item.id.clone(), record.clone());
+                self.background_dirty = true;
+            }
+            if is_new {
+                events.push(SemanticEvent::BackgroundTaskDetached { task: record });
+            }
+        }
+
+        // Settle previously running tasks no longer reported in ACP v2 `state_update.background`.
+        for (id, task) in &mut self.background_tasks {
+            if task.status == BackgroundTaskStatus::Running && !live_ids.contains(id) {
+                task.status = BackgroundTaskStatus::Completed;
+                self.background_dirty = true;
+                events.push(SemanticEvent::BackgroundTaskSettled {
+                    task_id: id.clone(),
+                    status: BackgroundTaskStatus::Completed,
+                });
+            }
+        }
+
+        if detached_foreground && self.active_foreground.is_empty() {
+            events.push(self.emit_tool_boundary());
+        }
+
+        events
+    }
+
+    fn handle_subagent_activity(
+        &mut self,
+        subagent_id: &str,
+        description: Option<&str>,
+        is_active: bool,
+        status: Option<&str>,
+        now: &str,
+    ) -> Vec<SemanticEvent> {
+        let mut events = Vec::new();
+        if subagent_id.trim().is_empty() {
+            return events;
+        }
+        let id = format!("subagent:{subagent_id}");
+        if is_active {
+            let task = BackgroundTaskRecord {
+                id: id.clone(),
+                tool_call_id: None,
+                title: description
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(subagent_id)
+                    .to_string(),
+                kind: BackgroundTaskKind::Subagent,
+                status: BackgroundTaskStatus::Running,
+                started_at: Some(now.to_string()),
+                detail: status.map(ToString::to_string),
+            };
+            if self.background_tasks.get(&id) != Some(&task) {
+                self.background_tasks.insert(id, task.clone());
+                self.background_dirty = true;
+                events.push(SemanticEvent::BackgroundTaskDetached { task });
+            }
+        } else if let Some(existing) = self.background_tasks.get_mut(&id) {
+            let next_status = if status
+                .map(|s| s.to_ascii_lowercase())
+                .is_some_and(|s| s.contains("fail") || s.contains("error") || s.contains("cancel"))
+            {
+                BackgroundTaskStatus::Failed
+            } else {
+                BackgroundTaskStatus::Completed
+            };
+            if existing.status != next_status {
+                existing.status = next_status;
+                self.background_dirty = true;
+                events.push(SemanticEvent::BackgroundTaskSettled {
+                    task_id: id,
+                    status: next_status,
+                });
+            }
+        }
+        events
+    }
+
+    /// Settles any lingering foreground tools on turn completion/cancellation while
+    /// preserving detached background/scheduled/monitoring tasks across turns.
+    pub fn on_turn_settled(&mut self, stop_reason: StopReason) -> Vec<SemanticEvent> {
+        self.saw_assistant_output_in_step = false;
+        let mut events = Vec::new();
+        if !self.active_foreground.is_empty() {
+            let terminal = if stop_reason == StopReason::Cancelled {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            let remaining = std::mem::take(&mut self.active_foreground);
+            for (tcid, tracker) in remaining {
+                let paths_vec: Vec<String> = tracker.touched_paths.iter().cloned().collect();
+                self.batch_settled_ids.push(tcid.clone());
+                self.batch_touched_paths.extend(tracker.touched_paths);
+                self.batch_has_diffs |= tracker.has_diffs;
+                events.push(SemanticEvent::ToolSettled {
+                    tool_call_id: tcid,
+                    class: ToolExecutionClass::Foreground,
+                    status: terminal,
+                    touched_paths: paths_vec,
+                    has_diffs: tracker.has_diffs,
+                });
+            }
+            events.push(self.emit_tool_boundary());
+        } else if !self.batch_settled_ids.is_empty() {
+            self.batch_settled_ids.clear();
+            self.batch_touched_paths.clear();
+            self.batch_has_diffs = false;
+        }
+        events
+    }
+
+    /// Settles both foreground tools and detached background tasks when the agent subprocess exits.
+    pub fn on_agent_disconnected(&mut self) -> Vec<SemanticEvent> {
+        let mut events = self.on_turn_settled(StopReason::Cancelled);
+        self.spoke_after_detach.clear();
+        for (id, task) in &mut self.background_tasks {
+            if task.status == BackgroundTaskStatus::Running {
+                task.status = BackgroundTaskStatus::Failed;
+                self.background_dirty = true;
+                events.push(SemanticEvent::BackgroundTaskSettled {
+                    task_id: id.clone(),
+                    status: BackgroundTaskStatus::Failed,
+                });
+            }
+        }
+        events
+    }
+
+    fn emit_tool_boundary(&mut self) -> SemanticEvent {
+        let settled_tool_ids = std::mem::take(&mut self.batch_settled_ids);
+        let touched_paths: Vec<String> = std::mem::take(&mut self.batch_touched_paths)
+            .into_iter()
+            .collect();
+        let has_diffs = std::mem::take(&mut self.batch_has_diffs);
+        SemanticEvent::ToolBoundaryReached {
+            settled_tool_ids,
+            touched_paths,
+            has_diffs,
+            active_background_count: self.active_background_count(),
+        }
+    }
+}
+
+fn collect_paths_and_diffs(
+    locations: &[ToolCallLocation],
+    content: &[ToolCallContent],
+) -> (BTreeSet<String>, bool) {
+    let mut paths = BTreeSet::new();
+    let mut has_diffs = false;
+    for loc in locations {
+        if !loc.path.trim().is_empty() {
+            paths.insert(loc.path.clone());
+        }
+    }
+    for item in content {
+        if let ToolCallContent::Diff { path, .. } = item {
+            has_diffs = true;
+            if !path.trim().is_empty() {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    (paths, has_diffs)
+}
+
+fn extract_background_detail(raw_input: Option<&Value>) -> Option<String> {
+    let obj = raw_input?.as_object()?;
+    if let Some(cron) = obj
+        .get("CronExpression")
+        .or_else(|| obj.get("cronExpression"))
+        .or_else(|| obj.get("cron_expression"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(format!("cron {cron}"));
+    }
+    if let Some(secs) = obj
+        .get("DurationSeconds")
+        .or_else(|| obj.get("durationSeconds"))
+        .or_else(|| obj.get("delaySeconds"))
+        .and_then(Value::as_u64)
+    {
+        return Some(format!("{secs}s timer"));
+    }
+    if let Some(cmd) = obj
+        .get("CommandLine")
+        .or_else(|| obj.get("command"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(cmd.chars().take(80).collect());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn foreground_tool_batch_emits_opened_and_boundary_with_diffs() {
+        let now = "2026-12-15T12:00:00Z";
+        let mut agg = SemanticEventAggregator::default();
+
+        let ev1 = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "tc_1".into(),
+                title: "edit_file".into(),
+                kind: Some("edit".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![ToolCallLocation {
+                    path: "src/main.rs".into(),
+                    line: Some(10),
+                }],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        assert!(agg.has_active_foreground_tools());
+        assert!(matches!(ev1[0], SemanticEvent::ToolBatchOpened { active_foreground_count: 1 }));
+
+        let ev2 = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "tc_2".into(),
+                title: "run_command".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        assert!(!ev2.iter().any(|e| matches!(e, SemanticEvent::ToolBatchOpened { .. })));
+
+        // Settle tc_1 -> still 1 foreground active, no boundary yet
+        let ev3 = agg.observe_update(
+            &ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id: "tc_1".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolCallStatus::Completed),
+                locations: None,
+                content: Some(vec![ToolCallContent::Diff {
+                    path: "src/main.rs".into(),
+                    old_text: Some("a".into()),
+                    new_text: "b".into(),
+                }]),
+                raw_input: None,
+                raw_output: None,
+                terminal_meta_id: None,
+                terminal_output_delta: None,
+                terminal_exit_code: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        assert!(agg.has_active_foreground_tools());
+        assert!(!ev3.iter().any(|e| matches!(e, SemanticEvent::ToolBoundaryReached { .. })));
+
+        // Settle tc_2 -> foreground drops to 0, emits ToolBoundaryReached with diff summary
+        let ev4 = agg.observe_update(
+            &ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id: "tc_2".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolCallStatus::Completed),
+                locations: None,
+                content: None,
+                raw_input: None,
+                raw_output: None,
+                terminal_meta_id: None,
+                terminal_output_delta: None,
+                terminal_exit_code: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        assert!(!agg.has_active_foreground_tools());
+        assert!(ev4.iter().any(|e| matches!(
+            e,
+            SemanticEvent::ToolBoundaryReached {
+                settled_tool_ids,
+                touched_paths,
+                has_diffs: true,
+                active_background_count: 0,
+            } if settled_tool_ids == &vec!["tc_1".to_string(), "tc_2".to_string()]
+                && touched_paths == &vec!["src/main.rs".to_string()]
+        )));
+    }
+
+    #[test]
+    fn background_schedule_and_daemon_never_block_foreground_or_turn_end() {
+        let now = "2026-12-15T12:00:00Z";
+        let mut agg = SemanticEventAggregator::default();
+
+        // Antigravity schedule cron + daemon command + Claude Monitor
+        let ev_sched = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "sched_1".into(),
+                title: "schedule".into(),
+                kind: None,
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: Some(json!({ "CronExpression": "*/5 * * * *", "Prompt": "check CI" })),
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        let ev_daemon = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "cmd_daemon".into(),
+                title: "run_command".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: Some(json!({ "CommandLine": "npm run dev", "IsDaemon": true })),
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        let ev_monitor = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "mon_1".into(),
+                title: "Monitor".into(),
+                kind: None,
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+
+        assert!(!agg.has_active_foreground_tools());
+        assert_eq!(agg.active_background_count(), 3);
+        assert!(ev_sched.iter().any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+        assert!(ev_daemon.iter().any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+        assert!(ev_monitor.iter().any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+
+        // Normal turn end preserves all 3 detached background tasks
+        agg.on_turn_settled(StopReason::EndTurn);
+        assert_eq!(agg.active_background_count(), 3);
+
+        // Agent process crash settles background tasks to Failed
+        let disc = agg.on_agent_disconnected();
+        assert_eq!(agg.active_background_count(), 0);
+        assert_eq!(
+            disc.iter()
+                .filter(|e| matches!(e, SemanticEvent::BackgroundTaskSettled { status: BackgroundTaskStatus::Failed, .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn acp_v2_state_update_detaches_foreground_tool_and_reaches_boundary() {
+        let now = "2026-12-15T12:00:00Z";
+        let mut agg = SemanticEventAggregator::default();
+
+        agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "term_tc_1".into(),
+                title: "cargo watch".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        assert!(agg.has_active_foreground_tools());
+
+        let ev = agg.observe_update(
+            &ParsedSessionUpdate::StateUpdate {
+                state: Some("idle".into()),
+                background: Some(vec![AcpBackgroundWorkItem {
+                    kind: "terminal".into(),
+                    id: "term_1".into(),
+                    tool_call_id: Some("term_tc_1".into()),
+                    title: Some("cargo watch".into()),
+                }]),
+            },
+            now,
+        );
+        assert!(!agg.has_active_foreground_tools());
+        assert_eq!(agg.active_background_count(), 1);
+        assert!(ev.iter().any(|e| matches!(e, SemanticEvent::ToolBoundaryReached { active_background_count: 1, .. })));
+    }
+}

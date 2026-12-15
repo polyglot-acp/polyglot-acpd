@@ -173,11 +173,13 @@ impl AcpdEngine {
             Option<BTreeMap<String, Vec<ConfigOption>>>,
             Option<String>,
             Vec<AvailableCommand>,
+            Option<bool>,
         );
         let mut extra = BTreeMap::new();
         let mut probed_caps: Option<ProbedCaps> = None;
         let outcome: Result<()> = match init_res {
             Ok(Ok(init)) => {
+                let native_steer = init.supports_native_steer();
                 extra.insert("providerId".to_string(), json!(manifest.id));
                 extra.insert("protocolVersion".to_string(), json!(init.protocol_version));
                 extra.insert("agentInfo".to_string(), json!(init.agent_info));
@@ -186,6 +188,8 @@ impl AcpdEngine {
                     json!(init.agent_capabilities),
                 );
                 extra.insert("authMethods".to_string(), json!(init.auth_methods));
+                extra.insert("supportsNativeSteer".to_string(), json!(native_steer));
+                probed_caps = Some((Vec::new(), None, None, Vec::new(), Some(native_steer)));
 
                 if req.include_session_probe {
                     if let Ok(Ok(sess)) =
@@ -249,7 +253,13 @@ impl AcpdEngine {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                         let cmds = collected_commands.lock().await.clone();
                         extra.insert("commands".to_string(), json!(cmds));
-                        probed_caps = Some((sess.config_options, by_model_typed, tier_name, cmds));
+                        probed_caps = Some((
+                            sess.config_options,
+                            by_model_typed,
+                            tier_name,
+                            cmds,
+                            Some(native_steer),
+                        ));
                     }
                 }
                 Ok(())
@@ -267,9 +277,16 @@ impl AcpdEngine {
             c.kill_tree().await;
         }
 
-        if let Some((cfg_opts, by_model, tier_name, cmds)) = probed_caps {
+        if let Some((cfg_opts, by_model, tier_name, cmds, native_steer)) = probed_caps {
             if self
-                .cache_agent_capabilities(&manifest.id, &cfg_opts, by_model, tier_name, Some(cmds))
+                .cache_agent_capabilities(
+                    &manifest.id,
+                    &cfg_opts,
+                    by_model,
+                    tier_name,
+                    Some(cmds),
+                    native_steer,
+                )
                 .await
             {
                 self.emit(self.build_incremental_inventory_envelope().await);

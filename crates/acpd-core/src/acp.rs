@@ -170,6 +170,118 @@ impl InitializeResult {
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
     }
 
+    /// Resolves the native mid-turn steering RPC method advertised during `initialize`.
+    ///
+    /// Priority order (ADR-0002):
+    /// 1. Top-level `_meta.steering.supported == true` (pre-standard `_session/steering` used by
+    ///    `codex-acp` v2.13+ and `claude-agent-acp`)
+    /// 2. `agentCapabilities._meta.steering.supported == true`
+    /// 3. `agentCapabilities.sessionCapabilities.{steer, midTurnSteer, mid_turn_steer}` or
+    ///    `agentCapabilities.sessionCapabilities._meta.{steer, midTurnSteer}`
+    /// 4. `agentCapabilities._meta.{steer, supportsSteer, midTurnSteer}`
+    pub fn resolved_steer_method(&self) -> Option<String> {
+        let extract_steering_meta = |meta: &Value| -> Option<String> {
+            let steering = meta.get("steering")?;
+            if steering.as_bool() == Some(true) {
+                return Some("_session/steering".to_string());
+            }
+            if let Some(obj) = steering.as_object() {
+                if let Some(m) = obj
+                    .get("method")
+                    .or_else(|| obj.get("rpcMethod"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(m.to_string());
+                }
+                if obj.get("supported").and_then(Value::as_bool) == Some(true) {
+                    return Some("_session/steering".to_string());
+                }
+            }
+            None
+        };
+
+        if let Some(meta) = &self.meta {
+            if let Some(method) = extract_steering_meta(meta) {
+                return Some(method);
+            }
+        }
+        if let Some(cap_meta) = self.agent_capabilities.get("_meta") {
+            if let Some(method) = extract_steering_meta(cap_meta) {
+                return Some(method);
+            }
+        }
+
+        let extract_steer_cap = |val: &Value| -> Option<String> {
+            if val.is_null() || val.as_bool() == Some(false) {
+                return None;
+            }
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+            if let Some(obj) = val.as_object() {
+                if obj.get("supported").and_then(Value::as_bool) == Some(false) {
+                    return None;
+                }
+                if let Some(m) = obj
+                    .get("method")
+                    .or_else(|| obj.get("rpcMethod"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(m.to_string());
+                }
+                return Some("_session/steering".to_string());
+            }
+            if val.as_bool() == Some(true) {
+                return Some("_session/steering".to_string());
+            }
+            None
+        };
+
+        if let Some(sc) = self
+            .agent_capabilities
+            .get("sessionCapabilities")
+            .or_else(|| self.agent_capabilities.get("session_capabilities"))
+        {
+            for key in ["steer", "midTurnSteer", "mid_turn_steer"] {
+                if let Some(val) = sc.get(key) {
+                    if let Some(method) = extract_steer_cap(val) {
+                        return Some(method);
+                    }
+                }
+            }
+            if let Some(sc_meta) = sc.get("_meta") {
+                for key in ["steer", "midTurnSteer", "steering"] {
+                    if let Some(val) = sc_meta.get(key) {
+                        if let Some(method) = extract_steer_cap(val) {
+                            return Some(method);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(cap_meta) = self.agent_capabilities.get("_meta") {
+            for key in ["steer", "supportsSteer", "midTurnSteer"] {
+                if let Some(val) = cap_meta.get(key) {
+                    if let Some(method) = extract_steer_cap(val) {
+                        return Some(method);
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Whether the agent advertised native mid-turn steering during `initialize`.
+    pub fn supports_native_steer(&self) -> bool {
+        self.resolved_steer_method().is_some()
+    }
+
     pub fn prompt_capabilities(&self) -> PromptCapabilities {
         self.agent_capabilities
             .get("promptCapabilities")
@@ -259,6 +371,18 @@ pub struct GoalControlResult {
     pub snapshot: Option<GoalSnapshot>,
 }
 
+/// Single background activity reference reported in ACP v2 `state_update.background`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpBackgroundWorkItem {
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// Typed normalized ACP `session/update` variant (including Antigravity, Codex AIR, and Grok Build extensions).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -273,6 +397,8 @@ pub enum ParsedSessionUpdate {
     UsageUpdate {
         used: u64,
         size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_usage: Option<TokenUsage>,
     },
     SessionInfoUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +434,8 @@ pub enum ParsedSessionUpdate {
         raw_input: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_output: Option<Value>,
+        #[serde(default)]
+        is_background_meta: bool,
     },
     ToolCallUpdate {
         tool_call_id: String,
@@ -331,6 +459,14 @@ pub enum ParsedSessionUpdate {
         terminal_output_delta: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_exit_code: Option<i32>,
+        #[serde(default)]
+        is_background_meta: bool,
+    },
+    StateUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<Vec<AcpBackgroundWorkItem>>,
     },
     Plan {
         entries: Vec<PlanEntry>,
@@ -490,7 +626,18 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
         "usage_update" => {
             let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
             let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
-            ParsedSessionUpdate::UsageUpdate { used, size }
+            let turn_usage = update
+                .get("_meta")
+                .and_then(|m| {
+                    m.get("turnUsage")
+                        .or_else(|| m.get("antigravity").and_then(|a| a.get("turnUsage")))
+                })
+                .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok());
+            ParsedSessionUpdate::UsageUpdate {
+                used,
+                size,
+                turn_usage,
+            }
         }
         "session_info_update" => {
             let title = update
@@ -569,6 +716,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             let content = parse_tool_call_content_vec(update.get("content"));
             let raw_input = update.get("rawInput").cloned();
             let raw_output = update.get("rawOutput").cloned();
+            let is_background_meta = has_background_tool_meta(update.get("_meta"));
             ParsedSessionUpdate::ToolCall {
                 tool_call_id,
                 title,
@@ -578,6 +726,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 content,
                 raw_input,
                 raw_output,
+                is_background_meta,
             }
         }
         "tool_call_update" => {
@@ -636,6 +785,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 })
             });
 
+            let is_background_meta = has_background_tool_meta(meta);
             ParsedSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 title,
@@ -648,7 +798,53 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 terminal_meta_id,
                 terminal_output_delta,
                 terminal_exit_code,
+                is_background_meta,
             }
+        }
+        "state_update" => {
+            let state = update
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let background = update.get("background").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let kind = item
+                            .get("type")
+                            .or_else(|| item.get("kind"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("other")
+                            .to_string();
+                        let tool_call_id = item
+                            .get("toolCallId")
+                            .or_else(|| item.get("tool_call_id"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let id = item
+                            .get("id")
+                            .or_else(|| item.get("terminalId"))
+                            .or_else(|| item.get("sessionId"))
+                            .or_else(|| item.get("asyncTaskId"))
+                            .or_else(|| item.get("toolCallId"))
+                            .or_else(|| item.get("tool_call_id"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)?;
+                        let title = item
+                            .get("title")
+                            .or_else(|| item.get("label"))
+                            .or_else(|| item.get("command"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        Some(AcpBackgroundWorkItem {
+                            kind,
+                            id,
+                            tool_call_id,
+                            title,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            ParsedSessionUpdate::StateUpdate { state, background }
         }
         "plan" => {
             let entries = update
@@ -742,6 +938,38 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             raw: update.clone(),
         },
     }
+}
+
+fn has_background_tool_meta(meta: Option<&Value>) -> bool {
+    let Some(meta) = meta else {
+        return false;
+    };
+    if meta
+        .get("background")
+        .or_else(|| meta.get("isBackground"))
+        .or_else(|| meta.get("is_background"))
+        .or_else(|| meta.get("detached"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if meta
+        .get("asyncTaskId")
+        .or_else(|| meta.get("async_task_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(air) = meta.get("jetbrains").and_then(|j| j.get("air")) {
+        if air.get("asyncTasks").is_some()
+            || air.get("background").and_then(Value::as_bool) == Some(true)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_chunk_text(update: &Value) -> String {

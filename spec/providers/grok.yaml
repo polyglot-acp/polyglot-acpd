@@ -60,7 +60,12 @@ extensions:
   goal_control_methods:
     - _session/goal
     - _codex/session/goal_control
-  default_steer_method: session/steer
+  default_steer_method: _session/steering
+  background_tool_names:
+    - schedule
+    - CronCreate
+    - ScheduleWakeup
+    - Monitor
   incoming_client_rpcs:
     - session/request_permission
     - elicitation/create

@@ -47,8 +47,9 @@ To keep the runtime legible and reviewable without introducing unnecessary indir
 - `mod.rs` — engine bootstrap, typed `InboundCommand` routing, shared emit/flush primitives, and shutdown
 - `inventory.rs` — `node.register`, `node.inventory`, `node.heartbeat`, project CRUD, and per-model config projection
 - `session.rs` — session CRUD, `session.hydrate`, fork, provider switching, subscriptions, snapshots, and handoff summary
-- `prompt.rs` — prompt dispatch, FIFO queue, mid-turn steer, cancel, cross-session delegation, and turn execution
-- `connection.rs` — live ACP connection setup, 3-tier cold resume, preference hydration, and peer event pump
+- `prompt.rs` — prompt dispatch, strict FIFO queue, Tier-1 `_session/steering` & Tier-2 tool-boundary steering (`steer_buffer`), cancel, cross-session delegation, and turn execution
+- `connection.rs` — live ACP connection setup, 3-tier cold resume, preference hydration, and peer event pump (driving `SessionReducer` + synchronous L2 `semantic.rs` aggregator)
+- `semantic.rs` (crate root) — synchronous deterministic L1 → L2 semantic event aggregator (`ToolClassifier`, `ToolStarted`, `ToolSettled`, `ToolBatchOpened`, `ToolBoundaryReached`, `BackgroundTaskDetached`/`Settled`; see [ADR-0002](adr/0002-semantic-events-steering-and-fifo-queue.md))
 - `approval.rs` — single-winner permission / elicitation / interactive prompt arbitration
 - `provider.rs` — runtime provider upsert/remove, capability probe, auth/logout, and provider query
 
