@@ -788,8 +788,17 @@ pub(super) fn build_blocks_from_attachments(
                     if let Some(eid) = att.source_entry_id.as_deref().filter(|s| !s.is_empty()) {
                         attrs.push(format!("entry_id=\"{eid}\""));
                     }
-                    if let Some(turn) = att.turn_index {
-                        attrs.push(format!("turn=\"{turn}\""));
+                    if att.source_entry_ids.len() > 1 {
+                        attrs.push(format!("entry_ids=\"{}\"", att.source_entry_ids.join(",")));
+                    }
+                    match (att.turn_index, att.end_turn_index) {
+                        (Some(start), Some(end)) if start > 0 && end > start => {
+                            attrs.push(format!("turns=\"{start}-{end}\""));
+                        }
+                        (Some(turn), _) if turn > 0 => {
+                            attrs.push(format!("turn=\"{turn}\""));
+                        }
+                        _ => {}
                     }
                     if let Some(agent) = att.agent_id.as_deref().filter(|s| !s.is_empty()) {
                         attrs.push(format!("agent=\"{agent}\""));
@@ -799,7 +808,16 @@ pub(super) fn build_blocks_from_attachments(
                     } else {
                         format!("<polyglot_quote {}>", attrs.join(" "))
                     };
-                    context_notes.push(format!("{open}\n{quoted}\n</polyglot_quote>"));
+                    let mut block = format!("{open}\n{quoted}\n</polyglot_quote>");
+                    if let Some(comment) = att
+                        .comment
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        block.push_str(&format!("\nComment: {comment}"));
+                    }
+                    context_notes.push(block);
                 }
             }
             ComposerAttachmentKind::Session => {

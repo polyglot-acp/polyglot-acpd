@@ -528,3 +528,147 @@ async fn engine_executes_golden_web_image_prompt_and_emits_schema_valid_envelope
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn cross_turn_bound_quote_prompt_and_summary_conform_to_schema() {
+    let (schema, _cases) = load_schema_and_golden();
+    let manifest = load_provider_manifest_str(AGY_MANIFEST_YAML, "antigravity.yaml")
+        .expect("load agy manifest");
+    let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(RecordingMockTransportFactory {
+        recorded_prompts: Arc::clone(&recorded_prompts),
+    });
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-desktop-1".to_string(),
+            node_name: "Contract Test Desktop".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+        },
+        factory,
+    )
+    .await
+    .expect("create engine");
+
+    let mut rx = engine.subscribe_events();
+    engine
+        .handle_envelope(Envelope::new(
+            "hydrate-quote-1",
+            "session.hydrate",
+            "2026-12-15T06:00:00Z",
+            json!({
+                "sessionId": "sess-quote-contract-1",
+                "title": "Cross-Turn Quote Contract",
+                "workspacePath": "/repo",
+                "agentId": "agy"
+            }),
+        ))
+        .await;
+
+    let inbound = json!({
+        "version": 1,
+        "id": "prompt-cross-quote-1",
+        "type": "prompt.send",
+        "timestamp": "2026-12-15T06:00:05Z",
+        "nodeId": "node-desktop-1",
+        "payload": {
+            "sessionId": "sess-quote-contract-1",
+            "prompt": "",
+            "attachments": [
+                {
+                    "id": "att-quote-cross-1",
+                    "kind": "quote",
+                    "displayName": "Turn 1–2",
+                    "sourceSessionId": "sess-quote-contract-1",
+                    "sourceEntryId": "ent-1",
+                    "sourceEntryIds": ["ent-1", "ent-2"],
+                    "turnIndex": 1,
+                    "endTurnIndex": 2,
+                    "agentId": "agy",
+                    "quotedText": "First line\n\nSecond line",
+                    "comment": "Please check both turns."
+                }
+            ],
+            "dispatchMode": "normal",
+            "clientMessageId": "cmid-cross-quote-1"
+        }
+    });
+    validate_against_schema(
+        &schema,
+        &schema,
+        &inbound,
+        "inbound.prompt_send_cross_quote",
+    )
+    .expect("cross-turn quote prompt.send must satisfy schema");
+
+    let env: Envelope = serde_json::from_value(inbound).expect("decode inbound envelope");
+    engine.handle_envelope(env).await;
+
+    let mut saw_valid_user_prompt = false;
+    let mut saw_idle = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                if ev.message_type == "session.delta" {
+                    if let Some(ops) = ev.payload.get("ops").and_then(Value::as_array) {
+                        for op in ops {
+                            if op.get("op").and_then(Value::as_str) == Some("entry_append")
+                                && op["entry"]["type"] == "user_prompt"
+                            {
+                                validate_against_schema(
+                                    &schema,
+                                    &schema["$defs"]["UserPromptEntry"],
+                                    &op["entry"],
+                                    "outbound.user_prompt",
+                                )
+                                .expect(
+                                    "emitted UserPromptEntry with bound quote must satisfy schema",
+                                );
+                                let att = &op["entry"]["attachments"][0];
+                                assert_eq!(att["sourceEntryId"], "ent-1");
+                                assert_eq!(att["sourceEntryIds"], json!(["ent-1", "ent-2"]));
+                                assert_eq!(att["turnIndex"], 1);
+                                assert_eq!(att["endTurnIndex"], 2);
+                                assert_eq!(att["comment"], "Please check both turns.");
+                                saw_valid_user_prompt = true;
+                            }
+                            if op.get("op").and_then(Value::as_str) == Some("status_update")
+                                && op.get("status").and_then(Value::as_str) == Some("idle")
+                            {
+                                saw_idle = true;
+                            }
+                        }
+                    }
+                }
+                if saw_valid_user_prompt && saw_idle {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    assert!(
+        saw_valid_user_prompt,
+        "must emit schema-valid user_prompt summary"
+    );
+    assert!(saw_idle, "prompt turn must settle to idle");
+
+    let prompts = recorded_prompts.lock().await;
+    assert_eq!(prompts.len(), 1);
+    let text = prompts[0]["prompt"][0]["text"]
+        .as_str()
+        .expect("formatted quote prompt text");
+    assert!(text.contains("entry_ids=\"ent-1,ent-2\""), "got: {text}");
+    assert!(text.contains("turns=\"1-2\""), "got: {text}");
+    assert!(
+        text.contains("Comment: Please check both turns."),
+        "got: {text}"
+    );
+
+    engine.shutdown().await;
+}

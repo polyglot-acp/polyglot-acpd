@@ -1254,3 +1254,313 @@ fn image_only_remote_prompt_strips_data_url_prefix_and_omits_empty_text() {
         other => panic!("expected sole Image block, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn switch_provider_clears_previous_provider_model_label_when_resume_omits_config_options() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct ModelSwitchFactory;
+    impl AgentTransportFactory for ModelSwitchFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _cwd: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let agent_id = manifest.id.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (server_r, client_w) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let msg: Value = match serde_json::from_str(line.trim()) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        let id = msg.get("id").cloned();
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "resume": {} }
+                                        },
+                                        "agentInfo": { "name": agent_id, "version": "1.0.0" }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{}\n", resp).as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let config_options = if agent_id == "agy" {
+                                    json!([{
+                                        "id": "model",
+                                        "category": "model",
+                                        "name": "Model",
+                                        "currentValue": "gemini-4-neon",
+                                        "options": [{ "value": "gemini-4-neon", "name": "Gemini 4 Neon" }]
+                                    }])
+                                } else {
+                                    json!([{
+                                        "id": "model",
+                                        "category": "model",
+                                        "name": "Model",
+                                        "currentValue": "gpt-6.2-sol",
+                                        "options": [{ "value": "gpt-6.2-sol", "name": "6.2 Sol" }]
+                                    }])
+                                };
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "sessionId": format!("acp-{agent_id}-1"),
+                                        "configOptions": config_options
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{}\n", resp).as_bytes()).await;
+                            }
+                            "session/resume" => {
+                                // Intentionally omit `configOptions` on resume to reproduce
+                                // the stale "Codex · Gemini 4 Neon" bug.
+                                let sid =
+                                    msg["params"]["sessionId"].as_str().unwrap_or("acp-resumed");
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{}\n", resp).as_bytes()).await;
+                            }
+                            "session/prompt" => {
+                                let sid = msg["params"]["sessionId"].as_str().unwrap_or("s");
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("Hi from {agent_id}") }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{}\n", notif).as_bytes()).await;
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{}\n", resp).as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                        let _ = server_w.flush().await;
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let make_manifest = |id: &str, name: &str, kind: &str| {
+        load_provider_manifest_str(
+            &format!(
+                r#"
+schema_version: 1
+id: {id}
+name: {name}
+provider_kind: {kind}
+launch:
+  command: {id}
+  args: ["acp"]
+"#
+            ),
+            id,
+        )
+        .unwrap()
+    };
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "switch-node".into(),
+            node_name: "Switch Test".into(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![
+                make_manifest("codex", "Codex", "codex"),
+                make_manifest("agy", "Antigravity", "antigravity"),
+            ],
+            coalesce_window_ms: 8,
+        },
+        Arc::new(ModelSwitchFactory),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    async fn wait_done(rx: &mut broadcast::Receiver<Envelope>, sid: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = rx.recv().await {
+                if ev.message_type == "session.delta"
+                    && ev.payload["sessionId"] == sid
+                    && ev.payload["ops"].as_array().is_some_and(|ops| {
+                        ops.iter()
+                            .any(|o| o["op"] == "status_update" && o["activityState"] == "done")
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn done");
+    }
+
+    // 1. Start on codex -> caches "6.2 Sol"
+    engine
+        .handle_envelope(Envelope::new(
+            "c1",
+            "session.create",
+            now_rfc3339(),
+            json!({ "sessionId": "sw-model-1", "agentId": "codex", "workspacePath": "/repo" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "sw-model-1", "prompt": "Where are you?" }),
+        ))
+        .await;
+    wait_done(&mut rx, "sw-model-1").await;
+
+    // 2. Switch to agy -> becomes "Gemini 4 Neon"
+    engine
+        .handle_envelope(Envelope::new(
+            "sw1",
+            "session.switch_provider",
+            now_rfc3339(),
+            json!({ "sessionId": "sw-model-1", "targetAgentId": "agy", "targetAgentName": "Antigravity" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "sw-model-1", "prompt": "Meow" }),
+        ))
+        .await;
+    wait_done(&mut rx, "sw-model-1").await;
+
+    // 3. Switch back to codex (whose session/resume omits configOptions)
+    engine
+        .handle_envelope(Envelope::new(
+            "sw2",
+            "session.switch_provider",
+            now_rfc3339(),
+            json!({ "sessionId": "sw-model-1", "targetAgentId": "codex", "targetAgentName": "Codex" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p3",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "sw-model-1", "prompt": "Imitate gemini" }),
+        ))
+        .await;
+    wait_done(&mut rx, "sw-model-1").await;
+
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("sw-model-1").expect("session");
+    assert_eq!(sess.state.header.agent_id, "codex");
+    assert_ne!(
+        sess.state.header.current_model_label.as_deref(),
+        Some("Gemini 4 Neon"),
+        "codex must never inherit previous provider's Gemini 4 Neon model label"
+    );
+    assert_eq!(
+        sess.state.header.current_model_label.as_deref(),
+        Some("6.2 Sol")
+    );
+    let last_assistant = sess
+        .state
+        .entries
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            TranscriptEntry::AssistantMessage {
+                agent_id,
+                model_label,
+                ..
+            } => Some((agent_id.clone(), model_label.clone())),
+            _ => None,
+        })
+        .expect("last assistant message");
+    assert_eq!(last_assistant.0.as_deref(), Some("codex"));
+    assert_eq!(last_assistant.1.as_deref(), Some("6.2 Sol"));
+}
+
+#[test]
+fn cross_turn_quote_attachment_preserves_comment_and_turn_range() {
+    let raw = json!({
+        "sessionId": "sess-quote-bind",
+        "prompt": "Overall follow-up",
+        "attachments": [
+            {
+                "kind": "quote",
+                "displayName": "Turn 1–2: First line...",
+                "sourceSessionId": "sess-quote-bind",
+                "sourceEntryId": "a-1",
+                "sourceEntryIds": ["a-1", "u-2", "a-2"],
+                "turnIndex": 1,
+                "endTurnIndex": 2,
+                "agentId": "agy,codex",
+                "quotedText": "First line\n\nSecond turn line",
+                "comment": "Please unify these two steps"
+            }
+        ]
+    });
+    let req: PromptSendRequest = serde_json::from_value(raw).expect("deserialize");
+    let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+    assert_eq!(blocks.len(), 1);
+    let ContentBlock::Text { text } = &blocks[0] else {
+        panic!("expected text block");
+    };
+    assert!(text.contains(r#"entry_id="a-1""#));
+    assert!(text.contains(r#"entry_ids="a-1,u-2,a-2""#));
+    assert!(text.contains(r#"turns="1-2""#));
+    assert!(text.contains(
+        "First line\n\nSecond turn line\n</polyglot_quote>\nComment: Please unify these two steps"
+    ));
+    assert!(text.ends_with("Overall follow-up"));
+
+    let summary = req.attachments.into_iter().next().unwrap().into_summary();
+    assert_eq!(summary.turn_index, Some(1));
+    assert_eq!(summary.end_turn_index, Some(2));
+    assert_eq!(summary.source_entry_ids, vec!["a-1", "u-2", "a-2"]);
+    assert_eq!(
+        summary.comment.as_deref(),
+        Some("Please unify these two steps")
+    );
+}

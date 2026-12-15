@@ -320,10 +320,16 @@ pub struct PromptAttachmentSummary {
     pub source_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_entry_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_turn_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,12 +362,18 @@ pub struct PromptAttachmentInput {
     pub source_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_entry_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_turn_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -378,8 +390,11 @@ impl PromptAttachmentInput {
             size_label: self.size_label,
             source_session_id: self.source_session_id,
             source_entry_id: self.source_entry_id,
+            source_entry_ids: self.source_entry_ids,
             turn_index: self.turn_index,
+            end_turn_index: self.end_turn_index,
             quoted_text: self.quoted_text,
+            comment: self.comment,
             project_name: self.project_name,
             workspace_path: self.workspace_path,
         }

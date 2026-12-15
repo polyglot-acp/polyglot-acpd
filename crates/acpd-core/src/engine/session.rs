@@ -441,6 +441,10 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionSwitchProviderRequest,
     ) {
+        let cached_target_agent = {
+            let agents = self.inner.agents.lock().await;
+            agents.iter().find(|a| a.id == req.target_agent_id).cloned()
+        };
         let (header, old_live, snapshot_to_emit) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
@@ -464,6 +468,39 @@ impl AcpdEngine {
             sess.state.acp_session_id = target_affinity.as_ref().map(|a| a.acp_session_id.clone());
             sess.state.header.is_cold_restored = target_affinity.is_some();
             sess.state.header.agent_id = req.target_agent_id.clone();
+
+            // Clear previous provider's model/config/tier state so returning to
+            // a provider whose session/resume omits `configOptions` never leaks
+            // the prior provider's model label (e.g. "Codex · Gemini 4 Neon").
+            sess.state.config_options.clear();
+            sess.state.header.current_model_id = None;
+            sess.state.header.current_model_label = None;
+            sess.state.header.current_thought_level_label = None;
+            sess.state.header.current_mode_id = None;
+            sess.state.header.active_tier_label = None;
+            sess.preferred_model_id = None;
+            sess.preferred_thought_level = None;
+
+            if let Some(agent) = &cached_target_agent {
+                if !agent.config_options.is_empty() {
+                    sess.state.config_options = agent.config_options.clone();
+                    sess.state.refresh_header_config_fields();
+                }
+                if agent.tier_label.is_some() {
+                    sess.state.header.active_tier_label = agent.tier_label.clone();
+                }
+            }
+            if sess.state.header.current_model_label.is_none() {
+                sess.state.header.current_model_label = req
+                    .target_model_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            if sess.bypass_permissions {
+                sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+            }
             if let Some(mcp) = req.mcp_servers {
                 sess.mcp_servers = mcp;
             }
@@ -537,6 +574,9 @@ impl AcpdEngine {
                         summary_note: req.summary_note,
                     };
                     let mut ops = sess.state.append_or_upsert_entry(updated_entry, true, &now);
+                    ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
+                        config_options: sess.state.config_options.clone(),
+                    });
                     ops.push(sess.affinities_replace_op());
                     self.push_ops_and_maybe_flush(sess, ops);
                 }
@@ -567,6 +607,9 @@ impl AcpdEngine {
                 let mut ops = sess
                     .state
                     .append_or_upsert_entry(handoff_entry, false, &now);
+                ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
+                    config_options: sess.state.config_options.clone(),
+                });
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }

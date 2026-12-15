@@ -130,11 +130,53 @@ impl SessionState {
         if let Some(tier) = result.tier_name() {
             self.header.active_tier_label = Some(tier);
         }
+        let mut has_model_config_option = false;
         if !result.config_options.is_empty() {
+            has_model_config_option = result
+                .config_options
+                .iter()
+                .any(|opt| opt.category.as_deref() == Some("model") || opt.id == "model");
             self.merge_config_options(&result.config_options);
             ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                 config_options: self.config_options.clone(),
             });
+        }
+        if !has_model_config_option {
+            if let Some(models) = &result.models {
+                if let Some(model_id) = models
+                    .get("currentModelId")
+                    .or_else(|| models.get("current_model_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let label = models
+                        .get("availableModels")
+                        .or_else(|| models.get("available_models"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find_map(|item| {
+                                let id = item
+                                    .get("modelId")
+                                    .or_else(|| item.get("model_id"))
+                                    .or_else(|| item.get("id"))
+                                    .and_then(|v| v.as_str())?;
+                                if id == model_id {
+                                    item.get("name")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or_else(|| model_id.to_string());
+                    self.header.current_model_id = Some(model_id.to_string());
+                    self.header.current_model_label = Some(label);
+                }
+            }
         }
         if let Some(modes) = &result.modes {
             if let Some(mode_id) = modes.get("currentModeId").and_then(|v| v.as_str()) {
@@ -1539,5 +1581,37 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn apply_session_new_extracts_model_from_models_field_when_config_options_empty() {
+        let now = "2026-12-15T07:00:00Z";
+        let mut state = SessionState::new(
+            "sess-models-fallback",
+            None,
+            None,
+            "/repo",
+            "codex",
+            "Test",
+            now,
+        );
+        let res = SessionNewResult {
+            session_id: "acp-codex-1".to_string(),
+            models: Some(serde_json::json!({
+                "currentModelId": "gpt-5-codex",
+                "availableModels": [
+                    { "modelId": "gpt-5-codex", "name": "6.2 Sol" }
+                ]
+            })),
+            modes: None,
+            config_options: vec![],
+            meta: None,
+        };
+        state.apply_session_new(&res, now);
+        assert_eq!(
+            state.header.current_model_id.as_deref(),
+            Some("gpt-5-codex")
+        );
+        assert_eq!(state.header.current_model_label.as_deref(), Some("6.2 Sol"));
     }
 }

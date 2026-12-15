@@ -870,8 +870,14 @@
         "sizeLabel": { "type": ["string", "null"] },
         "sourceSessionId": { "type": ["string", "null"] },
         "sourceEntryId": { "type": ["string", "null"] },
+        "sourceEntryIds": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
         "turnIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "endTurnIndex": { "type": ["integer", "null"], "minimum": 0 },
         "quotedText": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] },
         "projectName": { "type": ["string", "null"] },
         "workspacePath": { "type": ["string", "null"] }
       }
@@ -891,9 +897,15 @@
         "bytesBase64": { "type": ["string", "null"] },
         "sourceSessionId": { "type": ["string", "null"] },
         "sourceEntryId": { "type": ["string", "null"] },
+        "sourceEntryIds": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        },
         "turnIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "endTurnIndex": { "type": ["integer", "null"], "minimum": 0 },
         "agentId": { "type": ["string", "null"] },
         "quotedText": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] },
         "projectName": { "type": ["string", "null"] },
         "workspacePath": { "type": ["string", "null"] }
       }
