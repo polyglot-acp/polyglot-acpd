@@ -241,6 +241,22 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileWriteRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "node.file.transfer.init" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileTransferInitRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.file.transfer.chunk" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileTransferChunkRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.file.transfer.commit" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileTransferCommitRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.file.transfer.abort" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileTransferAbortRequest" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "node.mcp.call" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/NodeMcpCallRequest" } } }
     },
@@ -269,6 +285,10 @@
         "node.skills.list",
         "node.file.read",
         "node.file.write",
+        "node.file.transfer.init",
+        "node.file.transfer.chunk",
+        "node.file.transfer.commit",
+        "node.file.transfer.abort",
         "node.mcp.call",
         "projects.list",
         "projects.list.result",
@@ -1982,6 +2002,56 @@
       "additionalProperties": false,
       "properties": {
         "skipped": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "NodeFileTransferInitRequest": {
+      "type": "object",
+      "required": ["transferId", "filename", "byteSize"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "transferId": { "type": "string", "minLength": 1 },
+        "direction": { "type": ["string", "null"], "enum": ["upload", null] },
+        "sessionId": { "type": ["string", "null"] },
+        "workspacePath": { "type": ["string", "null"] },
+        "filename": { "type": "string", "minLength": 1 },
+        "mimeType": { "type": ["string", "null"] },
+        "byteSize": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": ["string", "null"] },
+        "targetScope": { "type": ["string", "null"], "enum": ["staging", "workspace", null] },
+        "preferredTransport": { "type": ["string", "null"], "enum": ["relay_chunked", null] }
+      }
+    },
+    "NodeFileTransferChunkRequest": {
+      "type": "object",
+      "required": ["transferId", "offset", "dataBase64"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "transferId": { "type": "string", "minLength": 1 },
+        "offset": { "type": "integer", "minimum": 0 },
+        "dataBase64": { "type": "string" },
+        "isLast": { "type": ["boolean", "null"] }
+      }
+    },
+    "NodeFileTransferCommitRequest": {
+      "type": "object",
+      "required": ["transferId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "transferId": { "type": "string", "minLength": 1 },
+        "sha256": { "type": ["string", "null"] }
+      }
+    },
+    "NodeFileTransferAbortRequest": {
+      "type": "object",
+      "required": ["transferId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "transferId": { "type": "string", "minLength": 1 },
+        "reason": { "type": ["string", "null"] }
       }
     }
   }

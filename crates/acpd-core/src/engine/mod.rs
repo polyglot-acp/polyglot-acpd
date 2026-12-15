@@ -17,6 +17,7 @@ mod provider;
 mod session;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -45,6 +46,7 @@ use crate::process::{ManagedChild, SpawnConfig};
 use crate::provider::{load_providers_from_dir, ProviderManifest};
 use crate::reducer::SessionState;
 use crate::sync::{DeltaRingBuffer, IdempotencyWindow};
+use crate::transfer::FileTransferManager;
 use crate::transport::{JsonRpcPeer, PeerEvent, RequestResponder};
 use crate::{now_rfc3339, DEFAULT_DELTA_COALESCE_WINDOW_MS};
 
@@ -323,6 +325,7 @@ pub(super) struct EngineInner {
     pub(super) sessions: Mutex<HashMap<String, ManagedSession>>,
     pub(super) approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pub(super) auth_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    pub(super) transfers: FileTransferManager,
     pub(super) flush_notify: Arc<Notify>,
     pub(super) flush_pending: AtomicBool,
 }
@@ -361,6 +364,7 @@ impl AcpdEngine {
         let agents = inventory::probe_agents(&manifests);
         let (outbound_tx, _) = broadcast::channel(4096);
         let flush_notify = Arc::new(Notify::new());
+        let transfers = FileTransferManager::for_node(&config.node_id);
         let engine = Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -374,6 +378,7 @@ impl AcpdEngine {
                 sessions: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
                 auth_cancels: Mutex::new(HashMap::new()),
+                transfers,
                 flush_notify: Arc::clone(&flush_notify),
                 flush_pending: AtomicBool::new(false),
             }),
@@ -535,6 +540,18 @@ impl AcpdEngine {
                 tokio::spawn(async move {
                     engine.handle_provider_query(corr_id, req).await;
                 });
+            }
+            InboundCommand::NodeFileTransferInit(req) => {
+                self.handle_node_file_transfer_init(corr_id, req);
+            }
+            InboundCommand::NodeFileTransferChunk(req) => {
+                self.handle_node_file_transfer_chunk(corr_id, req);
+            }
+            InboundCommand::NodeFileTransferCommit(req) => {
+                self.handle_node_file_transfer_commit(corr_id, req);
+            }
+            InboundCommand::NodeFileTransferAbort(req) => {
+                self.handle_node_file_transfer_abort(corr_id, req);
             }
         }
     }

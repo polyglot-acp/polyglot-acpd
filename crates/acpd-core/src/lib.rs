@@ -11,6 +11,7 @@ pub mod process;
 pub mod provider;
 pub mod reducer;
 pub mod sync;
+pub mod transfer;
 pub mod transport;
 
 /// Supported ACP protocol version pinned by Polyglot.

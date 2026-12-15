@@ -1428,6 +1428,80 @@ pub struct SessionSearchResult {
     pub hits: Vec<SessionSearchHit>,
 }
 
+/// `node.file.transfer.init` request payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeFileTransferInitRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub transfer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_transport: Option<String>,
+}
+
+/// `node.file.transfer.chunk` request payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeFileTransferChunkRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub transfer_id: String,
+    pub offset: u64,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_last: Option<bool>,
+}
+
+/// `node.file.transfer.commit` request payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeFileTransferCommitRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub transfer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// `node.file.transfer.abort` request payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeFileTransferAbortRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub transfer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Canonical staged file descriptor returned upon `node.file.transfer.commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeFileTransferResultFile {
+    pub transfer_id: String,
+    pub resolved_path: String,
+    pub display_name: String,
+    pub sanitized_filename: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub sha256: String,
+    pub is_image: bool,
+}
+
 /// `projects.list.result` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1510,6 +1584,10 @@ pub enum InboundCommand {
     ProviderAuthCancel(ProviderAuthCancelRequest),
     ProviderLogout(ProviderLogoutRequest),
     ProviderQuery(ProviderQueryRequest),
+    NodeFileTransferInit(NodeFileTransferInitRequest),
+    NodeFileTransferChunk(NodeFileTransferChunkRequest),
+    NodeFileTransferCommit(NodeFileTransferCommitRequest),
+    NodeFileTransferAbort(NodeFileTransferAbortRequest),
 }
 
 impl InboundCommand {
@@ -1608,6 +1686,18 @@ impl InboundCommand {
                 .map_err(decode),
             "provider.query" => serde_json::from_value(payload)
                 .map(Self::ProviderQuery)
+                .map_err(decode),
+            "node.file.transfer.init" => serde_json::from_value(payload)
+                .map(Self::NodeFileTransferInit)
+                .map_err(decode),
+            "node.file.transfer.chunk" => serde_json::from_value(payload)
+                .map(Self::NodeFileTransferChunk)
+                .map_err(decode),
+            "node.file.transfer.commit" => serde_json::from_value(payload)
+                .map(Self::NodeFileTransferCommit)
+                .map_err(decode),
+            "node.file.transfer.abort" => serde_json::from_value(payload)
+                .map(Self::NodeFileTransferAbort)
                 .map_err(decode),
             "session.shell" | "shell.highlight" | "shell.complete" | "node.skills.list"
             | "node.file.read" | "node.file.write" | "node.mcp.call" => Err(

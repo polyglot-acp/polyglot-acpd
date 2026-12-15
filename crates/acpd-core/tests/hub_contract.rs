@@ -258,6 +258,52 @@ fn inbound_golden_fixtures_decode_without_dropping_fields() {
         other => panic!("expected SessionSubscribe, got {other:?}"),
     }
 
+    // 4. node.file.transfer.{init,chunk,commit,abort} round-trip decode.
+    let init_env: Envelope =
+        serde_json::from_value(cases["node_file_transfer_init"].clone()).expect("env");
+    match InboundCommand::parse(&init_env.message_type, init_env.payload).expect("parse init") {
+        InboundCommand::NodeFileTransferInit(req) => {
+            assert_eq!(req.transfer_id, "xfer_golden_001");
+            assert_eq!(req.filename, "design-spec.pdf");
+            assert_eq!(req.byte_size, 11);
+            assert_eq!(req.preferred_transport.as_deref(), Some("relay_chunked"));
+        }
+        other => panic!("expected NodeFileTransferInit, got {other:?}"),
+    }
+
+    let chunk_env: Envelope =
+        serde_json::from_value(cases["node_file_transfer_chunk"].clone()).expect("env");
+    match InboundCommand::parse(&chunk_env.message_type, chunk_env.payload).expect("parse chunk") {
+        InboundCommand::NodeFileTransferChunk(req) => {
+            assert_eq!(req.transfer_id, "xfer_golden_001");
+            assert_eq!(req.offset, 0);
+            assert_eq!(req.data_base64, "aGVsbG8gd29ybGQ=");
+            assert_eq!(req.is_last, Some(true));
+        }
+        other => panic!("expected NodeFileTransferChunk, got {other:?}"),
+    }
+
+    let commit_env: Envelope =
+        serde_json::from_value(cases["node_file_transfer_commit"].clone()).expect("env");
+    match InboundCommand::parse(&commit_env.message_type, commit_env.payload).expect("parse commit")
+    {
+        InboundCommand::NodeFileTransferCommit(req) => {
+            assert_eq!(req.transfer_id, "xfer_golden_001");
+            assert!(req.sha256.is_some());
+        }
+        other => panic!("expected NodeFileTransferCommit, got {other:?}"),
+    }
+
+    let abort_env: Envelope =
+        serde_json::from_value(cases["node_file_transfer_abort"].clone()).expect("env");
+    match InboundCommand::parse(&abort_env.message_type, abort_env.payload).expect("parse abort") {
+        InboundCommand::NodeFileTransferAbort(req) => {
+            assert_eq!(req.transfer_id, "xfer_golden_001");
+            assert_eq!(req.reason.as_deref(), Some("user_removed_attachment"));
+        }
+        other => panic!("expected NodeFileTransferAbort, got {other:?}"),
+    }
+
     // 4. approval.decide.
     let apr_env: Envelope =
         serde_json::from_value(cases["approval_decide_allow"].clone()).expect("env");

@@ -300,6 +300,64 @@
       "payload": {
         "skipped": 7
       }
+    },
+    "node_file_transfer_init": {
+      "version": 1,
+      "id": "golden-xfer-init-1",
+      "type": "node.file.transfer.init",
+      "timestamp": "2026-12-15T06:01:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "transferId": "xfer_golden_001",
+        "direction": "upload",
+        "sessionId": "sess-golden-1",
+        "workspacePath": "/repo",
+        "filename": "design-spec.pdf",
+        "mimeType": "application/pdf",
+        "byteSize": 11,
+        "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "targetScope": "staging",
+        "preferredTransport": "relay_chunked"
+      }
+    },
+    "node_file_transfer_chunk": {
+      "version": 1,
+      "id": "golden-xfer-chunk-1",
+      "type": "node.file.transfer.chunk",
+      "timestamp": "2026-12-15T06:01:01Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "transferId": "xfer_golden_001",
+        "offset": 0,
+        "dataBase64": "aGVsbG8gd29ybGQ=",
+        "isLast": true
+      }
+    },
+    "node_file_transfer_commit": {
+      "version": 1,
+      "id": "golden-xfer-commit-1",
+      "type": "node.file.transfer.commit",
+      "timestamp": "2026-12-15T06:01:02Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "transferId": "xfer_golden_001",
+        "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+      }
+    },
+    "node_file_transfer_abort": {
+      "version": 1,
+      "id": "golden-xfer-abort-1",
+      "type": "node.file.transfer.abort",
+      "timestamp": "2026-12-15T06:01:03Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "transferId": "xfer_golden_001",
+        "reason": "user_removed_attachment"
+      }
     }
   }
 }

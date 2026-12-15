@@ -329,6 +329,7 @@ impl AcpdEngine {
                 }
             }
         }
+        self.inner.transfers.cleanup_session(&req.session_id);
         self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
         self.emit(self.build_incremental_inventory_envelope().await);
     }

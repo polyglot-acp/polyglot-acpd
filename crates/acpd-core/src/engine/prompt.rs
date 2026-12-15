@@ -652,6 +652,10 @@ impl AcpdEngine {
     }
 }
 
+/// Maximum staged image file size inlined into ACP `ContentBlock::Image`
+/// when `prompt.send` references a staged file path instead of inline base64.
+const MAX_INLINE_IMAGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Converts Hub Protocol v1 `ComposerAttachment` payloads on `prompt.send` into ACP
 /// [`ContentBlock`] items when the sender (such as `polyglot-web`) does not pre-build `blocks`.
 pub(super) fn build_blocks_from_attachments(
@@ -702,6 +706,44 @@ pub(super) fn build_blocks_from_attachments(
                         continue;
                     }
                 }
+                if let Some(raw_path) = att
+                    .path
+                    .as_deref()
+                    .or(att.relative_path.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = std::path::Path::new(raw_path);
+                    let mime_type = att
+                        .mime_type
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| crate::transfer::infer_mime_type(raw_path).to_string());
+                    let file_uri = crate::transfer::path_to_file_uri(raw_path);
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        if meta.is_file() && meta.len() <= MAX_INLINE_IMAGE_FILE_BYTES {
+                            if let Ok(bytes) = std::fs::read(path) {
+                                blocks.push(ContentBlock::Image {
+                                    data: crate::transfer::base64_encode(&bytes),
+                                    mime_type,
+                                    uri: Some(file_uri),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    blocks.push(ContentBlock::ResourceLink {
+                        uri: file_uri,
+                        name: att.display_name.clone(),
+                        title: None,
+                        description: Some("Staged image attachment".to_string()),
+                        mime_type: Some(mime_type),
+                        size: att.byte_size,
+                    });
+                    continue;
+                }
                 context_notes.push(format!("[Attached image: {}]", att.display_name));
             }
             ComposerAttachmentKind::File | ComposerAttachmentKind::Folder => {
@@ -712,11 +754,7 @@ pub(super) fn build_blocks_from_attachments(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let uri = if raw_path.starts_with('/') {
-                        format!("file://{raw_path}")
-                    } else {
-                        raw_path.to_string()
-                    };
+                    let uri = crate::transfer::path_to_file_uri(raw_path);
                     let name = att
                         .relative_path
                         .as_deref()
