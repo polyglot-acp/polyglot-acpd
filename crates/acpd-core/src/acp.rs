@@ -806,44 +806,47 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .get("state")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let background = update.get("background").and_then(Value::as_array).map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let kind = item
-                            .get("type")
-                            .or_else(|| item.get("kind"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("other")
-                            .to_string();
-                        let tool_call_id = item
-                            .get("toolCallId")
-                            .or_else(|| item.get("tool_call_id"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        let id = item
-                            .get("id")
-                            .or_else(|| item.get("terminalId"))
-                            .or_else(|| item.get("sessionId"))
-                            .or_else(|| item.get("asyncTaskId"))
-                            .or_else(|| item.get("toolCallId"))
-                            .or_else(|| item.get("tool_call_id"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string)?;
-                        let title = item
-                            .get("title")
-                            .or_else(|| item.get("label"))
-                            .or_else(|| item.get("command"))
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        Some(AcpBackgroundWorkItem {
-                            kind,
-                            id,
-                            tool_call_id,
-                            title,
+            let background = update
+                .get("background")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let kind = item
+                                .get("type")
+                                .or_else(|| item.get("kind"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("other")
+                                .to_string();
+                            let tool_call_id = item
+                                .get("toolCallId")
+                                .or_else(|| item.get("tool_call_id"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            let id = item
+                                .get("id")
+                                .or_else(|| item.get("terminalId"))
+                                .or_else(|| item.get("sessionId"))
+                                .or_else(|| item.get("asyncTaskId"))
+                                .or_else(|| item.get("toolCallId"))
+                                .or_else(|| item.get("tool_call_id"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)?;
+                            let title = item
+                                .get("title")
+                                .or_else(|| item.get("label"))
+                                .or_else(|| item.get("command"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string);
+                            Some(AcpBackgroundWorkItem {
+                                kind,
+                                id,
+                                tool_call_id,
+                                title,
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>()
-            });
+                        .collect::<Vec<_>>()
+                });
             ParsedSessionUpdate::StateUpdate { state, background }
         }
         "plan" => {

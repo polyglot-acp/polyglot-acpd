@@ -629,354 +629,368 @@ impl AcpdEngine {
         initial_item: QueuedPrompt,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-        let mut next_item = Some(initial_item);
+            let mut next_item = Some(initial_item);
 
-        while let Some(item) = next_item.take() {
-            // 1. Apply user prompt into state & emit delta.
-            let my_gen = {
-                let mut map = self.inner.sessions.lock().await;
-                let Some(sess) = map.get_mut(&session_id) else {
-                    return;
-                };
-                sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
-                let g = sess.active_turn_gen;
-                sess.detached_bg_wait_gen = None;
-                sess.foreground_yield_tx = None;
-                sess.last_step_turn_usage = None;
-                sess.semantic.on_turn_started();
-                let ops = sess.state.apply_user_prompt_rich(
-                    item.prompt.clone(),
-                    &now_rfc3339(),
-                    false,
-                    item.attachments,
-                    item.invoked_skill_label,
-                    item.compat_notice,
-                    item.source_session_id,
-                    item.source_session_title,
-                    item.delegation_depth,
-                    item.sender_device_name,
-                );
-                self.push_ops_and_maybe_flush(sess, ops);
-                g
-            };
-
-            // 2. Ensure live ACP connection via 3-tier cold resume.
-            let (client, acp_sid) = match self.ensure_connected(&session_id).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    self.mark_session_error(&session_id, err.to_string()).await;
-                    return;
-                }
-            };
-
-            // 2.5. Apply per-item configOverrides (or staged deferred updates) safely at idle boundary.
-            if !item.config_overrides.is_empty() {
-                self.apply_config_map_for_turn(&session_id, &client, &acp_sid, &item.config_overrides)
-                    .await;
-            }
-            let restore_after_turn = item.restore_config_after_turn.clone();
-
-            // 3. Build prompt blocks (prepending cross-provider delta or full handoff preamble).
-            let handoff_prefix = {
-                let mut map = self.inner.sessions.lock().await;
-                map.get_mut(&session_id)
-                    .and_then(|s| s.pending_handoff_context.take())
-            };
-            let mut prompt_blocks = if item.blocks.is_empty() {
-                vec![ContentBlock::Text { text: item.prompt }]
-            } else {
-                item.blocks
-            };
-            if let Some(prefix) = handoff_prefix.filter(|p| !p.trim().is_empty()) {
-                if let Some(ContentBlock::Text { text }) = prompt_blocks
-                    .iter_mut()
-                    .find(|b| matches!(b, ContentBlock::Text { .. }))
-                {
-                    *text = format!("{prefix}\n\n{text}");
-                } else {
-                    prompt_blocks.insert(0, ContentBlock::Text { text: prefix });
-                }
-            }
-
-            // If a Tier-2 steer arrived during `Connecting` before we dispatched `session/prompt`,
-            // cancel immediately and jump straight to the steer buffer without running stale work.
-            let preempted_during_connect = {
-                let mut map = self.inner.sessions.lock().await;
-                map.get_mut(&session_id).and_then(|sess| {
-                    if sess.steer_phase == SteerPhase::Cancelling && !sess.steer_buffer.is_empty() {
-                        let steered = sess.steer_buffer.pop_front();
-                        sess.steer_phase = SteerPhase::Idle;
-                        let sop = sess.steer_state_update_op();
-                        self.push_ops_and_maybe_flush(sess, vec![sop]);
-                        steered
-                    } else {
-                        None
-                    }
-                })
-            };
-            if let Some(steered_item) = preempted_during_connect {
-                next_item = Some(steered_item);
-                continue;
-            }
-
-            let yield_rx = {
-                let mut map = self.inner.sessions.lock().await;
-                let Some(sess) = map.get_mut(&session_id) else {
-                    return;
-                };
-                if sess.state.header.status == SessionStatus::Connecting {
-                    sess.state.header.status = SessionStatus::Running;
-                    sess.state.header.activity_state = AgentActivityState::Thinking;
-                    self.push_ops_and_maybe_flush(
-                        sess,
-                        vec![TranscriptDeltaOp::StatusUpdate {
-                            status: SessionStatus::Running,
-                            activity_state: AgentActivityState::Thinking,
-                            detail: None,
-                            last_stop_reason: None,
-                        }],
-                    );
-                }
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                sess.foreground_yield_tx = Some(tx);
-                rx
-            };
-
-            let turn_start = Instant::now();
-            let prompt_client = client.clone();
-            let prompt_sid = acp_sid.clone();
-            let mut prompt_task = tokio::spawn(async move {
-                prompt_client.prompt(&prompt_sid, prompt_blocks).await
-            });
-
-            enum PromptSelect {
-                Completed(crate::error::Result<SessionPromptResult>),
-                YieldedToBackground(tokio::task::JoinHandle<crate::error::Result<SessionPromptResult>>),
-            }
-
-            let select_outcome = tokio::select! {
-                join_res = &mut prompt_task => {
-                    let res = match join_res {
-                        Ok(r) => r,
-                        Err(err) => Err(AcpdError::Protocol(format!("prompt task aborted: {err}"))),
-                    };
-                    PromptSelect::Completed(res)
-                }
-                _ = yield_rx => PromptSelect::YieldedToBackground(prompt_task),
-            };
-
-            let (prompt_res, detached_task) = match select_outcome {
-                PromptSelect::Completed(res) => {
+            while let Some(item) = next_item.take() {
+                // 1. Apply user prompt into state & emit delta.
+                let my_gen = {
                     let mut map = self.inner.sessions.lock().await;
-                    if let Some(sess) = map.get_mut(&session_id) {
-                        sess.foreground_yield_tx = None;
-                    }
-                    (res, None)
-                }
-                PromptSelect::YieldedToBackground(handle) => {
-                    let step_usage = {
-                        let mut map = self.inner.sessions.lock().await;
-                        map.get_mut(&session_id).and_then(|s| {
-                            s.foreground_yield_tx = None;
-                            s.detached_bg_wait_gen = Some(my_gen);
-                            s.last_step_turn_usage.take()
-                        })
-                    };
-                    (
-                        Ok(SessionPromptResult {
-                            stop_reason: StopReason::EndTurn,
-                            usage: step_usage,
-                            meta: None,
-                        }),
-                        Some(handle),
-                    )
-                }
-            };
-
-            // Spawn detached waiter for a yielded `session/prompt` RPC so proactive background
-            // timer wakeups settle back to `Idle` cleanly, while any newer user prompt (`gen`
-            // incremented) cleanly supersedes the stale RPC completion without clobbering state.
-            if let Some(handle) = detached_task {
-                let engine_bg = self.clone();
-                let sid_bg = session_id.clone();
-                tokio::spawn(async move {
-                    let join_res = handle.await;
-                    let Ok(Ok(res)) = join_res else {
-                        let mut map = engine_bg.inner.sessions.lock().await;
-                        if let Some(sess) = map.get_mut(&sid_bg) {
-                            if sess.active_turn_gen == my_gen {
-                                sess.detached_bg_wait_gen = None;
-                            }
-                        }
+                    let Some(sess) = map.get_mut(&session_id) else {
                         return;
                     };
-                    let next_after_wakeup = {
-                        let mut map = engine_bg.inner.sessions.lock().await;
-                        let Some(sess) = map.get_mut(&sid_bg) else {
-                            return;
-                        };
-                        if sess.active_turn_gen != my_gen {
-                            // Superseded by a newer foreground prompt turn — ignore stale end_turn.
-                            return;
-                        }
-                        sess.detached_bg_wait_gen = None;
-                        let bg_ids = sess.semantic.background_tool_call_ids().clone();
-                        let mut ops = sess.state.apply_turn_result_with_background(
-                            &res,
-                            &now_rfc3339(),
-                            None,
-                            &bg_ids,
-                        );
-                        let _ = sess.semantic.on_turn_settled(res.stop_reason);
-                        if sess.semantic.take_background_dirty() {
-                            ops.push(sess.background_tasks_replace_op());
-                        }
-                        let mut popped = if !sess.steer_buffer.is_empty() {
+                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                    let g = sess.active_turn_gen;
+                    sess.detached_bg_wait_gen = None;
+                    sess.foreground_yield_tx = None;
+                    sess.last_step_turn_usage = None;
+                    sess.semantic.on_turn_started();
+                    let ops = sess.state.apply_user_prompt_rich(
+                        item.prompt.clone(),
+                        &now_rfc3339(),
+                        false,
+                        item.attachments,
+                        item.invoked_skill_label,
+                        item.compat_notice,
+                        item.source_session_id,
+                        item.source_session_title,
+                        item.delegation_depth,
+                        item.sender_device_name,
+                    );
+                    self.push_ops_and_maybe_flush(sess, ops);
+                    g
+                };
+
+                // 2. Ensure live ACP connection via 3-tier cold resume.
+                let (client, acp_sid) = match self.ensure_connected(&session_id).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.mark_session_error(&session_id, err.to_string()).await;
+                        return;
+                    }
+                };
+
+                // 2.5. Apply per-item configOverrides (or staged deferred updates) safely at idle boundary.
+                if !item.config_overrides.is_empty() {
+                    self.apply_config_map_for_turn(
+                        &session_id,
+                        &client,
+                        &acp_sid,
+                        &item.config_overrides,
+                    )
+                    .await;
+                }
+                let restore_after_turn = item.restore_config_after_turn.clone();
+
+                // 3. Build prompt blocks (prepending cross-provider delta or full handoff preamble).
+                let handoff_prefix = {
+                    let mut map = self.inner.sessions.lock().await;
+                    map.get_mut(&session_id)
+                        .and_then(|s| s.pending_handoff_context.take())
+                };
+                let mut prompt_blocks = if item.blocks.is_empty() {
+                    vec![ContentBlock::Text { text: item.prompt }]
+                } else {
+                    item.blocks
+                };
+                if let Some(prefix) = handoff_prefix.filter(|p| !p.trim().is_empty()) {
+                    if let Some(ContentBlock::Text { text }) = prompt_blocks
+                        .iter_mut()
+                        .find(|b| matches!(b, ContentBlock::Text { .. }))
+                    {
+                        *text = format!("{prefix}\n\n{text}");
+                    } else {
+                        prompt_blocks.insert(0, ContentBlock::Text { text: prefix });
+                    }
+                }
+
+                // If a Tier-2 steer arrived during `Connecting` before we dispatched `session/prompt`,
+                // cancel immediately and jump straight to the steer buffer without running stale work.
+                let preempted_during_connect = {
+                    let mut map = self.inner.sessions.lock().await;
+                    map.get_mut(&session_id).and_then(|sess| {
+                        if sess.steer_phase == SteerPhase::Cancelling
+                            && !sess.steer_buffer.is_empty()
+                        {
                             let steered = sess.steer_buffer.pop_front();
                             sess.steer_phase = SteerPhase::Idle;
-                            ops.push(sess.steer_state_update_op());
+                            let sop = sess.steer_state_update_op();
+                            self.push_ops_and_maybe_flush(sess, vec![sop]);
                             steered
                         } else {
                             None
-                        };
-                        if popped.is_none()
-                            && res.stop_reason != StopReason::Cancelled
-                            && !sess.is_queue_paused
-                        {
-                            let next_q = sess.queued_prompts.pop_front();
-                            if next_q.is_some() {
-                                sess.state.header.queued_prompt_count =
-                                    sess.queued_prompts.len() as u32;
-                                ops.push(sess.queue_replace_op());
-                            }
-                            popped = next_q;
                         }
-                        engine_bg.push_ops_and_maybe_flush(sess, ops);
-                        if let Some(batch) =
-                            sess.coalescer.flush(&sid_bg, sess.state.next_seq())
-                        {
-                            sess.delta_ring.push(batch.clone());
-                            engine_bg.emit_delta(batch);
-                        }
-                        popped
+                    })
+                };
+                if let Some(steered_item) = preempted_during_connect {
+                    next_item = Some(steered_item);
+                    continue;
+                }
+
+                let yield_rx = {
+                    let mut map = self.inner.sessions.lock().await;
+                    let Some(sess) = map.get_mut(&session_id) else {
+                        return;
                     };
-                    if let Some(next_item) = next_after_wakeup {
-                        engine_bg.run_prompt_turn(sid_bg, next_item).await;
+                    if sess.state.header.status == SessionStatus::Connecting {
+                        sess.state.header.status = SessionStatus::Running;
+                        sess.state.header.activity_state = AgentActivityState::Thinking;
+                        self.push_ops_and_maybe_flush(
+                            sess,
+                            vec![TranscriptDeltaOp::StatusUpdate {
+                                status: SessionStatus::Running,
+                                activity_state: AgentActivityState::Thinking,
+                                detail: None,
+                                last_stop_reason: None,
+                            }],
+                        );
                     }
-                });
-            }
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    sess.foreground_yield_tx = Some(tx);
+                    rx
+                };
 
-            // Ensure no orphaned pending approvals linger after a turn settles or aborts.
-            self.cancel_pending_approvals_for_session(&session_id).await;
+                let turn_start = Instant::now();
+                let prompt_client = client.clone();
+                let prompt_sid = acp_sid.clone();
+                let mut prompt_task =
+                    tokio::spawn(
+                        async move { prompt_client.prompt(&prompt_sid, prompt_blocks).await },
+                    );
 
-            // Restore any single-turn mode overrides (e.g. queued `/plan <args>`) safely after turn.
-            if !restore_after_turn.is_empty() {
-                self.apply_config_map_for_turn(&session_id, &client, &acp_sid, &restore_after_turn)
-                    .await;
-            }
+                enum PromptSelect {
+                    Completed(crate::error::Result<SessionPromptResult>),
+                    YieldedToBackground(
+                        tokio::task::JoinHandle<crate::error::Result<SessionPromptResult>>,
+                    ),
+                }
 
-            // 4. Finalize turn (preserving detached background tasks), update provider affinity,
-            //    and drain `steer_buffer` first (even after steer-cancel / paused queue),
-            //    then strict FIFO `queued_prompts` on normal `end_turn` when unpaused.
-            match prompt_res {
-                Ok(res) => {
-                    let duration_ms = turn_start.elapsed().as_millis() as u64;
-                    let (queued_next, deferred_flush) = {
+                let select_outcome = tokio::select! {
+                    join_res = &mut prompt_task => {
+                        let res = match join_res {
+                            Ok(r) => r,
+                            Err(err) => Err(AcpdError::Protocol(format!("prompt task aborted: {err}"))),
+                        };
+                        PromptSelect::Completed(res)
+                    }
+                    _ = yield_rx => PromptSelect::YieldedToBackground(prompt_task),
+                };
+
+                let (prompt_res, detached_task) = match select_outcome {
+                    PromptSelect::Completed(res) => {
                         let mut map = self.inner.sessions.lock().await;
-                        let Some(sess) = map.get_mut(&session_id) else {
+                        if let Some(sess) = map.get_mut(&session_id) {
+                            sess.foreground_yield_tx = None;
+                        }
+                        (res, None)
+                    }
+                    PromptSelect::YieldedToBackground(handle) => {
+                        let step_usage = {
+                            let mut map = self.inner.sessions.lock().await;
+                            map.get_mut(&session_id).and_then(|s| {
+                                s.foreground_yield_tx = None;
+                                s.detached_bg_wait_gen = Some(my_gen);
+                                s.last_step_turn_usage.take()
+                            })
+                        };
+                        (
+                            Ok(SessionPromptResult {
+                                stop_reason: StopReason::EndTurn,
+                                usage: step_usage,
+                                meta: None,
+                            }),
+                            Some(handle),
+                        )
+                    }
+                };
+
+                // Spawn detached waiter for a yielded `session/prompt` RPC so proactive background
+                // timer wakeups settle back to `Idle` cleanly, while any newer user prompt (`gen`
+                // incremented) cleanly supersedes the stale RPC completion without clobbering state.
+                if let Some(handle) = detached_task {
+                    let engine_bg = self.clone();
+                    let sid_bg = session_id.clone();
+                    tokio::spawn(async move {
+                        let join_res = handle.await;
+                        let Ok(Ok(res)) = join_res else {
+                            let mut map = engine_bg.inner.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&sid_bg) {
+                                if sess.active_turn_gen == my_gen {
+                                    sess.detached_bg_wait_gen = None;
+                                }
+                            }
                             return;
                         };
-                        let bg_ids = sess.semantic.background_tool_call_ids().clone();
-                        let mut ops = sess.state.apply_turn_result_with_background(
-                            &res,
-                            &now_rfc3339(),
-                            Some(duration_ms),
-                            &bg_ids,
-                        );
-                        let _ = sess.semantic.on_turn_settled(res.stop_reason);
-                        if sess.semantic.take_background_dirty() {
-                            ops.push(sess.background_tasks_replace_op());
-                        }
-                        if let Some(aid) = sess.state.acp_session_id.clone() {
-                            let agent_id = sess.state.header.agent_id.clone();
-                            let entry_count = sess.state.entries.len() as u64;
-                            sess.provider_affinities.insert(
-                                agent_id,
-                                ProviderAffinityRecord {
-                                    acp_session_id: aid,
-                                    synced_entry_count: entry_count,
-                                },
+                        let next_after_wakeup = {
+                            let mut map = engine_bg.inner.sessions.lock().await;
+                            let Some(sess) = map.get_mut(&sid_bg) else {
+                                return;
+                            };
+                            if sess.active_turn_gen != my_gen {
+                                // Superseded by a newer foreground prompt turn — ignore stale end_turn.
+                                return;
+                            }
+                            sess.detached_bg_wait_gen = None;
+                            let bg_ids = sess.semantic.background_tool_call_ids().clone();
+                            let mut ops = sess.state.apply_turn_result_with_background(
+                                &res,
+                                &now_rfc3339(),
+                                None,
+                                &bg_ids,
                             );
-                            ops.push(sess.affinities_replace_op());
-                        }
-
-                        // Priority 1: Dedicated `steer_buffer` always bypasses FIFO queue & pause state
-                        // (including when the prior turn ended with `StopReason::Cancelled` from steer).
-                        let mut popped = if !sess.steer_buffer.is_empty()
-                            && (sess.steer_phase == SteerPhase::Cancelling
-                                || sess.steer_phase == SteerPhase::AwaitingToolBoundary
-                                || res.stop_reason != crate::acp::StopReason::Cancelled)
-                        {
-                            let steered = sess.steer_buffer.pop_front();
-                            sess.steer_phase = SteerPhase::Idle;
-                            ops.push(sess.steer_state_update_op());
-                            steered
-                        } else {
-                            if sess.steer_phase != SteerPhase::Idle {
+                            let _ = sess.semantic.on_turn_settled(res.stop_reason);
+                            if sess.semantic.take_background_dirty() {
+                                ops.push(sess.background_tasks_replace_op());
+                            }
+                            let mut popped = if !sess.steer_buffer.is_empty() {
+                                let steered = sess.steer_buffer.pop_front();
                                 sess.steer_phase = SteerPhase::Idle;
                                 ops.push(sess.steer_state_update_op());
+                                steered
+                            } else {
+                                None
+                            };
+                            if popped.is_none()
+                                && res.stop_reason != StopReason::Cancelled
+                                && !sess.is_queue_paused
+                            {
+                                let next_q = sess.queued_prompts.pop_front();
+                                if next_q.is_some() {
+                                    sess.state.header.queued_prompt_count =
+                                        sess.queued_prompts.len() as u32;
+                                    ops.push(sess.queue_replace_op());
+                                }
+                                popped = next_q;
                             }
-                            None
-                        };
-
-                        // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
-                        if popped.is_none()
-                            && res.stop_reason != crate::acp::StopReason::Cancelled
-                            && !sess.is_queue_paused
-                        {
-                            let next_q = sess.queued_prompts.pop_front();
-                            if next_q.is_some() {
-                                sess.state.header.queued_prompt_count =
-                                    sess.queued_prompts.len() as u32;
-                                ops.push(sess.queue_replace_op());
+                            engine_bg.push_ops_and_maybe_flush(sess, ops);
+                            if let Some(batch) =
+                                sess.coalescer.flush(&sid_bg, sess.state.next_seq())
+                            {
+                                sess.delta_ring.push(batch.clone());
+                                engine_bg.emit_delta(batch);
                             }
-                            popped = next_q;
-                        }
-
-                        let deferred_to_apply = if popped.is_none()
-                            && !sess.deferred_config_updates.is_empty()
-                        {
-                            std::mem::take(&mut sess.deferred_config_updates)
-                        } else {
-                            BTreeMap::new()
+                            popped
                         };
-
-                        self.push_ops_and_maybe_flush(sess, ops);
-                        if let Some(batch) =
-                            sess.coalescer.flush(&session_id, sess.state.next_seq())
-                        {
-                            sess.delta_ring.push(batch.clone());
-                            self.emit_delta(batch);
+                        if let Some(next_item) = next_after_wakeup {
+                            engine_bg.run_prompt_turn(sid_bg, next_item).await;
                         }
-                        (popped, deferred_to_apply)
-                    };
-                    if !deferred_flush.is_empty() {
-                        self.apply_config_map_for_turn(
-                            &session_id,
-                            &client,
-                            &acp_sid,
-                            &deferred_flush,
-                        )
-                        .await;
-                    }
-                    next_item = queued_next;
+                    });
                 }
-                Err(err) => {
-                    self.mark_session_error(&session_id, err.to_string()).await;
-                    return;
+
+                // Ensure no orphaned pending approvals linger after a turn settles or aborts.
+                self.cancel_pending_approvals_for_session(&session_id).await;
+
+                // Restore any single-turn mode overrides (e.g. queued `/plan <args>`) safely after turn.
+                if !restore_after_turn.is_empty() {
+                    self.apply_config_map_for_turn(
+                        &session_id,
+                        &client,
+                        &acp_sid,
+                        &restore_after_turn,
+                    )
+                    .await;
+                }
+
+                // 4. Finalize turn (preserving detached background tasks), update provider affinity,
+                //    and drain `steer_buffer` first (even after steer-cancel / paused queue),
+                //    then strict FIFO `queued_prompts` on normal `end_turn` when unpaused.
+                match prompt_res {
+                    Ok(res) => {
+                        let duration_ms = turn_start.elapsed().as_millis() as u64;
+                        let (queued_next, deferred_flush) = {
+                            let mut map = self.inner.sessions.lock().await;
+                            let Some(sess) = map.get_mut(&session_id) else {
+                                return;
+                            };
+                            let bg_ids = sess.semantic.background_tool_call_ids().clone();
+                            let mut ops = sess.state.apply_turn_result_with_background(
+                                &res,
+                                &now_rfc3339(),
+                                Some(duration_ms),
+                                &bg_ids,
+                            );
+                            let _ = sess.semantic.on_turn_settled(res.stop_reason);
+                            if sess.semantic.take_background_dirty() {
+                                ops.push(sess.background_tasks_replace_op());
+                            }
+                            if let Some(aid) = sess.state.acp_session_id.clone() {
+                                let agent_id = sess.state.header.agent_id.clone();
+                                let entry_count = sess.state.entries.len() as u64;
+                                sess.provider_affinities.insert(
+                                    agent_id,
+                                    ProviderAffinityRecord {
+                                        acp_session_id: aid,
+                                        synced_entry_count: entry_count,
+                                    },
+                                );
+                                ops.push(sess.affinities_replace_op());
+                            }
+
+                            // Priority 1: Dedicated `steer_buffer` always bypasses FIFO queue & pause state
+                            // (including when the prior turn ended with `StopReason::Cancelled` from steer).
+                            let mut popped = if !sess.steer_buffer.is_empty()
+                                && (sess.steer_phase == SteerPhase::Cancelling
+                                    || sess.steer_phase == SteerPhase::AwaitingToolBoundary
+                                    || res.stop_reason != crate::acp::StopReason::Cancelled)
+                            {
+                                let steered = sess.steer_buffer.pop_front();
+                                sess.steer_phase = SteerPhase::Idle;
+                                ops.push(sess.steer_state_update_op());
+                                steered
+                            } else {
+                                if sess.steer_phase != SteerPhase::Idle {
+                                    sess.steer_phase = SteerPhase::Idle;
+                                    ops.push(sess.steer_state_update_op());
+                                }
+                                None
+                            };
+
+                            // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
+                            if popped.is_none()
+                                && res.stop_reason != crate::acp::StopReason::Cancelled
+                                && !sess.is_queue_paused
+                            {
+                                let next_q = sess.queued_prompts.pop_front();
+                                if next_q.is_some() {
+                                    sess.state.header.queued_prompt_count =
+                                        sess.queued_prompts.len() as u32;
+                                    ops.push(sess.queue_replace_op());
+                                }
+                                popped = next_q;
+                            }
+
+                            let deferred_to_apply =
+                                if popped.is_none() && !sess.deferred_config_updates.is_empty() {
+                                    std::mem::take(&mut sess.deferred_config_updates)
+                                } else {
+                                    BTreeMap::new()
+                                };
+
+                            self.push_ops_and_maybe_flush(sess, ops);
+                            if let Some(batch) =
+                                sess.coalescer.flush(&session_id, sess.state.next_seq())
+                            {
+                                sess.delta_ring.push(batch.clone());
+                                self.emit_delta(batch);
+                            }
+                            (popped, deferred_to_apply)
+                        };
+                        if !deferred_flush.is_empty() {
+                            self.apply_config_map_for_turn(
+                                &session_id,
+                                &client,
+                                &acp_sid,
+                                &deferred_flush,
+                            )
+                            .await;
+                        }
+                        next_item = queued_next;
+                    }
+                    Err(err) => {
+                        self.mark_session_error(&session_id, err.to_string()).await;
+                        return;
+                    }
                 }
             }
-        }
         })
     }
 
@@ -994,7 +1008,8 @@ impl AcpdEngine {
                 let mut map = self.inner.sessions.lock().await;
                 if let Some(sess) = map.get_mut(session_id) {
                     sess.bypass_permissions = true;
-                    sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                    sess.state.header.current_mode_id =
+                        Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
                 }
                 continue;
             }
@@ -1044,7 +1059,9 @@ impl AcpdEngine {
                 crate::acp::ToolCallStatus::Failed,
                 &bg_ids,
             );
-            let _ = sess.semantic.on_turn_settled(crate::acp::StopReason::Cancelled);
+            let _ = sess
+                .semantic
+                .on_turn_settled(crate::acp::StopReason::Cancelled);
             if sess.semantic.take_background_dirty() {
                 ops.push(sess.background_tasks_replace_op());
             }

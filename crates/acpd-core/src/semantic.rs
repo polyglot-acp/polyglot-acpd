@@ -21,12 +21,8 @@ use crate::acp::{
 use crate::hub::{BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus};
 
 /// Built-in cross-provider background/scheduled/monitoring tool names (case-insensitive).
-const DEFAULT_BACKGROUND_TOOL_NAMES: &[&str] = &[
-    "schedule",
-    "croncreate",
-    "schedulewakeup",
-    "monitor",
-];
+const DEFAULT_BACKGROUND_TOOL_NAMES: &[&str] =
+    &["schedule", "croncreate", "schedulewakeup", "monitor"];
 
 /// Classification of a tool call into foreground blocking work vs. detached background work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +61,9 @@ pub enum SemanticEvent {
         has_diffs: bool,
     },
     /// Fired when the active foreground blocking tool count transitions `0 -> 1`.
-    ToolBatchOpened { active_foreground_count: usize },
+    ToolBatchOpened {
+        active_foreground_count: usize,
+    },
     /// Fired at the exact atomic window when active foreground blocking tools drop `>0 -> 0`.
     /// Detached background/scheduled/monitor tasks never block this boundary.
     ToolBoundaryReached {
@@ -74,7 +72,9 @@ pub enum SemanticEvent {
         has_diffs: bool,
         active_background_count: usize,
     },
-    BackgroundTaskDetached { task: BackgroundTaskRecord },
+    BackgroundTaskDetached {
+        task: BackgroundTaskRecord,
+    },
     BackgroundTaskSettled {
         task_id: String,
         status: BackgroundTaskStatus,
@@ -82,7 +82,9 @@ pub enum SemanticEvent {
     /// Fired when an LLM step finishes (`usage_update` with `turnUsage`) after producing
     /// assistant text, with zero active foreground tools and at least one running background
     /// task (e.g. `agy acp` holding `session/prompt` open while waiting on a `schedule` timer).
-    BackgroundWaitCandidate { active_background_count: usize },
+    BackgroundWaitCandidate {
+        active_background_count: usize,
+    },
 }
 
 /// Stateless classifier resolving foreground vs. detached background work using
@@ -206,14 +208,16 @@ fn infer_kind_from_title_or_kind(title_lower: &str, kind: Option<&str>) -> Backg
     if title_lower.contains("cron") {
         return BackgroundTaskKind::Cron;
     }
-    if title_lower.contains("schedule") || title_lower.contains("timer") || title_lower.contains("wakeup") {
+    if title_lower.contains("schedule")
+        || title_lower.contains("timer")
+        || title_lower.contains("wakeup")
+    {
         return BackgroundTaskKind::Timer;
     }
     if title_lower.contains("monitor") || title_lower.contains("watch") {
         return BackgroundTaskKind::Monitor;
     }
-    if title_lower.contains("subagent")
-        || kind.is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
+    if title_lower.contains("subagent") || kind.is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
     {
         return BackgroundTaskKind::Subagent;
     }
@@ -394,7 +398,9 @@ impl SemanticEventAggregator {
                 ..
             } => {
                 let active_bg = self.active_background_count();
-                if self.saw_assistant_output_in_step && self.active_foreground.is_empty() && active_bg > 0
+                if self.saw_assistant_output_in_step
+                    && self.active_foreground.is_empty()
+                    && active_bg > 0
                 {
                     vec![SemanticEvent::BackgroundWaitCandidate {
                         active_background_count: active_bg,
@@ -521,10 +527,8 @@ impl SemanticEventAggregator {
         now: &str,
     ) -> Vec<SemanticEvent> {
         let mut events = Vec::new();
-        let (new_paths, new_diffs) = collect_paths_and_diffs(
-            locations.unwrap_or(&[]),
-            content.unwrap_or(&[]),
-        );
+        let (new_paths, new_diffs) =
+            collect_paths_and_diffs(locations.unwrap_or(&[]), content.unwrap_or(&[]));
 
         // Check if an active foreground tool just revealed background metadata/input and detached.
         if let Some(tracker) = self.active_foreground.get(tool_call_id) {
@@ -672,7 +676,8 @@ impl SemanticEventAggregator {
                 Some(prev) if prev.status == BackgroundTaskStatus::Running
             );
             if self.background_tasks.get(&item.id) != Some(&record) {
-                self.background_tasks.insert(item.id.clone(), record.clone());
+                self.background_tasks
+                    .insert(item.id.clone(), record.clone());
                 self.background_dirty = true;
             }
             if is_new {
@@ -898,7 +903,12 @@ mod tests {
             now,
         );
         assert!(agg.has_active_foreground_tools());
-        assert!(matches!(ev1[0], SemanticEvent::ToolBatchOpened { active_foreground_count: 1 }));
+        assert!(matches!(
+            ev1[0],
+            SemanticEvent::ToolBatchOpened {
+                active_foreground_count: 1
+            }
+        ));
 
         let ev2 = agg.observe_update(
             &ParsedSessionUpdate::ToolCall {
@@ -914,7 +924,9 @@ mod tests {
             },
             now,
         );
-        assert!(!ev2.iter().any(|e| matches!(e, SemanticEvent::ToolBatchOpened { .. })));
+        assert!(!ev2
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::ToolBatchOpened { .. })));
 
         // Settle tc_1 -> still 1 foreground active, no boundary yet
         let ev3 = agg.observe_update(
@@ -939,7 +951,9 @@ mod tests {
             now,
         );
         assert!(agg.has_active_foreground_tools());
-        assert!(!ev3.iter().any(|e| matches!(e, SemanticEvent::ToolBoundaryReached { .. })));
+        assert!(!ev3
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::ToolBoundaryReached { .. })));
 
         // Settle tc_2 -> foreground drops to 0, emits ToolBoundaryReached with diff summary
         let ev4 = agg.observe_update(
@@ -1023,9 +1037,15 @@ mod tests {
 
         assert!(!agg.has_active_foreground_tools());
         assert_eq!(agg.active_background_count(), 3);
-        assert!(ev_sched.iter().any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
-        assert!(ev_daemon.iter().any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
-        assert!(ev_monitor.iter().any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+        assert!(ev_sched
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+        assert!(ev_daemon
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+        assert!(ev_monitor
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
 
         // Normal turn end preserves all 3 detached background tasks
         agg.on_turn_settled(StopReason::EndTurn);
@@ -1036,7 +1056,13 @@ mod tests {
         assert_eq!(agg.active_background_count(), 0);
         assert_eq!(
             disc.iter()
-                .filter(|e| matches!(e, SemanticEvent::BackgroundTaskSettled { status: BackgroundTaskStatus::Failed, .. }))
+                .filter(|e| matches!(
+                    e,
+                    SemanticEvent::BackgroundTaskSettled {
+                        status: BackgroundTaskStatus::Failed,
+                        ..
+                    }
+                ))
                 .count(),
             3
         );
@@ -1077,6 +1103,12 @@ mod tests {
         );
         assert!(!agg.has_active_foreground_tools());
         assert_eq!(agg.active_background_count(), 1);
-        assert!(ev.iter().any(|e| matches!(e, SemanticEvent::ToolBoundaryReached { active_background_count: 1, .. })));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            SemanticEvent::ToolBoundaryReached {
+                active_background_count: 1,
+                ..
+            }
+        )));
     }
 }

@@ -450,7 +450,8 @@ impl AcpdEngine {
                                         });
                                     }
                                     ops.extend(sess.state.apply_update(&parsed, &now));
-                                    let semantic_events = sess.semantic.observe_update(&parsed, &now);
+                                    let semantic_events =
+                                        sess.semantic.observe_update(&parsed, &now);
                                     if sess.semantic.take_background_dirty() {
                                         ops.push(sess.background_tasks_replace_op());
                                     }

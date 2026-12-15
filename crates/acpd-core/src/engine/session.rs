@@ -1024,7 +1024,11 @@ impl AcpdEngine {
                             self.push_ops_and_maybe_flush(sess, ops);
                             let header = sess.state.header.clone();
                             drop(map);
-                            self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+                            self.emit_ack(
+                                corr_id,
+                                Some("config_updated".to_string()),
+                                Some(header),
+                            );
                             self.emit(self.build_incremental_inventory_envelope().await);
                             return;
                         }

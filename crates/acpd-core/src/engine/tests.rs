@@ -1769,7 +1769,13 @@ async fn tier1_native_steering_uses_underscore_method_and_prompt_required_fallba
 
     // AgentDescriptor.supports_native_steer should now be dynamically true!
     let agents = engine.inner.agents.lock().await;
-    assert!(agents.iter().find(|a| a.id == "codex").unwrap().supports_native_steer);
+    assert!(
+        agents
+            .iter()
+            .find(|a| a.id == "codex")
+            .unwrap()
+            .supports_native_steer
+    );
     drop(agents);
 
     // Send mid-turn steer
@@ -1928,7 +1934,9 @@ async fn tier2_tool_boundary_steer_ignores_background_and_drains_before_fifo_que
                                         });
                                         {
                                             let mut w = w_clone.lock().await;
-                                            let _ = w.write_all(format!("{bg}\n{fg}\n").as_bytes()).await;
+                                            let _ = w
+                                                .write_all(format!("{bg}\n{fg}\n").as_bytes())
+                                                .await;
                                         }
                                         // Wait for test harness to finish foreground tool, then wait for cancel
                                         fg_done.notified().await;
@@ -1946,7 +1954,9 @@ async fn tier2_tool_boundary_steer_ignores_background_and_drains_before_fifo_que
                                         });
                                         {
                                             let mut w = w_clone.lock().await;
-                                            let _ = w.write_all(format!("{fg_complete}\n").as_bytes()).await;
+                                            let _ = w
+                                                .write_all(format!("{fg_complete}\n").as_bytes())
+                                                .await;
                                         }
                                         cancelled_notify.notified().await;
                                         let resp = json!({
@@ -2189,8 +2199,9 @@ async fn force_interrupt_with_empty_text_block_never_appends_empty_user_prompt()
                                         });
                                         {
                                             let mut w = w_clone.lock().await;
-                                            let _ =
-                                                w.write_all(format!("{fg_start}\n").as_bytes()).await;
+                                            let _ = w
+                                                .write_all(format!("{fg_start}\n").as_bytes())
+                                                .await;
                                         }
                                         c_notify.notified().await;
                                         let resp = json!({
@@ -2312,8 +2323,9 @@ async fn force_interrupt_with_empty_text_block_never_appends_empty_user_prompt()
     for _ in 0..80 {
         let idle = {
             let map = engine.inner.sessions.lock().await;
-            map.get("s-force")
-                .is_some_and(|s| s.state.header.status == SessionStatus::Idle && s.steer_buffer.is_empty())
+            map.get("s-force").is_some_and(|s| {
+                s.state.header.status == SessionStatus::Idle && s.steer_buffer.is_empty()
+            })
         };
         if idle && prompts_seen.lock().await.len() >= 2 {
             break;
@@ -2663,9 +2675,11 @@ async fn agy_non_daemon_schedule_yields_foreground_turn_allows_followup_and_wake
             map.get("s-sched").is_some_and(|s| {
                 s.state.header.status == SessionStatus::Idle
                     && s.state.entries.iter().any(|e| match e {
-                        crate::hub::TranscriptEntry::AssistantMessage { text, is_streaming, .. } => {
-                            text.contains("PONG") && !is_streaming
-                        }
+                        crate::hub::TranscriptEntry::AssistantMessage {
+                            text,
+                            is_streaming,
+                            ..
+                        } => text.contains("PONG") && !is_streaming,
                         _ => false,
                     })
             })
@@ -2687,9 +2701,11 @@ async fn agy_non_daemon_schedule_yields_foreground_turn_allows_followup_and_wake
                     && s.semantic.active_background_count() == 0
                     && s.detached_bg_wait_gen.is_none()
                     && s.state.entries.iter().any(|e| match e {
-                        crate::hub::TranscriptEntry::AssistantMessage { text, is_streaming, .. } => {
-                            text.contains("Time to drink water!") && !is_streaming
-                        }
+                        crate::hub::TranscriptEntry::AssistantMessage {
+                            text,
+                            is_streaming,
+                            ..
+                        } => text.contains("Time to drink water!") && !is_streaming,
                         _ => false,
                     })
             })
@@ -2948,7 +2964,11 @@ async fn busy_deferred_config_snapshots_per_queued_prompt_and_guards_provider_sw
     }
     assert_eq!(
         *events_log.lock().await,
-        vec!["prompt:P1", "prompt:P2", "config:model=model-b", "prompt:P3"]
+        vec![
+            "prompt:P1",
+            "prompt:P2",
+            "config:model=model-b",
+            "prompt:P3"
+        ]
     );
 }
-
