@@ -52,6 +52,8 @@ jobs:
 
           acp_schema = json.loads((root / "spec/acp-extensions.schema.json").read_text(encoding="utf-8"))
           acp_validator = Draft202012Validator(acp_schema)
+          hub_schema = json.loads((root / "spec/hub-protocol-v1.schema.json").read_text(encoding="utf-8"))
+          hub_validator = Draft202012Validator(hub_schema)
 
           for ndjson_path in sorted((root / "spec/fixtures").glob("*.ndjson")):
               lines = [l for l in ndjson_path.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -60,6 +62,13 @@ jobs:
                   frame = json.loads(line)
                   acp_validator.validate(frame)
               print(f"OK ndjson ({len(lines)} frames): {ndjson_path}")
+
+          golden_hub_path = root / "spec/fixtures/hub_protocol_v1_golden.json"
+          golden_hub = json.loads(golden_hub_path.read_text(encoding="utf-8"))
+          assert isinstance(golden_hub.get("cases"), dict) and golden_hub["cases"], "empty golden hub fixtures"
+          for case_name, envelope in golden_hub["cases"].items():
+              hub_validator.validate(envelope)
+              print(f"OK hub golden fixture: {case_name}")
 
           for expected_path in sorted((root / "spec/fixtures").glob("*.expected.json")):
               json.loads(expected_path.read_text(encoding="utf-8"))

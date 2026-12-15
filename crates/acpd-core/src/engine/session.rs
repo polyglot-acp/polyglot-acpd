@@ -1,0 +1,1165 @@
+//! Session lifecycle CRUD, stateless hydration, forking, provider switching, subscriptions, and snapshots.
+
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::hub::{
+    ApprovalRequestedEvent, Envelope, SessionConfigSetRequest, SessionCreateRequest,
+    SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
+    SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest, SessionHeader,
+    SessionHydrateRequest, SessionIdRequest, SessionListResult, SessionSearchHit,
+    SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent, SessionSubscribeRequest,
+    SessionSwitchProviderRequest, SessionUnsubscribeRequest, SessionUpdateRequest,
+    TranscriptDeltaOp, TranscriptEntry,
+};
+use crate::now_rfc3339;
+use crate::reducer::{entry_id_of, entry_searchable_text, SessionState};
+use crate::sync::ReplayDecision;
+
+use super::inventory::{
+    apply_preferences_to_config_options, is_mode_config_option, is_model_config_option,
+    is_thought_config_option, project_config_options_for_model,
+};
+use super::{
+    new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, QueuedPrompt,
+    BYPASS_PERMISSIONS_MODE_ID,
+};
+
+impl AcpdEngine {
+    pub(super) async fn handle_session_list(&self, corr_id: String) {
+        let sessions: Vec<SessionHeader> = self
+            .inner
+            .sessions
+            .lock()
+            .await
+            .values()
+            .map(|s| s.state.header.clone())
+            .collect();
+        self.emit_typed(
+            "session.list.result",
+            Some(corr_id),
+            &SessionListResult { sessions },
+        );
+    }
+
+    pub(super) async fn handle_session_unsubscribe(&self, req: SessionUnsubscribeRequest) {
+        let mut map = self.inner.sessions.lock().await;
+        if let Some(sess) = map.get_mut(&req.session_id) {
+            sess.subscribers = sess.subscribers.saturating_sub(1);
+        }
+    }
+
+    pub(super) async fn handle_session_create(&self, corr_id: String, req: SessionCreateRequest) {
+        let default_agent = {
+            let manifests = self.inner.manifests.lock().await;
+            manifests
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "agy".to_string())
+        };
+        let agent_id = req
+            .agent_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_agent);
+        let workspace_path = req.workspace_path.unwrap_or_default();
+        if req.create_folder_if_missing && !workspace_path.trim().is_empty() {
+            let _ = std::fs::create_dir_all(&workspace_path);
+        }
+        let explicit_title = req
+            .title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let title = explicit_title
+            .clone()
+            .unwrap_or_else(|| "New Session".to_string());
+        let session_id = req
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+        let now = now_rfc3339();
+
+        let preferred_model_id = req
+            .model_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let preferred_thought_level = req
+            .thought_level
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let preferred_mode_id = req
+            .mode_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let bypass_permissions = req.bypass_permissions
+            || preferred_mode_id.as_deref() == Some(BYPASS_PERMISSIONS_MODE_ID);
+
+        let mut state = SessionState::new(
+            session_id.clone(),
+            Some(self.inner.config.node_id.clone()),
+            req.project_id,
+            workspace_path,
+            agent_id.clone(),
+            title,
+            &now,
+        );
+        if let Some(custom) = explicit_title.filter(|t| !crate::reducer::is_placeholder_title(t)) {
+            state.header.custom_title = Some(custom);
+        }
+        if !req.config_options.is_empty() {
+            state.config_options = req.config_options;
+        } else {
+            let cached_agent = {
+                let agents = self.inner.agents.lock().await;
+                agents.iter().find(|a| a.id == agent_id).cloned()
+            };
+            if let Some(agent) = cached_agent {
+                if !agent.config_options.is_empty() {
+                    state.config_options = project_config_options_for_model(
+                        &agent.config_options,
+                        &agent.model_config_options,
+                        preferred_model_id.as_deref(),
+                    );
+                }
+                if req.available_commands.is_empty() && !agent.available_commands.is_empty() {
+                    state.available_commands = agent.available_commands;
+                }
+            }
+        }
+        if !req.available_commands.is_empty() {
+            state.available_commands = req.available_commands;
+        }
+        apply_preferences_to_config_options(
+            &mut state.config_options,
+            preferred_model_id.as_deref(),
+            preferred_thought_level.as_deref(),
+            preferred_mode_id.as_deref(),
+        );
+        if !state.config_options.is_empty() {
+            state.refresh_header_config_fields();
+        }
+        if let Some(ref m) = preferred_model_id {
+            state.header.current_model_id = Some(m.clone());
+        }
+        if bypass_permissions {
+            state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+        } else if let Some(ref mode) = preferred_mode_id {
+            state.header.current_mode_id = Some(mode.clone());
+        }
+        let header = state.header.clone();
+
+        {
+            let mut managed = ManagedSession::new(
+                state,
+                self.inner.config.coalesce_window_ms,
+                req.mcp_servers,
+                req.system_prompt,
+                req.env_overrides,
+                bypass_permissions,
+            );
+            managed.preferred_model_id = preferred_model_id;
+            managed.preferred_thought_level = preferred_thought_level;
+            managed.preferred_mode_id = preferred_mode_id;
+            let mut map = self.inner.sessions.lock().await;
+            map.insert(session_id, managed);
+        }
+
+        self.emit_ack(corr_id, Some("session_created".to_string()), Some(header));
+        self.emit(self.build_incremental_inventory_envelope().await);
+    }
+
+    pub(super) async fn handle_session_hydrate(&self, corr_id: String, req: SessionHydrateRequest) {
+        let now = now_rfc3339();
+        let title = if !req.title.trim().is_empty() {
+            req.title.clone()
+        } else {
+            req.custom_title
+                .clone()
+                .unwrap_or_else(|| "Session".to_string())
+        };
+        let mut state = SessionState::new(
+            req.session_id.clone(),
+            Some(self.inner.config.node_id.clone()),
+            req.project_id,
+            req.workspace_path,
+            req.agent_id.clone(),
+            title,
+            req.created_at.as_deref().unwrap_or(&now),
+        );
+        state.header.custom_title = req.custom_title;
+        state.header.pinned = req.pinned;
+        state.header.is_cold_restored = true;
+        state.header.parent_session_id = req.parent_session_id;
+        if !req.participating_agent_ids.is_empty() {
+            state.header.participating_agent_ids = req.participating_agent_ids;
+        }
+        if let Some(updated) = req.updated_at {
+            state.header.updated_at = Some(updated);
+        }
+        state.entries = req.entries;
+        state.plan = req.plan;
+        state.config_options = req.config_options;
+        state.refresh_header_config_fields();
+        state.available_commands = req.available_commands;
+        state.seq = req.initial_seq;
+        state.sync_entry_counter_from_hydrated();
+
+        let mut managed = ManagedSession::new(
+            state,
+            self.inner.config.coalesce_window_ms,
+            req.mcp_servers,
+            req.system_prompt,
+            req.env_overrides,
+            req.bypass_permissions,
+        );
+        managed.provider_affinities = req.provider_affinities;
+        managed.hydrated_fallback_summary = req.handoff_summary;
+        managed.queued_prompts = req
+            .queued_prompts
+            .into_iter()
+            .map(QueuedPrompt::from_record)
+            .collect();
+        managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
+        let header = managed.state.header.clone();
+
+        {
+            let mut map = self.inner.sessions.lock().await;
+            if let Some(mut old) = map.remove(&req.session_id) {
+                if let Some(mut live) = old.live.take() {
+                    live.client.close().await;
+                    if let Some(mut child) = live.child.take() {
+                        child.kill_tree().await;
+                    }
+                }
+            }
+            map.insert(req.session_id, managed);
+        }
+
+        self.emit_ack(corr_id, Some("session_hydrated".to_string()), Some(header));
+    }
+
+    pub(super) async fn handle_session_update(&self, corr_id: String, req: SessionUpdateRequest) {
+        let mut disconnect_live: Option<LiveAgentHandle> = None;
+        let header = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let mut ops = Vec::new();
+            if let Some(title) = req.title {
+                let trimmed = title.trim().to_string();
+                if !trimmed.is_empty() {
+                    sess.state.header.custom_title = Some(trimmed.clone());
+                    sess.state.header.title = trimmed.clone();
+                    ops.push(TranscriptDeltaOp::TitleUpdate { title: trimmed });
+                }
+            }
+            if let Some(pinned) = req.pinned {
+                sess.state.header.pinned = pinned;
+            }
+            if let Some(ws) = req.workspace_path {
+                if sess.state.header.workspace_path != ws {
+                    sess.state.header.workspace_path = ws.clone();
+                    sess.state.header.has_workspace = !ws.trim().is_empty();
+                    disconnect_live = sess.live.take();
+                    sess.state.header.is_connected = false;
+                }
+            }
+            if let Some(mcp) = req.mcp_servers {
+                if sess.mcp_servers != mcp {
+                    sess.mcp_servers = mcp;
+                    if disconnect_live.is_none() {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(sp) = req.system_prompt {
+                if sess.system_prompt.as_ref() != Some(&sp) {
+                    sess.system_prompt = if sp.is_null() { None } else { Some(sp) };
+                    if disconnect_live.is_none() {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(env_ov) = req.env_overrides {
+                if sess.env_overrides != env_ov {
+                    sess.env_overrides = env_ov;
+                    if disconnect_live.is_none() {
+                        disconnect_live = sess.live.take();
+                        sess.state.header.is_connected = false;
+                    }
+                }
+            }
+            if let Some(bypass) = req.bypass_permissions {
+                sess.bypass_permissions = bypass;
+            }
+            sess.state.header.updated_at = Some(now_rfc3339());
+            self.push_ops_and_maybe_flush(sess, ops);
+            sess.state.header.clone()
+        };
+
+        if let Some(mut live) = disconnect_live {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+
+        self.emit_ack(corr_id, Some("session_updated".to_string()), Some(header));
+        self.emit(self.build_incremental_inventory_envelope().await);
+    }
+
+    pub(super) async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
+        self.cancel_pending_approvals_for_session(&req.session_id)
+            .await;
+        let removed = { self.inner.sessions.lock().await.remove(&req.session_id) };
+        if let Some(mut sess) = removed {
+            if let Some(mut live) = sess.live.take() {
+                live.client.close().await;
+                if let Some(mut child) = live.child.take() {
+                    child.kill_tree().await;
+                }
+            }
+        }
+        self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
+        self.emit(self.build_incremental_inventory_envelope().await);
+    }
+
+    pub(super) async fn handle_session_disconnect(
+        &self,
+        corr_id: String,
+        req: SessionDisconnectRequest,
+    ) {
+        self.cancel_pending_approvals_for_session(&req.session_id)
+            .await;
+        let live_opt = {
+            let mut map = self.inner.sessions.lock().await;
+            if req.evict {
+                map.remove(&req.session_id).and_then(|mut s| s.live.take())
+            } else if let Some(sess) = map.get_mut(&req.session_id) {
+                sess.state.header.is_connected = false;
+                sess.state.acp_session_id = None;
+                sess.coalescer.clear();
+                sess.delta_ring.clear();
+                sess.live.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut live) = live_opt {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+        self.emit_ack(corr_id, Some("session_disconnected".to_string()), None);
+    }
+
+    pub(super) async fn handle_session_fork(&self, corr_id: String, req: SessionForkRequest) {
+        let (ws, proj, default_agent, source_summary, inherited_mcp, inherited_sp, inherited_env) = {
+            let map = self.inner.sessions.lock().await;
+            match map.get(&req.source_session_id) {
+                Some(src) => (
+                    src.state.header.workspace_path.clone(),
+                    src.state.header.project_id.clone(),
+                    src.state.header.agent_id.clone(),
+                    build_handoff_summary(&src.state.entries, false),
+                    src.mcp_servers.clone(),
+                    src.system_prompt.clone(),
+                    src.env_overrides.clone(),
+                ),
+                None => {
+                    self.emit_error(
+                        corr_id,
+                        "session_not_found",
+                        format!("source session \"{}\" not found", req.source_session_id),
+                    );
+                    return;
+                }
+            }
+        };
+
+        let new_id = req
+            .session_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+        let agent_id = req
+            .agent_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_agent);
+        let title = req
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Forked Session".to_string());
+        let now = now_rfc3339();
+        let mut state = SessionState::new(
+            new_id.clone(),
+            Some(self.inner.config.node_id.clone()),
+            req.project_id.or(proj),
+            req.workspace_path.unwrap_or(ws),
+            agent_id,
+            title,
+            &now,
+        );
+        state.header.parent_session_id = Some(req.source_session_id);
+        let header = state.header.clone();
+
+        let mut managed = ManagedSession::new(
+            state,
+            self.inner.config.coalesce_window_ms,
+            if req.mcp_servers.is_empty() {
+                inherited_mcp
+            } else {
+                req.mcp_servers
+            },
+            req.system_prompt.or(inherited_sp),
+            if req.env_overrides.is_empty() {
+                inherited_env
+            } else {
+                req.env_overrides
+            },
+            false,
+        );
+        managed.pending_handoff_context = req.handoff_summary.or(source_summary);
+
+        self.inner.sessions.lock().await.insert(new_id, managed);
+        self.emit_ack(corr_id, Some("session_forked".to_string()), Some(header));
+        self.emit(self.build_incremental_inventory_envelope().await);
+    }
+
+    pub(super) async fn handle_session_switch_provider(
+        &self,
+        corr_id: String,
+        req: SessionSwitchProviderRequest,
+    ) {
+        let (header, old_live, snapshot_to_emit) = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let from_agent_id = sess.state.header.agent_id.clone();
+            if from_agent_id == req.target_agent_id {
+                let h = sess.state.header.clone();
+                drop(map);
+                self.emit_ack(corr_id, Some("provider_unchanged".to_string()), Some(h));
+                return;
+            }
+            let old_live = sess.live.take();
+            sess.state.header.is_connected = false;
+            let target_affinity = sess.provider_affinities.get(&req.target_agent_id).cloned();
+            sess.state.acp_session_id = target_affinity.as_ref().map(|a| a.acp_session_id.clone());
+            sess.state.header.is_cold_restored = target_affinity.is_some();
+            sess.state.header.agent_id = req.target_agent_id.clone();
+            if let Some(mcp) = req.mcp_servers {
+                sess.mcp_servers = mcp;
+            }
+            if let Some(sp) = req.system_prompt {
+                sess.system_prompt = if sp.is_null() { None } else { Some(sp) };
+            }
+            if let Some(env_ov) = req.env_overrides {
+                sess.env_overrides = env_ov;
+            }
+
+            let now = now_rfc3339();
+            let pending_origin = match sess.state.entries.last() {
+                Some(TranscriptEntry::ProviderHandoff {
+                    id, from_agent_id, ..
+                }) => Some((id.clone(), from_agent_id.clone())),
+                _ => None,
+            };
+
+            let mut snapshot_to_emit = None;
+            if let Some((pending_id, orig_from)) = pending_origin {
+                if orig_from == req.target_agent_id {
+                    // Reverting back to origin provider before any turn was sent: drop pending banner.
+                    sess.state.entries.pop();
+                    let mut participants: Vec<String> = Vec::new();
+                    for entry in &sess.state.entries {
+                        let aid = match entry {
+                            TranscriptEntry::AssistantMessage { agent_id, .. }
+                            | TranscriptEntry::Thought { agent_id, .. }
+                            | TranscriptEntry::ToolCall { agent_id, .. } => agent_id.as_deref(),
+                            TranscriptEntry::ProviderHandoff { to_agent_id, .. } => {
+                                Some(to_agent_id.as_str())
+                            }
+                            _ => None,
+                        };
+                        if let Some(id) = aid {
+                            if !participants.iter().any(|p| p == id) {
+                                participants.push(id.to_string());
+                            }
+                        }
+                    }
+                    if !participants.iter().any(|p| p == &req.target_agent_id) {
+                        participants.push(req.target_agent_id.clone());
+                    }
+                    sess.state.header.participating_agent_ids = participants;
+                    sess.state.header.entry_count = sess.state.entries.len() as u64;
+                    sess.state.seq = sess.state.seq.saturating_add(1);
+                    let snap = build_session_snapshot(sess, Vec::new());
+                    snapshot_to_emit = Some(snap);
+                } else {
+                    // Switching A -> B -> C before sending a turn: update pending handoff in place.
+                    if !sess
+                        .state
+                        .header
+                        .participating_agent_ids
+                        .contains(&req.target_agent_id)
+                    {
+                        sess.state
+                            .header
+                            .participating_agent_ids
+                            .push(req.target_agent_id.clone());
+                    }
+                    let updated_entry = TranscriptEntry::ProviderHandoff {
+                        id: pending_id,
+                        timestamp: now.clone(),
+                        from_agent_id: orig_from,
+                        to_agent_id: req.target_agent_id.clone(),
+                        to_agent_name: req
+                            .target_agent_name
+                            .unwrap_or_else(|| req.target_agent_id.clone()),
+                        to_model_label: req.target_model_label,
+                        summary_note: req.summary_note,
+                    };
+                    let mut ops = sess.state.append_or_upsert_entry(updated_entry, true, &now);
+                    ops.push(sess.affinities_replace_op());
+                    self.push_ops_and_maybe_flush(sess, ops);
+                }
+            } else {
+                if !sess
+                    .state
+                    .header
+                    .participating_agent_ids
+                    .contains(&req.target_agent_id)
+                {
+                    sess.state
+                        .header
+                        .participating_agent_ids
+                        .push(req.target_agent_id.clone());
+                }
+                let entry_id = sess.state.next_entry_id("handoff");
+                let handoff_entry = TranscriptEntry::ProviderHandoff {
+                    id: entry_id,
+                    timestamp: now.clone(),
+                    from_agent_id,
+                    to_agent_id: req.target_agent_id.clone(),
+                    to_agent_name: req
+                        .target_agent_name
+                        .unwrap_or_else(|| req.target_agent_id.clone()),
+                    to_model_label: req.target_model_label,
+                    summary_note: req.summary_note,
+                };
+                let mut ops = sess
+                    .state
+                    .append_or_upsert_entry(handoff_entry, false, &now);
+                ops.push(sess.affinities_replace_op());
+                self.push_ops_and_maybe_flush(sess, ops);
+            }
+            (sess.state.header.clone(), old_live, snapshot_to_emit)
+        };
+
+        if let Some(snap) = snapshot_to_emit {
+            let mut env = Envelope::new(
+                new_msg_id(),
+                "session.snapshot",
+                now_rfc3339(),
+                serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+            );
+            env.node_id = Some(self.inner.config.node_id.clone());
+            self.emit(env);
+        }
+
+        if let Some(mut live) = old_live {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
+        }
+
+        self.emit_ack(corr_id, Some("provider_switched".to_string()), Some(header));
+        self.emit(self.build_incremental_inventory_envelope().await);
+    }
+
+    pub(super) async fn handle_session_goal_control(
+        &self,
+        corr_id: String,
+        req: SessionGoalControlRequest,
+    ) {
+        let (client_opt, acp_sid_opt) = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            (
+                sess.live.as_ref().map(|l| l.client.clone()),
+                sess.state.acp_session_id.clone(),
+            )
+        };
+
+        if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
+            match client
+                .control_goal(
+                    &acp_sid,
+                    &req.action,
+                    req.objective.as_deref(),
+                    req.token_budget,
+                )
+                .await
+            {
+                Ok(res) => {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(&req.session_id) {
+                        if let Some(snap) = res.snapshot {
+                            sess.state.goal = Some(snap.clone());
+                            self.push_ops_and_maybe_flush(
+                                sess,
+                                vec![TranscriptDeltaOp::GoalUpdate { goal: Some(snap) }],
+                            );
+                        } else if req.action == "clear" {
+                            sess.state.goal = None;
+                            self.push_ops_and_maybe_flush(
+                                sess,
+                                vec![TranscriptDeltaOp::GoalUpdate { goal: None }],
+                            );
+                        }
+                    }
+                    self.emit_ack(corr_id, Some("goal_updated".to_string()), None);
+                }
+                Err(err) => self.emit_error(corr_id, "goal_control_failed", err.to_string()),
+            }
+        } else {
+            // Cold session: allow clearing goal locally cleanly.
+            if req.action == "clear" {
+                let mut map = self.inner.sessions.lock().await;
+                if let Some(sess) = map.get_mut(&req.session_id) {
+                    sess.state.goal = None;
+                    self.push_ops_and_maybe_flush(
+                        sess,
+                        vec![TranscriptDeltaOp::GoalUpdate { goal: None }],
+                    );
+                }
+                self.emit_ack(corr_id, Some("goal_cleared".to_string()), None);
+            } else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_connected",
+                    "session must be connected to control autonomous goals".to_string(),
+                );
+            }
+        }
+    }
+
+    pub(super) async fn handle_session_entry_append(
+        &self,
+        corr_id: String,
+        req: SessionEntryAppendRequest,
+    ) {
+        let now = now_rfc3339();
+        let entry_id = entry_id_of(&req.entry).to_string();
+        let mut map = self.inner.sessions.lock().await;
+        let Some(sess) = map.get_mut(&req.session_id) else {
+            self.emit_error(
+                corr_id,
+                "session_not_found",
+                format!("session \"{}\" not found", req.session_id),
+            );
+            return;
+        };
+        let ops = sess
+            .state
+            .append_or_upsert_entry(req.entry, req.upsert, &now);
+        self.push_ops_and_maybe_flush(sess, ops);
+        drop(map);
+
+        let mut extra = BTreeMap::new();
+        extra.insert("sessionId".to_string(), json!(req.session_id));
+        extra.insert("entryId".to_string(), json!(entry_id));
+        self.emit_ack_extra(corr_id, Some("entry_appended".to_string()), None, extra);
+    }
+
+    pub(super) async fn handle_session_diffs_read(
+        &self,
+        corr_id: String,
+        req: SessionDiffsReadRequest,
+    ) {
+        let diffs = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            sess.state.collect_diffs(req.path.as_deref())
+        };
+        let result = SessionDiffsResult {
+            session_id: req.session_id,
+            diffs,
+        };
+        let mut reply = Envelope::new(
+            new_msg_id(),
+            "session.diffs.result",
+            now_rfc3339(),
+            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+        );
+        reply.node_id = Some(self.inner.config.node_id.clone());
+        reply.correlation_id = Some(corr_id);
+        self.emit(reply);
+    }
+
+    pub(super) async fn handle_session_search_in_memory(
+        &self,
+        corr_id: String,
+        req: SessionSearchRequest,
+    ) {
+        let query_lower = req.query.trim().to_lowercase();
+        let mut hits = Vec::new();
+        if !query_lower.is_empty() {
+            let map = self.inner.sessions.lock().await;
+            'outer: for (sid, sess) in map.iter() {
+                for entry in &sess.state.entries {
+                    let body = entry_searchable_text(entry);
+                    if let Some(pos) = body.to_lowercase().find(&query_lower) {
+                        let start = body
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .rfind(|&i| i <= pos.saturating_sub(32))
+                            .unwrap_or(0);
+                        let snippet = truncate_chars(&body[start..], 160);
+                        hits.push(SessionSearchHit {
+                            session_id: sid.clone(),
+                            entry_id: entry_id_of(entry).to_string(),
+                            snippet,
+                        });
+                        if hits.len() >= req.limit {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        let result = SessionSearchResult {
+            query: req.query,
+            hits,
+        };
+        let mut reply = Envelope::new(
+            new_msg_id(),
+            "session.search.result",
+            now_rfc3339(),
+            serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+        );
+        reply.node_id = Some(self.inner.config.node_id.clone());
+        reply.correlation_id = Some(corr_id);
+        self.emit(reply);
+    }
+
+    pub(super) async fn handle_session_subscribe(
+        &self,
+        corr_id: String,
+        req: SessionSubscribeRequest,
+    ) {
+        enum SubReply {
+            UpToDate {
+                seq: u64,
+                pending: Vec<ApprovalRequestedEvent>,
+            },
+            Replay {
+                deltas: Vec<crate::hub::SessionDelta>,
+                pending: Vec<ApprovalRequestedEvent>,
+            },
+            Snapshot(Box<SessionSnapshotEvent>),
+        }
+
+        let reply = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            sess.subscribers = sess.subscribers.saturating_add(1);
+
+            if let Some(from_seq) = req.from_seq {
+                match sess.delta_ring.replay_since(from_seq) {
+                    ReplayDecision::UpToDate if from_seq == sess.state.seq => {
+                        let pending = self.pending_approvals_for(&req.session_id).await;
+                        SubReply::UpToDate {
+                            seq: sess.state.seq,
+                            pending,
+                        }
+                    }
+                    ReplayDecision::Deltas(missed) => {
+                        let pending = self.pending_approvals_for(&req.session_id).await;
+                        SubReply::Replay {
+                            deltas: missed,
+                            pending,
+                        }
+                    }
+                    ReplayDecision::UpToDate | ReplayDecision::NeedSnapshot => {
+                        let pending = self.pending_approvals_for(&req.session_id).await;
+                        SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
+                    }
+                }
+            } else {
+                let pending = self.pending_approvals_for(&req.session_id).await;
+                SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
+            }
+        };
+
+        match reply {
+            SubReply::UpToDate { seq, pending } => {
+                let mut extra = BTreeMap::new();
+                extra.insert("sessionId".to_string(), json!(req.session_id));
+                extra.insert("seq".to_string(), json!(seq));
+                self.emit_ack_extra(corr_id, Some("up_to_date".to_string()), None, extra);
+                for event in pending {
+                    self.emit_approval_requested(&event);
+                }
+            }
+            SubReply::Replay { deltas, pending } => {
+                let mut extra = BTreeMap::new();
+                extra.insert("sessionId".to_string(), json!(req.session_id));
+                extra.insert("count".to_string(), json!(deltas.len()));
+                self.emit_ack_extra(corr_id, Some("replayed".to_string()), None, extra);
+                for delta in deltas {
+                    self.emit_delta(delta);
+                }
+                for event in pending {
+                    self.emit_approval_requested(&event);
+                }
+            }
+            SubReply::Snapshot(snapshot) => {
+                let mut env = Envelope::new(
+                    new_msg_id(),
+                    "session.snapshot",
+                    now_rfc3339(),
+                    serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
+                );
+                env.node_id = Some(self.inner.config.node_id.clone());
+                env.correlation_id = Some(corr_id);
+                self.emit(env);
+            }
+        }
+    }
+
+    pub(super) async fn handle_session_config_set(
+        &self,
+        corr_id: String,
+        req: SessionConfigSetRequest,
+    ) {
+        // Intercept Polyglot's universal bypass-permissions virtual mode cleanly.
+        if req.config_id == "mode" && req.value == BYPASS_PERMISSIONS_MODE_ID {
+            let header = {
+                let mut map = self.inner.sessions.lock().await;
+                let Some(sess) = map.get_mut(&req.session_id) else {
+                    self.emit_error(
+                        corr_id,
+                        "session_not_found",
+                        format!("session \"{}\" not found", req.session_id),
+                    );
+                    return;
+                };
+                sess.bypass_permissions = true;
+                sess.preferred_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                for opt in &mut sess.state.config_options {
+                    if is_mode_config_option(opt) {
+                        opt.current_value = BYPASS_PERMISSIONS_MODE_ID.to_string();
+                    }
+                }
+                let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
+                    config_options: sess.state.config_options.clone(),
+                }];
+                self.push_ops_and_maybe_flush(sess, ops);
+                sess.state.header.clone()
+            };
+            self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+            self.emit(self.build_incremental_inventory_envelope().await);
+            return;
+        }
+
+        let (live_client, acp_sid) = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            if req.config_id == "mode" {
+                sess.bypass_permissions = false;
+            }
+            (
+                sess.live.as_ref().map(|l| l.client.clone()),
+                sess.state.acp_session_id.clone(),
+            )
+        };
+
+        if let (Some(client), Some(acp_sid)) = (live_client, acp_sid) {
+            match client
+                .set_config_option(&acp_sid, &req.config_id, &req.value)
+                .await
+            {
+                Ok(res) => {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(&req.session_id) {
+                        let now = now_rfc3339();
+                        let ops = sess.state.apply_update(
+                            &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
+                                config_options: res.config_options,
+                            },
+                            &now,
+                        );
+                        self.push_ops_and_maybe_flush(sess, ops);
+                        let header = sess.state.header.clone();
+                        drop(map);
+                        self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+                        self.emit(self.build_incremental_inventory_envelope().await);
+                        return;
+                    }
+                }
+                Err(err) if err.is_method_not_found() => {
+                    let legacy = if req.config_id == "model" {
+                        client.set_model(&acp_sid, &req.value).await
+                    } else if req.config_id == "mode" {
+                        client.set_mode(&acp_sid, &req.value).await
+                    } else {
+                        Err(err)
+                    };
+                    if let Err(lerr) = legacy {
+                        self.emit_error(corr_id, "config_update_failed", lerr.to_string());
+                        return;
+                    }
+                }
+                Err(err) => {
+                    self.emit_error(corr_id, "config_update_failed", err.to_string());
+                    return;
+                }
+            }
+        }
+
+        // Update local config choice cleanly (cold session or legacy set_model/set_mode).
+        let mut map = self.inner.sessions.lock().await;
+        if let Some(sess) = map.get_mut(&req.session_id) {
+            let mut matched_slot = None;
+            for opt in &mut sess.state.config_options {
+                if opt.id == req.config_id {
+                    opt.current_value = req.value.clone();
+                    if is_model_config_option(opt) {
+                        matched_slot = Some("model");
+                    } else if is_thought_config_option(opt) {
+                        matched_slot = Some("thought");
+                    } else if is_mode_config_option(opt) {
+                        matched_slot = Some("mode");
+                    }
+                }
+            }
+            let lower_id = req.config_id.to_ascii_lowercase();
+            if matched_slot == Some("model") || lower_id == "model" {
+                sess.preferred_model_id = Some(req.value.clone());
+                sess.state.header.current_model_id = Some(req.value.clone());
+            } else if matched_slot == Some("thought")
+                || lower_id == "thought_level"
+                || lower_id == "reasoning_effort"
+                || lower_id == "thinking_level"
+            {
+                sess.preferred_thought_level = Some(req.value.clone());
+            } else if matched_slot == Some("mode") || lower_id == "mode" {
+                sess.preferred_mode_id = Some(req.value.clone());
+                sess.state.header.current_mode_id = Some(req.value.clone());
+            }
+            sess.state.refresh_header_config_fields();
+            let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
+                config_options: sess.state.config_options.clone(),
+            }];
+            self.push_ops_and_maybe_flush(sess, ops);
+            let header = sess.state.header.clone();
+            drop(map);
+            self.emit_ack(corr_id, Some("config_updated".to_string()), Some(header));
+            self.emit(self.build_incremental_inventory_envelope().await);
+        }
+    }
+}
+
+pub(super) fn build_session_snapshot(
+    sess: &ManagedSession,
+    pending_approvals: Vec<ApprovalRequestedEvent>,
+) -> SessionSnapshotEvent {
+    SessionSnapshotEvent {
+        header: sess.state.header.clone(),
+        seq: sess.state.seq,
+        entries: sess.state.entries.clone(),
+        plan: sess.state.plan.clone(),
+        usage: Some(sess.state.usage.clone()),
+        goal: sess.state.goal.clone(),
+        config_options: sess.state.config_options.clone(),
+        available_commands: sess.state.available_commands.clone(),
+        pending_approvals,
+        acp_session_id: sess.state.acp_session_id.clone(),
+        provider_affinities: sess.provider_affinities.clone(),
+        queued_prompts: sess.queue_records(),
+        is_queue_paused: sess.is_queue_paused,
+        queue_pause_reason: sess.queue_pause_reason.clone(),
+        bypass_permissions: sess.bypass_permissions,
+    }
+}
+
+pub(super) fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    // Collect dialogue turns separately so verbose tool calls / thoughts / handoff
+    // dividers never evict actual User/Assistant conversation history.
+    let mut dialogue: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+
+    for entry in entries {
+        match entry {
+            TranscriptEntry::UserPrompt { text, .. } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    dialogue.push(format!("- User: {}", truncate_chars(trimmed, 800)));
+                }
+            }
+            TranscriptEntry::AssistantMessage {
+                text,
+                agent_id,
+                model_label,
+                ..
+            } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let speaker = match (
+                        agent_id.as_deref().filter(|s| !s.trim().is_empty()),
+                        model_label.as_deref().filter(|s| !s.trim().is_empty()),
+                    ) {
+                        (Some(aid), Some(ml)) => format!("Assistant ({aid} / {ml})"),
+                        (Some(aid), None) => format!("Assistant ({aid})"),
+                        (None, Some(ml)) => format!("Assistant ({ml})"),
+                        (None, None) => "Assistant".to_string(),
+                    };
+                    dialogue.push(format!("- {speaker}: {}", truncate_chars(trimmed, 1200)));
+                }
+            }
+            TranscriptEntry::LocalShell {
+                command,
+                stdout,
+                stderr,
+                exit_code,
+                shared_with_agent,
+                ..
+            } if *shared_with_agent => {
+                let mut snippet = format!("- Local Shell (`{}`", truncate_chars(command, 160));
+                if let Some(code) = exit_code {
+                    snippet.push_str(&format!(", exit {code}"));
+                }
+                snippet.push(')');
+                let out = if !stdout.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                };
+                if !out.is_empty() {
+                    snippet.push_str(&format!(": {}", truncate_chars(out, 240)));
+                }
+                dialogue.push(snippet);
+            }
+            TranscriptEntry::ToolCall {
+                locations, content, ..
+            } => {
+                for loc in locations {
+                    if !loc.path.trim().is_empty()
+                        && !touched_files.iter().any(|p| p == &loc.path)
+                        && touched_files.len() < 12
+                    {
+                        touched_files.push(loc.path.clone());
+                    }
+                }
+                for item in content {
+                    if let crate::acp::ToolCallContent::Diff { path, .. } = item {
+                        if !path.trim().is_empty()
+                            && !touched_files.iter().any(|p| p == path)
+                            && touched_files.len() < 12
+                        {
+                            touched_files.push(path.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if dialogue.is_empty() && touched_files.is_empty() {
+        return None;
+    }
+
+    let kept_dialogue = if dialogue.len() > 20 {
+        &dialogue[dialogue.len() - 20..]
+    } else {
+        &dialogue[..]
+    };
+
+    let mut sections = Vec::new();
+    sections.push("<polyglot_handoff_context>".to_string());
+    if is_delta {
+        sections.push("## Updates Since Your Last Turn (via Other Provider)".to_string());
+        sections.push(
+            "While you were paused in this same conversation thread, the user switched to other AI provider(s) and had the following turns. Treat them as part of this shared conversation:"
+                .to_string(),
+        );
+    } else {
+        sections.push("## Previous Conversation Summary".to_string());
+        sections.push(
+            "The user continued this same conversation thread from another AI provider/session. Treat the prior turns below as shared conversation context:"
+                .to_string(),
+        );
+    }
+    sections.extend(kept_dialogue.iter().cloned());
+    if !touched_files.is_empty() {
+        sections.push(String::new());
+        sections.push("## Files Referenced / Modified".to_string());
+        for path in &touched_files {
+            sections.push(format!("- {path}"));
+        }
+    }
+    sections.push("</polyglot_handoff_context>".to_string());
+    Some(sections.join("\n"))
+}
+
+pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}

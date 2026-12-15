@@ -1,0 +1,305 @@
+{
+  "schemaVersion": 1,
+  "description": "Language-agnostic golden Polyglot Node/Hub Protocol v1 contract fixtures shared across polyglot-acpd (Rust), polyglot-server (Go), polyglot-client (Dart), and polyglot-web (TypeScript).",
+  "cases": {
+    "prompt_send_web_image_only": {
+      "version": 1,
+      "id": "golden-prompt-img-1",
+      "type": "prompt.send",
+      "timestamp": "2026-12-15T06:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "prompt": "",
+        "attachments": [
+          {
+            "id": "att-img-1",
+            "kind": "image",
+            "displayName": "screenshot.png",
+            "mimeType": "image/png",
+            "byteSize": 68,
+            "bytesBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+          }
+        ],
+        "dispatchMode": "normal",
+        "clientMessageId": "cmid-golden-img-1"
+      }
+    },
+    "prompt_send_text_and_quote": {
+      "version": 1,
+      "id": "golden-prompt-quote-1",
+      "type": "prompt.send",
+      "timestamp": "2026-12-15T06:00:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "prompt": "Please explain this line.",
+        "attachments": [
+          {
+            "id": "att-quote-1",
+            "kind": "quote",
+            "displayName": "Quoted reply",
+            "sourceSessionId": "sess-prev-1",
+            "sourceEntryId": "msg-42",
+            "turnIndex": 3,
+            "agentId": "agy",
+            "quotedText": "Schema validation beats codegen."
+          },
+          {
+            "id": "att-file-1",
+            "kind": "file",
+            "displayName": "hub.rs",
+            "path": "/repo/crates/acpd-core/src/hub.rs",
+            "relativePath": "crates/acpd-core/src/hub.rs"
+          }
+        ],
+        "dispatchMode": "enqueue",
+        "clientMessageId": "cmid-golden-quote-1"
+      }
+    },
+    "session_subscribe_from_seq": {
+      "version": 1,
+      "id": "golden-sub-1",
+      "type": "session.subscribe",
+      "timestamp": "2026-12-15T06:00:10Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "fromSeq": 147,
+        "includeThoughts": true
+      }
+    },
+    "session_snapshot_active": {
+      "version": 1,
+      "id": "golden-snap-1",
+      "type": "session.snapshot",
+      "timestamp": "2026-12-15T06:00:15Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-sub-1",
+      "payload": {
+        "header": {
+          "id": "sess-golden-1",
+          "nodeId": "node-desktop-1",
+          "title": "Golden Contract Session",
+          "workspacePath": "/repo",
+          "hasWorkspace": true,
+          "agentId": "agy",
+          "pinned": false,
+          "status": "running",
+          "activityState": "working",
+          "isActive": true,
+          "isConnected": true,
+          "isColdRestored": false,
+          "entryCount": 4,
+          "queuedPromptCount": 1,
+          "hasPendingPermission": false,
+          "hasPendingQuestion": false
+        },
+        "seq": 12,
+        "entries": [
+          {
+            "id": "ent-u1",
+            "timestamp": "2026-12-15T06:00:00Z",
+            "type": "user_prompt",
+            "text": "Inspect contract tests",
+            "attachments": [
+              {
+                "kind": "image",
+                "displayName": "screenshot.png",
+                "path": "/tmp/clipboard_cache/screenshot.png"
+              }
+            ]
+          },
+          {
+            "id": "ent-th1",
+            "timestamp": "2026-12-15T06:00:01Z",
+            "type": "thought",
+            "text": "Checking schema alignment.",
+            "startedAt": "2026-12-15T06:00:01Z",
+            "completedAt": null,
+            "agentId": "agy",
+            "modelId": "gemini-4-neon"
+          },
+          {
+            "id": "ent-tc1",
+            "timestamp": "2026-12-15T06:00:02Z",
+            "type": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Run cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "agentId": "agy"
+          },
+          {
+            "id": "ent-a1",
+            "timestamp": "2026-12-15T06:00:03Z",
+            "type": "assistant_message",
+            "text": "Running checks...",
+            "isStreaming": true,
+            "agentId": "agy",
+            "modelId": "gemini-4-neon"
+          }
+        ],
+        "queuedPrompts": [
+          {
+            "id": "q-1",
+            "text": "Follow-up task",
+            "createdAtMs": 1797314405000
+          }
+        ],
+        "isQueuePaused": true,
+        "queuePauseReason": "manual"
+      }
+    },
+    "session_delta_queue_replace": {
+      "version": 1,
+      "id": "golden-delta-q-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-15T06:00:20Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 13,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "queue_replace",
+            "queuedPrompts": [
+              {
+                "id": "q-2",
+                "text": "Second queued prompt",
+                "createdAtMs": 1797314420000
+              }
+            ],
+            "isPaused": true,
+            "pauseReason": "manual"
+          }
+        ]
+      }
+    },
+    "session_delta_settlement": {
+      "version": 1,
+      "id": "golden-delta-settle-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-15T06:00:25Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 14,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "entry_finalize",
+            "entryId": "ent-th1",
+            "completedAt": "2026-12-15T06:00:24Z"
+          },
+          {
+            "op": "tool_call_patch",
+            "entryId": "ent-tc1",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "rawOutput": "ok"
+          },
+          {
+            "op": "entry_finalize",
+            "entryId": "ent-a1",
+            "completedAt": "2026-12-15T06:00:25Z"
+          },
+          {
+            "op": "status_update",
+            "status": "idle",
+            "activityState": "idle",
+            "lastStopReason": "end_turn"
+          }
+        ]
+      }
+    },
+    "approval_requested_permission": {
+      "version": 1,
+      "id": "golden-apr-req-1",
+      "type": "approval.requested",
+      "timestamp": "2026-12-15T06:00:30Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "approvalId": "apr-golden-1",
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "kind": "permission",
+        "receivedAt": "2026-12-15T06:00:30Z",
+        "permission": {
+          "toolCallId": "call-2",
+          "toolCall": {
+            "toolCallId": "call-2",
+            "title": "Run shell command",
+            "kind": "execute"
+          },
+          "options": [
+            {
+              "optionId": "allow-once",
+              "name": "Allow once",
+              "kind": "allow_once"
+            },
+            {
+              "optionId": "reject-once",
+              "name": "Reject",
+              "kind": "reject_once"
+            }
+          ]
+        }
+      }
+    },
+    "approval_decide_allow": {
+      "version": 1,
+      "id": "golden-apr-dec-1",
+      "type": "approval.decide",
+      "timestamp": "2026-12-15T06:00:32Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "approvalId": "apr-golden-1",
+        "sessionId": "sess-golden-1",
+        "decidedByDeviceId": "web-client-1",
+        "outcome": {
+          "kind": "permission_selected",
+          "optionId": "allow-once"
+        }
+      }
+    },
+    "node_inventory_sparse": {
+      "version": 1,
+      "id": "golden-inv-1",
+      "type": "node.inventory",
+      "timestamp": "2026-12-15T06:00:35Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "activeWorkspacePath": "/repo",
+        "activeSessionId": "sess-golden-1",
+        "projects": [],
+        "sessions": [
+          {
+            "id": "sess-golden-1",
+            "nodeId": "node-desktop-1",
+            "title": "Golden Contract Session",
+            "workspacePath": "/repo",
+            "hasWorkspace": true,
+            "agentId": "agy",
+            "pinned": false,
+            "status": "idle",
+            "activityState": "idle",
+            "entryCount": 4
+          }
+        ]
+      }
+    },
+    "engine_lagged": {
+      "version": 1,
+      "id": "golden-lag-1",
+      "type": "engine.lagged",
+      "timestamp": "2026-12-15T06:00:40Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "skipped": 7
+      }
+    }
+  }
+}

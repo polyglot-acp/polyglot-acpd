@@ -1,0 +1,484 @@
+//! Contract tests verifying `acpd-core` inbound/outbound Hub Protocol v1 envelopes against
+//! `spec/hub-protocol-v1.schema.json` and `spec/fixtures/hub_protocol_v1_golden.json`.
+//!
+//! No code generation: native Rust types stay idiomatic while tests enforce schema and
+//! cross-repo golden fixture parity on every `cargo test`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use acpd_core::acp::JsonRpcFrame;
+use acpd_core::engine::{AcpdEngine, AgentTransportFactory, ConnectedTransport, EngineConfig};
+use acpd_core::hub::{EngineLaggedEvent, Envelope, InboundCommand, NodeKind};
+use acpd_core::provider::{load_provider_manifest_str, ProviderManifest};
+use acpd_core::transport::JsonRpcPeer;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+
+const HUB_SCHEMA_RAW: &str = include_str!("../../../spec/hub-protocol-v1.schema.json");
+const GOLDEN_FIXTURES_RAW: &str =
+    include_str!("../../../spec/fixtures/hub_protocol_v1_golden.json");
+const AGY_MANIFEST_YAML: &str = include_str!("../../../spec/providers/antigravity.yaml");
+
+fn validate_against_schema(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        let def_name = ref_str
+            .strip_prefix("#/$defs/")
+            .ok_or_else(|| format!("{path}: unsupported $ref {ref_str}"))?;
+        let target = root
+            .get("$defs")
+            .and_then(|d| d.get(def_name))
+            .ok_or_else(|| format!("{path}: missing $defs/{def_name}"))?;
+        return validate_against_schema(root, target, value, path);
+    }
+
+    if let Some(const_val) = schema.get("const") {
+        if value != const_val {
+            return Err(format!("{path}: expected const {const_val}, got {value}"));
+        }
+    }
+
+    if let Some(enum_vals) = schema.get("enum").and_then(Value::as_array) {
+        if !enum_vals.iter().any(|allowed| allowed == value) {
+            return Err(format!("{path}: value {value} not in enum {:?}", enum_vals));
+        }
+    }
+
+    if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
+        let mut errors = Vec::new();
+        let mut matched = 0usize;
+        for (idx, branch) in one_of.iter().enumerate() {
+            match validate_against_schema(root, branch, value, path) {
+                Ok(()) => matched += 1,
+                Err(e) => errors.push(format!("branch[{idx}]: {e}")),
+            }
+        }
+        if matched != 1 {
+            return Err(format!(
+                "{path}: expected exactly 1 oneOf match, got {matched} ({})",
+                errors.join("; ")
+            ));
+        }
+    }
+
+    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in all_of {
+            if let Some(if_schema) = branch.get("if") {
+                if validate_against_schema(root, if_schema, value, path).is_ok() {
+                    if let Some(then_schema) = branch.get("then") {
+                        validate_against_schema(root, then_schema, value, path)?;
+                    }
+                }
+            } else {
+                validate_against_schema(root, branch, value, path)?;
+            }
+        }
+    }
+
+    if let Some(type_spec) = schema.get("type") {
+        let allowed_types: Vec<&str> = match type_spec {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let actual_matches = allowed_types.iter().any(|t| match *t {
+            "null" => value.is_null(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "number" => value.is_number(),
+            "string" => value.is_string(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            _ => false,
+        });
+        if !allowed_types.is_empty() && !actual_matches {
+            return Err(format!(
+                "{path}: expected type {:?}, got {value}",
+                allowed_types
+            ));
+        }
+    }
+
+    if let Some(s) = value.as_str() {
+        if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64) {
+            if (s.chars().count() as u64) < min_len {
+                return Err(format!("{path}: string shorter than minLength {min_len}"));
+            }
+        }
+    }
+
+    if let Some(n) = value.as_i64() {
+        if let Some(min) = schema.get("minimum").and_then(Value::as_i64) {
+            if n < min {
+                return Err(format!("{path}: {n} < minimum {min}"));
+            }
+        }
+        if let Some(max) = schema.get("maximum").and_then(Value::as_i64) {
+            if n > max {
+                return Err(format!("{path}: {n} > maximum {max}"));
+            }
+        }
+    }
+
+    if let Some(arr) = value.as_array() {
+        if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) < min_items {
+                return Err(format!(
+                    "{path}: array length {} < minItems {min_items}",
+                    arr.len()
+                ));
+            }
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_against_schema(root, item_schema, item, &format!("{path}[{idx}]"))?;
+            }
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        if let Some(req) = schema.get("required").and_then(Value::as_array) {
+            for key in req.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(key) {
+                    return Err(format!("{path}: missing required field \"{key}\""));
+                }
+            }
+        }
+        let props = schema.get("properties").and_then(Value::as_object);
+        let disallow_additional =
+            schema.get("additionalProperties").and_then(Value::as_bool) == Some(false);
+        for (k, v) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                validate_against_schema(root, prop_schema, v, &format!("{path}.{k}"))?;
+            } else if disallow_additional {
+                return Err(format!("{path}: unexpected additional property \"{k}\""));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn load_schema_and_golden() -> (Value, BTreeMap<String, Value>) {
+    let schema: Value = serde_json::from_str(HUB_SCHEMA_RAW).expect("valid hub schema json");
+    let golden_doc: Value =
+        serde_json::from_str(GOLDEN_FIXTURES_RAW).expect("valid golden fixtures json");
+    let cases = golden_doc["cases"]
+        .as_object()
+        .expect("golden cases object")
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (schema, cases)
+}
+
+#[test]
+fn golden_hub_fixtures_validate_against_schema() {
+    let (schema, cases) = load_schema_and_golden();
+    assert!(!cases.is_empty(), "golden fixture suite must not be empty");
+    for (name, env_val) in &cases {
+        validate_against_schema(&schema, &schema, env_val, name)
+            .unwrap_or_else(|err| panic!("golden fixture `{name}` failed schema check: {err}"));
+    }
+}
+
+#[test]
+fn inbound_golden_fixtures_decode_without_dropping_fields() {
+    let (_schema, cases) = load_schema_and_golden();
+
+    // 1. Web pure-image prompt.send must preserve bytesBase64 and mimeType without dropping fields.
+    let img_env: Envelope =
+        serde_json::from_value(cases["prompt_send_web_image_only"].clone()).expect("env");
+    let orig_att_keys: BTreeSet<String> = img_env.payload["attachments"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let cmd = InboundCommand::parse(&img_env.message_type, img_env.payload)
+        .expect("parse prompt_send_web_image_only");
+    match cmd {
+        InboundCommand::PromptSend(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.prompt, "");
+            assert_eq!(req.attachments.len(), 1);
+            let att = &req.attachments[0];
+            assert_eq!(att.mime_type.as_deref(), Some("image/png"));
+            assert!(att.bytes_base64.as_deref().is_some_and(|s| s.len() > 20));
+            // Verify every non-metadata key from the golden attachment survived deserialization.
+            let reencoded = serde_json::to_value(att).expect("serialize attachment");
+            for key in ["kind", "displayName", "mimeType", "bytesBase64"] {
+                assert!(orig_att_keys.contains(key), "fixture missing {key}");
+                assert!(
+                    reencoded.get(key).is_some_and(|v| !v.is_null()),
+                    "acpd dropped golden attachment field `{key}`"
+                );
+            }
+        }
+        other => panic!("expected PromptSend, got {other:?}"),
+    }
+
+    // 2. Text + quote + file prompt.send.
+    let quote_env: Envelope =
+        serde_json::from_value(cases["prompt_send_text_and_quote"].clone()).expect("env");
+    let cmd = InboundCommand::parse(&quote_env.message_type, quote_env.payload)
+        .expect("parse prompt_send_text_and_quote");
+    match cmd {
+        InboundCommand::PromptSend(req) => {
+            assert_eq!(req.attachments.len(), 2);
+            assert_eq!(
+                req.attachments[0].quoted_text.as_deref(),
+                Some("Schema validation beats codegen.")
+            );
+            assert_eq!(
+                req.attachments[1].path.as_deref(),
+                Some("/repo/crates/acpd-core/src/hub.rs")
+            );
+        }
+        other => panic!("expected PromptSend, got {other:?}"),
+    }
+
+    // 3. session.subscribe with fromSeq.
+    let sub_env: Envelope =
+        serde_json::from_value(cases["session_subscribe_from_seq"].clone()).expect("env");
+    match InboundCommand::parse(&sub_env.message_type, sub_env.payload).expect("parse subscribe") {
+        InboundCommand::SessionSubscribe(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.from_seq, Some(147));
+        }
+        other => panic!("expected SessionSubscribe, got {other:?}"),
+    }
+
+    // 4. approval.decide.
+    let apr_env: Envelope =
+        serde_json::from_value(cases["approval_decide_allow"].clone()).expect("env");
+    match InboundCommand::parse(&apr_env.message_type, apr_env.payload).expect("parse approval") {
+        InboundCommand::ApprovalDecide(req) => {
+            assert_eq!(req.approval_id, "apr-golden-1");
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.decided_by_device_id.as_deref(), Some("web-client-1"));
+        }
+        other => panic!("expected ApprovalDecide, got {other:?}"),
+    }
+}
+
+struct RecordingMockTransportFactory {
+    recorded_prompts: Arc<Mutex<Vec<Value>>>,
+}
+
+impl AgentTransportFactory for RecordingMockTransportFactory {
+    fn connect<'a>(
+        &'a self,
+        _manifest: &'a ProviderManifest,
+        _working_dir: &'a str,
+        _env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = acpd_core::error::Result<ConnectedTransport>> + Send + 'a>>
+    {
+        let recorded = Arc::clone(&self.recorded_prompts);
+        Box::pin(async move {
+            let (client_read, mut agent_write) = tokio::io::duplex(64 * 1024);
+            let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(&mut agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc frame");
+                    let Some(method) = frame.method.as_deref() else {
+                        continue;
+                    };
+                    let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                    let resp = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "loadSession": false,
+                                    "promptCapabilities": { "image": true }
+                                },
+                                "agentInfo": { "name": "mock-agy", "version": "1.0.0" }
+                            }
+                        }),
+                        "session/new" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "acp-golden-1" }
+                        }),
+                        "session/prompt" => {
+                            if let Some(params) = frame.params.clone() {
+                                recorded.lock().await.push(params);
+                            }
+                            let chunk = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "acp-golden-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "Received your screenshot." }
+                                    }
+                                }
+                            });
+                            let _ = agent_write.write_all(format!("{chunk}\n").as_bytes()).await;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+                    let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            });
+
+            let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+            Ok(ConnectedTransport {
+                peer,
+                events,
+                child: None,
+                stderr: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn engine_executes_golden_web_image_prompt_and_emits_schema_valid_envelopes() {
+    let (schema, cases) = load_schema_and_golden();
+    let manifest = load_provider_manifest_str(AGY_MANIFEST_YAML, "antigravity.yaml")
+        .expect("load agy manifest");
+    let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(RecordingMockTransportFactory {
+        recorded_prompts: Arc::clone(&recorded_prompts),
+    });
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-desktop-1".to_string(),
+            node_name: "Contract Test Desktop".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+        },
+        factory,
+    )
+    .await
+    .expect("create engine");
+
+    let mut rx = engine.subscribe_events();
+
+    // Verify engine-generated node.register, node.inventory, and engine.lagged envelopes conform.
+    let reg_val = serde_json::to_value(engine.build_node_register_envelope().await).unwrap();
+    validate_against_schema(&schema, &schema, &reg_val, "outbound.node.register")
+        .expect("node.register conforms to schema");
+
+    let inv_val = serde_json::to_value(engine.build_node_inventory_envelope().await).unwrap();
+    validate_against_schema(&schema, &schema, &inv_val, "outbound.node.inventory")
+        .expect("node.inventory conforms to schema");
+
+    let lag_val = serde_json::to_value(EngineLaggedEvent::into_envelope(
+        3,
+        Some("node-desktop-1".to_string()),
+    ))
+    .unwrap();
+    validate_against_schema(&schema, &schema, &lag_val, "outbound.engine.lagged")
+        .expect("engine.lagged conforms to schema");
+
+    // Hydrate the golden session id so the golden prompt.send envelope can target it verbatim.
+    engine
+        .handle_envelope(Envelope::new(
+            "hydrate-1",
+            "session.hydrate",
+            "2026-12-15T06:00:00Z",
+            json!({
+                "sessionId": "sess-golden-1",
+                "title": "Golden Contract Session",
+                "workspacePath": "/repo",
+                "agentId": "agy"
+            }),
+        ))
+        .await;
+
+    // Feed the exact golden Web image-only prompt.send envelope verbatim.
+    let prompt_env: Envelope =
+        serde_json::from_value(cases["prompt_send_web_image_only"].clone()).unwrap();
+    engine.handle_envelope(prompt_env).await;
+
+    // Wait for the turn to settle to idle and verify every emitted delta/ack envelope.
+    let mut saw_idle = false;
+    let mut saw_user_prompt_without_base64 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) => {
+                let ev_val = serde_json::to_value(&ev).unwrap();
+                if ev.message_type == "ack" || ev.message_type == "error" {
+                    validate_against_schema(&schema, &schema, &ev_val, &ev.message_type)
+                        .unwrap_or_else(|e| panic!("outbound `{}` invalid: {e}", ev.message_type));
+                }
+                if ev.message_type == "session.delta" {
+                    if let Some(ops) = ev.payload.get("ops").and_then(Value::as_array) {
+                        for op in ops {
+                            if op.get("op").and_then(Value::as_str) == Some("entry_append")
+                                && op["entry"]["type"] == "user_prompt"
+                            {
+                                let att = &op["entry"]["attachments"][0];
+                                assert_eq!(att["kind"], "image");
+                                assert_eq!(att["displayName"], "screenshot.png");
+                                assert!(
+                                    att.get("bytesBase64").is_none(),
+                                    "transcript delta must strip raw bytesBase64"
+                                );
+                                saw_user_prompt_without_base64 = true;
+                            }
+                            if op.get("op").and_then(Value::as_str) == Some("status_update")
+                                && op.get("status").and_then(Value::as_str) == Some("idle")
+                            {
+                                saw_idle = true;
+                            }
+                        }
+                    }
+                }
+                if saw_idle && saw_user_prompt_without_base64 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    assert!(
+        saw_user_prompt_without_base64,
+        "must emit user_prompt summary without leaking bytesBase64"
+    );
+    assert!(saw_idle, "prompt turn must complete and settle to idle");
+
+    // Verify the ACP agent actually received the image ContentBlock!
+    let prompts = recorded_prompts.lock().await;
+    assert_eq!(prompts.len(), 1);
+    let blocks = prompts[0]["prompt"].as_array().expect("ACP prompt blocks");
+    assert_eq!(
+        blocks.len(),
+        1,
+        "image-only prompt should not prepend empty text"
+    );
+    assert_eq!(blocks[0]["type"], "image");
+    assert_eq!(blocks[0]["mimeType"], "image/png");
+    assert!(blocks[0]["data"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("iVBORw0KGgo")));
+
+    engine.shutdown().await;
+}

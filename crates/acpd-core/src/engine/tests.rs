@@ -1,0 +1,1256 @@
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use super::prompt::build_blocks_from_attachments;
+use super::*;
+use crate::acp::JsonRpcFrame;
+use crate::hub::*;
+use crate::provider::load_provider_manifest_str;
+
+struct MockAcpFactory;
+
+impl AgentTransportFactory for MockAcpFactory {
+    fn connect<'a>(
+        &'a self,
+        _manifest: &'a ProviderManifest,
+        _working_dir: &'a str,
+        _env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+        Box::pin(async move {
+            let (client_read, mut server_write) = tokio::io::duplex(16384);
+            let (server_read, client_write) = tokio::io::duplex(16384);
+
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(server_read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            line.clear();
+                            continue;
+                        }
+                    };
+                    line.clear();
+                    match frame.method.as_deref() {
+                        Some("initialize") => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "resume": {} }
+                                    },
+                                    "agentInfo": { "name": "MockAgent", "version": "1.0.0" }
+                                }
+                            });
+                            server_write
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        Some("session/new") => {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": { "sessionId": "acp-mock-1" }
+                            });
+                            server_write
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        Some("session/resume") => {
+                            let sid = frame
+                                .params
+                                .as_ref()
+                                .and_then(|p| p["sessionId"].as_str())
+                                .unwrap_or("acp-resumed");
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": { "sessionId": sid }
+                            });
+                            server_write
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        Some("session/prompt") => {
+                            let perm = json!({
+                                "jsonrpc": "2.0",
+                                "id": 77,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": "acp-mock-1",
+                                    "toolCall": { "toolCallId": "tc1", "title": "Run tests", "kind": "execute" },
+                                    "options": [
+                                        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }
+                                    ]
+                                }
+                            });
+                            server_write
+                                .write_all(format!("{perm}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            server_write.flush().await.unwrap();
+
+                            let mut perm_reply = String::new();
+                            reader.read_line(&mut perm_reply).await.unwrap();
+                            let reply_frame: JsonRpcFrame =
+                                serde_json::from_str(perm_reply.trim()).unwrap();
+                            assert_eq!(
+                                reply_frame.result.unwrap()["outcome"]["optionId"],
+                                "allow_once"
+                            );
+
+                            let chunk1 = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "acp-mock-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "All tests " }
+                                    }
+                                }
+                            });
+                            let chunk2 = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "acp-mock-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "passed!" }
+                                    }
+                                }
+                            });
+                            let done = json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            server_write
+                                .write_all(format!("{chunk1}\n{chunk2}\n{done}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                    server_write.flush().await.unwrap();
+                }
+            });
+
+            let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+            Ok(ConnectedTransport {
+                peer,
+                events,
+                child: None,
+                stderr: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn full_stateless_engine_session_prompt_approval_hydrate_and_switch() {
+    let yaml = include_str!("../../../../spec/providers/antigravity.yaml");
+    let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "test-node".to_string(),
+            node_name: "Test Node".to_string(),
+            node_kind: NodeKind::AcpdDaemon,
+            providers_dir: None,
+            manifests: vec![manifest],
+            coalesce_window_ms: 8,
+        },
+        Arc::new(MockAcpFactory),
+    )
+    .await
+    .expect("engine");
+
+    let mut rx = engine.subscribe_events();
+
+    // 1. Create session via Hub Protocol v1 envelope with mcpServers passthrough.
+    let create_env = Envelope::new(
+        "req-create",
+        "session.create",
+        now_rfc3339(),
+        json!({
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "title": "Engine E2E",
+            "mcpServers": [{ "name": "polyglot_plan", "url": "http://127.0.0.1:1234/mcp" }]
+        }),
+    );
+    engine.handle_envelope(create_env).await;
+
+    let session_id = loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("req-create") {
+            break ev.payload["session"]["id"].as_str().unwrap().to_string();
+        }
+    };
+
+    // 2. Send prompt -> engine spawns mock ACP -> emits approval.requested.
+    let prompt_env = Envelope::new(
+        "req-prompt",
+        "prompt.send",
+        now_rfc3339(),
+        json!({
+            "sessionId": session_id,
+            "prompt": "Run cargo test",
+            "clientMessageId": "cmid-1",
+            "senderDeviceName": "MacBook Pro"
+        }),
+    );
+    engine.handle_envelope(prompt_env).await;
+
+    let approval_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.message_type == "approval.requested" {
+                break ev.payload["approvalId"].as_str().unwrap().to_string();
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+
+    // 3. Approve permission -> agent finishes turn -> deltas stream + affinity recorded.
+    let decide_env = Envelope::new(
+        "req-approve",
+        "approval.decide",
+        now_rfc3339(),
+        json!({
+            "approvalId": approval_id,
+            "sessionId": session_id,
+            "decidedByDeviceId": "dev-phone",
+            "outcome": { "kind": "permission_selected", "optionId": "allow_once" }
+        }),
+    );
+    engine.handle_envelope(decide_env).await;
+
+    let mut saw_done = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta" {
+                if let Some(ops) = ev.payload["ops"].as_array() {
+                    for op in ops {
+                        if op["op"] == "status_update" && op["activityState"] == "done" {
+                            saw_done = true;
+                        }
+                    }
+                }
+                if saw_done {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("turn finished");
+    assert!(saw_done);
+
+    // 4. Subscribe -> snapshot contains normalized transcript AND providerAffinities.
+    let sub_env = Envelope::new(
+        "req-sub",
+        "session.subscribe",
+        now_rfc3339(),
+        json!({ "sessionId": session_id }),
+    );
+    engine.handle_envelope(sub_env).await;
+    let snap = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.message_type == "session.snapshot" {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("snapshot");
+    let entries = snap.payload["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["type"], "user_prompt");
+    assert_eq!(entries[0]["senderDeviceName"], "MacBook Pro");
+    assert_eq!(entries[1]["type"], "assistant_message");
+    assert_eq!(entries[1]["text"], "All tests passed!");
+    assert_eq!(
+        snap.payload["providerAffinities"]["agy"]["acpSessionId"],
+        "acp-mock-1"
+    );
+
+    // 5. Stateless cold hydrate with bypassPermissions auto-approves cleanly via Tier 1 resume!
+    let hydrate_env = Envelope::new(
+        "req-hydrate",
+        "session.hydrate",
+        now_rfc3339(),
+        json!({
+            "sessionId": "cold-sess-1",
+            "agentId": "agy",
+            "workspacePath": "/repo",
+            "title": "Cold Hydrated",
+            "initialSeq": 10,
+            "bypassPermissions": true,
+            "providerAffinities": {
+                "agy": { "acpSessionId": "acp-saved-99", "syncedEntryCount": 2 }
+            }
+        }),
+    );
+    engine.handle_envelope(hydrate_env).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.correlation_id.as_deref() == Some("req-hydrate") {
+                assert_eq!(ev.payload["detail"], "session_hydrated");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("hydrated ack");
+
+    engine
+        .handle_envelope(Envelope::new(
+            "req-cold-prompt",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "cold-sess-1", "prompt": "Resume me" }),
+        ))
+        .await;
+
+    let mut cold_done = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta" && ev.payload["sessionId"] == "cold-sess-1" {
+                assert!(ev.payload["seq"].as_u64().unwrap() > 10);
+                if let Some(ops) = ev.payload["ops"].as_array() {
+                    if ops
+                        .iter()
+                        .any(|op| op["op"] == "status_update" && op["activityState"] == "done")
+                    {
+                        cold_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("cold turn finished via bypassPermissions");
+    assert!(cold_done);
+}
+
+#[tokio::test]
+async fn engine_recognizes_desktop_host_rpcs_with_structured_error() {
+    let engine = AcpdEngine::new(EngineConfig::default())
+        .await
+        .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    for msg_type in [
+        "session.shell",
+        "shell.highlight",
+        "shell.complete",
+        "node.skills.list",
+        "node.file.read",
+        "node.file.write",
+        "node.mcp.call",
+    ] {
+        let req_id = format!("req-{msg_type}");
+        let env = Envelope::new(req_id.clone(), msg_type, now_rfc3339(), json!({}));
+        engine.handle_envelope(env).await;
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev.correlation_id.as_deref() == Some(req_id.as_str()) {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("error reply");
+        assert_eq!(reply.message_type, "error");
+        assert_eq!(reply.payload["code"], "unsupported_in_headless_acpd");
+    }
+}
+
+#[tokio::test]
+async fn cross_provider_relay_propagates_full_and_delta_handoff_across_round_trips() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    struct RecordingRelayFactory {
+        prompts: Arc<Mutex<Vec<(String, String)>>>,
+        resumed_ids: Arc<Mutex<Vec<(String, String)>>>,
+        seq: Arc<AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for RecordingRelayFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _cwd: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let provider_id = manifest.id.clone();
+            let prompts = Arc::clone(&self.prompts);
+            let resumed_ids = Arc::clone(&self.resumed_ids);
+            let seq = Arc::clone(&self.seq);
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(65536);
+                let (server_read, client_write) = tokio::io::duplex(65536);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_read);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                            Ok(f) => f,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        match frame.method.as_deref() {
+                            Some("initialize") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentInfo": { "name": provider_id, "version": "1.0" },
+                                        "agentCapabilities": {
+                                            "sessionCapabilities": { "resume": {} }
+                                        }
+                                    }
+                                });
+                                server_write
+                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            Some("session/new") => {
+                                let n = seq.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                                let sid = format!("acp-{provider_id}-{n}");
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": sid }
+                                });
+                                server_write
+                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            Some("session/resume") => {
+                                let sid = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("sessionId"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("resumed")
+                                    .to_string();
+                                resumed_ids
+                                    .lock()
+                                    .await
+                                    .push((provider_id.clone(), sid.clone()));
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": sid }
+                                });
+                                server_write
+                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            Some("session/prompt") => {
+                                let text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("prompt"))
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    })
+                                    .unwrap_or_default();
+                                prompts.lock().await.push((provider_id.clone(), text));
+                                let sid = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("sessionId"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("s")
+                                    .to_string();
+                                // Emit 10 verbose tool calls + 1 assistant message to verify
+                                // tool calls never evict dialogue turns from handoff summaries.
+                                for i in 0..10 {
+                                    let tc = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": format!("tc-{provider_id}-{i}"),
+                                                "title": format!("Step {i}"),
+                                                "status": "completed"
+                                            }
+                                        }
+                                    });
+                                    server_write
+                                        .write_all(format!("{tc}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                let info = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "session_info_update",
+                                            "title": format!("Auto Title from {provider_id}")
+                                        }
+                                    }
+                                });
+                                let msg = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": {
+                                                "type": "text",
+                                                "text": format!("Reply from {provider_id}")
+                                            }
+                                        }
+                                    }
+                                });
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                server_write
+                                    .write_all(format!("{info}\n{msg}\n{done}\n").as_bytes())
+                                    .await
+                                    .unwrap();
+                            }
+                            _ => {}
+                        }
+                        server_write.flush().await.unwrap();
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let make_manifest = |id: &str, name: &str| {
+        load_provider_manifest_str(
+            &format!(
+                r#"
+schema_version: 1
+id: {id}
+name: {name}
+provider_kind: {id}
+launch:
+  command: {id}
+  args: ["acp"]
+"#
+            ),
+            id,
+        )
+        .unwrap()
+    };
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let resumed_ids = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(RecordingRelayFactory {
+        prompts: Arc::clone(&prompts),
+        resumed_ids: Arc::clone(&resumed_ids),
+        seq: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "relay-node".into(),
+            node_name: "Relay Test".into(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![
+                load_provider_manifest_str(
+                    r#"
+schema_version: 1
+id: agy
+name: Antigravity
+provider_kind: antigravity
+launch:
+  command: agy
+  args: ["acp"]
+"#,
+                    "agy",
+                )
+                .unwrap(),
+                make_manifest("codex", "Codex"),
+                make_manifest("grok", "Grok"),
+            ],
+            coalesce_window_ms: 8,
+        },
+        factory,
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    async fn wait_turn_done(rx: &mut broadcast::Receiver<Envelope>, sid: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(ev) = rx.recv().await {
+                if ev.message_type == "session.delta"
+                    && ev.payload["sessionId"] == sid
+                    && ev.payload["ops"].as_array().is_some_and(|ops| {
+                        ops.iter()
+                            .any(|o| o["op"] == "status_update" && o["activityState"] == "done")
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn done");
+    }
+
+    engine
+        .handle_envelope(Envelope::new(
+            "c1",
+            "session.create",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "agentId": "agy", "workspacePath": "/repo" }),
+        ))
+        .await;
+
+    // Turn 1: agy
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "prompt": "Codeword ALPHA-1" }),
+        ))
+        .await;
+    wait_turn_done(&mut rx, "relay-1").await;
+
+    // Switch agy -> codex (first visit: full handoff must include agy's turn)
+    engine
+        .handle_envelope(Envelope::new(
+            "sw1",
+            "session.switch_provider",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "targetAgentId": "codex", "targetAgentName": "Codex" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "prompt": "Codex secret BETA-2" }),
+        ))
+        .await;
+    wait_turn_done(&mut rx, "relay-1").await;
+
+    // Switch codex -> grok (first visit: full handoff must include both agy and codex)
+    engine
+        .handle_envelope(Envelope::new(
+            "sw2",
+            "session.switch_provider",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "targetAgentId": "grok", "targetAgentName": "Grok" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p3",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "prompt": "Grok secret GAMMA-3" }),
+        ))
+        .await;
+    wait_turn_done(&mut rx, "relay-1").await;
+
+    // Switch grok -> agy (return visit: native session/resume + DELTA handoff of codex & grok!)
+    engine
+        .handle_envelope(Envelope::new(
+            "sw3",
+            "session.switch_provider",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "targetAgentId": "agy", "targetAgentName": "Antigravity" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p4",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1", "prompt": "What did Codex and Grok say?" }),
+        ))
+        .await;
+    wait_turn_done(&mut rx, "relay-1").await;
+
+    let recorded = prompts.lock().await.clone();
+    assert_eq!(recorded.len(), 4);
+
+    // Turn 1 (agy): clean prompt, no handoff wrapper
+    assert_eq!(recorded[0].0, "agy");
+    assert!(!recorded[0].1.contains("<polyglot_handoff_context>"));
+
+    // Turn 2 (codex): full handoff with ALPHA-1 and Reply from agy
+    assert_eq!(recorded[1].0, "codex");
+    assert!(recorded[1].1.contains("## Previous Conversation Summary"));
+    assert!(recorded[1].1.contains("Codeword ALPHA-1"));
+    assert!(recorded[1].1.contains("Reply from agy"));
+
+    // Turn 3 (grok): full handoff with both ALPHA-1 and BETA-2
+    assert_eq!(recorded[2].0, "grok");
+    assert!(recorded[2].1.contains("## Previous Conversation Summary"));
+    assert!(recorded[2].1.contains("Codeword ALPHA-1"));
+    assert!(recorded[2].1.contains("Codex secret BETA-2"));
+    assert!(recorded[2].1.contains("Reply from codex"));
+
+    // Turn 4 (agy return): resumed native agy session AND got DELTA-ONLY handoff
+    // containing codex & grok turns WITHOUT duplicating ALPHA-1!
+    let resumed = resumed_ids.lock().await.clone();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0], ("agy".to_string(), "acp-agy-1".to_string()));
+    assert_eq!(recorded[3].0, "agy");
+    assert!(recorded[3]
+        .1
+        .contains("## Updates Since Your Last Turn (via Other Provider)"));
+    assert!(recorded[3].1.contains("Codex secret BETA-2"));
+    assert!(recorded[3].1.contains("Reply from codex"));
+    assert!(recorded[3].1.contains("Grok secret GAMMA-3"));
+    assert!(recorded[3].1.contains("Reply from grok"));
+    assert!(!recorded[3].1.contains("Codeword ALPHA-1"));
+
+    // Title set on Turn 1 by agy MUST NOT be clobbered by codex, grok, or returning agy!
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-final",
+            "session.subscribe",
+            now_rfc3339(),
+            json!({ "sessionId": "relay-1" }),
+        ))
+        .await;
+    let final_snap = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.message_type == "session.snapshot"
+                && ev.correlation_id.as_deref() == Some("sub-final")
+            {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("final snapshot");
+    assert_eq!(final_snap.payload["header"]["title"], "Auto Title from agy");
+}
+
+#[tokio::test]
+async fn provider_auth_logout_and_query_forward_env_overrides() {
+    struct RecordingEnvFactory {
+        recorded: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    impl AgentTransportFactory for RecordingEnvFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let recorded = Arc::clone(&self.recorded);
+            let snapshot = env_overrides.clone();
+            Box::pin(async move {
+                recorded.lock().await.push(snapshot);
+                let (client_read, mut server_write) = tokio::io::duplex(8192);
+                let (server_read, client_write) = tokio::io::duplex(8192);
+
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_read);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                            Ok(f) => f,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        let resp = match frame.method.as_deref() {
+                            Some("initialize") => json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": { "auth": { "logout": true } },
+                                    "agentInfo": { "name": "MockEnvAgent", "version": "1.0.0" }
+                                }
+                            }),
+                            Some("authenticate") | Some("logout") => json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": {}
+                            }),
+                            Some("_test/ping") => json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.id,
+                                "result": { "pong": true }
+                            }),
+                            _ => continue,
+                        };
+                        if server_write
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    stderr: None,
+                    child: None,
+                })
+            })
+        }
+    }
+
+    let yaml = include_str!("../../../../spec/providers/antigravity.yaml");
+    let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-env-test".to_string(),
+            node_name: "Env Test".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        },
+        Arc::new(RecordingEnvFactory {
+            recorded: Arc::clone(&recorded),
+        }),
+    )
+    .await
+    .expect("engine");
+
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "auth-1",
+            "provider.auth",
+            now_rfc3339(),
+            json!({
+                "providerId": "agy",
+                "methodId": "api_key",
+                "envOverrides": { "GEMINI_API_KEY": "secret-auth" }
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "logout-1",
+            "provider.logout",
+            now_rfc3339(),
+            json!({
+                "providerId": "agy",
+                "envOverrides": { "HOME": "/tmp/user-isolated-home" }
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "query-1",
+            "provider.query",
+            now_rfc3339(),
+            json!({
+                "providerId": "agy",
+                "extensionMethods": ["_test/ping"],
+                "envOverrides": { "X_CUSTOM_TOKEN": "secret-query" }
+            }),
+        ))
+        .await;
+
+    let mut acks = BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while acks.len() < 3 && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            if ev.message_type == "ack" {
+                if let Some(cid) = ev.correlation_id {
+                    acks.insert(cid, ev.payload);
+                }
+            }
+        }
+    }
+    assert!(acks.contains_key("auth-1"));
+    assert!(acks.contains_key("logout-1"));
+    assert!(acks.contains_key("query-1"));
+
+    let seen = recorded.lock().await.clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[0].get("GEMINI_API_KEY").map(String::as_str),
+        Some("secret-auth")
+    );
+    assert_eq!(
+        seen[1].get("HOME").map(String::as_str),
+        Some("/tmp/user-isolated-home")
+    );
+    assert_eq!(
+        seen[2].get("X_CUSTOM_TOKEN").map(String::as_str),
+        Some("secret-query")
+    );
+}
+
+#[tokio::test]
+async fn subscribe_up_to_date_reemits_pending_approvals_and_cancel_clears_them() {
+    struct PendingApprovalMockFactory;
+
+    impl AgentTransportFactory for PendingApprovalMockFactory {
+        fn connect(
+            &self,
+            _manifest: &ProviderManifest,
+            _workspace_path: &str,
+            _env_overrides: &BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + '_>> {
+            Box::pin(async {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (client_read, client_write) = tokio::io::split(client_io);
+                let (server_read, mut server_write) = tokio::io::split(server_io);
+
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_read);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                            Ok(f) => f,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        match frame.method.as_deref() {
+                            Some("initialize") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {},
+                                        "agentInfo": { "name": "MockAgent", "version": "1.0.0" }
+                                    }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            Some("session/new") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": "acp-cancel-1" }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            Some("session/prompt") => {
+                                let perm = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 99,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "acp-cancel-1",
+                                        "toolCall": { "toolCallId": "tc-push", "title": "git push", "kind": "execute" },
+                                        "options": [
+                                            { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" }
+                                        ]
+                                    }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{perm}\n").as_bytes()).await;
+                                let _ = server_write.flush().await;
+
+                                let mut perm_reply = String::new();
+                                let _ = reader.read_line(&mut perm_reply).await;
+                                let reply_frame: JsonRpcFrame =
+                                    serde_json::from_str(perm_reply.trim()).unwrap();
+                                assert_eq!(
+                                    reply_frame.result.unwrap()["outcome"]["outcome"],
+                                    "cancelled"
+                                );
+
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "stopReason": "cancelled" }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{done}\n").as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                        let _ = server_write.flush().await;
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    stderr: None,
+                    child: None,
+                })
+            })
+        }
+    }
+
+    let yaml = include_str!("../../../../spec/providers/antigravity.yaml");
+    let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-cancel-test".to_string(),
+            node_name: "Cancel Test".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        },
+        Arc::new(PendingApprovalMockFactory),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-1",
+            "session.create",
+            now_rfc3339(),
+            json!({ "agentId": "agy", "workspacePath": "/tmp/ws" }),
+        ))
+        .await;
+    let session_id = loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("create-1") {
+            break ev.payload["session"]["id"].as_str().unwrap().to_string();
+        }
+    };
+
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "prompt": "Push changes" }),
+        ))
+        .await;
+
+    let mut approval_id = String::new();
+    let mut latest_seq = 0u64;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta" {
+                if let Some(s) = ev.payload["seq"].as_u64() {
+                    latest_seq = latest_seq.max(s);
+                }
+            } else if ev.message_type == "approval.requested" {
+                approval_id = ev.payload["approvalId"].as_str().unwrap().to_string();
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval requested");
+    assert!(!approval_id.is_empty());
+
+    // Drain any flushed status delta to capture current seq.
+    let current_seq = {
+        let map = engine.inner.sessions.lock().await;
+        map.get(&session_id).unwrap().state.seq
+    };
+    let _ = latest_seq;
+
+    // Re-subscribing with fromSeq == current_seq hits UpToDate AND must re-emit approval.requested.
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-uptodate",
+            "session.subscribe",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "fromSeq": current_seq }),
+        ))
+        .await;
+
+    let mut saw_uptodate = false;
+    let mut saw_reemitted_approval = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(saw_uptodate && saw_reemitted_approval) {
+            let ev = rx.recv().await.unwrap();
+            if ev.message_type == "ack"
+                && ev.correlation_id.as_deref() == Some("sub-uptodate")
+                && ev.payload["detail"] == "up_to_date"
+            {
+                saw_uptodate = true;
+            } else if ev.message_type == "approval.requested"
+                && ev.payload["approvalId"] == approval_id
+            {
+                saw_reemitted_approval = true;
+            }
+        }
+    })
+    .await
+    .expect("up_to_date + re-emitted approval.requested");
+
+    // Cancelling the prompt must cancel the pending approval, emit approval.resolved,
+    // and leave zero pending approvals in the engine.
+    engine
+        .handle_envelope(Envelope::new(
+            "cancel-1",
+            "prompt.cancel",
+            now_rfc3339(),
+            json!({ "sessionId": session_id }),
+        ))
+        .await;
+
+    let mut saw_resolved = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "approval.resolved"
+                && ev.payload["approvalId"] == approval_id
+                && ev.payload["outcome"]["kind"] == "permission_cancelled"
+            {
+                saw_resolved = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("approval.resolved on prompt.cancel");
+    assert!(saw_resolved);
+    assert!(engine.pending_approvals_for(&session_id).await.is_empty());
+}
+
+#[test]
+fn remote_prompt_attachments_build_image_and_strip_base64_from_summary() {
+    let raw = json!({
+        "sessionId": "sess-img",
+        "prompt": "Look at this screenshot",
+        "attachments": [
+            {
+                "id": "att_img_1",
+                "kind": "image",
+                "displayName": "image.png",
+                "mimeType": "image/png",
+                "byteSize": 1234,
+                "bytesBase64": "iVBORw0KGgoAAAANSUhEUg=="
+            },
+            {
+                "id": "att_q_1",
+                "kind": "quote",
+                "displayName": "Quote",
+                "sourceSessionId": "sess-img",
+                "sourceEntryId": "msg_1",
+                "turnIndex": 2,
+                "agentId": "agy",
+                "quotedText": "line 42"
+            }
+        ]
+    });
+
+    let req: PromptSendRequest =
+        serde_json::from_value(raw).expect("deserialize PromptSendRequest with base64 image");
+    assert!(req.blocks.is_empty());
+    assert_eq!(req.attachments.len(), 2);
+
+    let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+    assert_eq!(blocks.len(), 2);
+    match &blocks[0] {
+        ContentBlock::Text { text } => {
+            assert!(text.contains("<polyglot_quote session_id=\"sess-img\" entry_id=\"msg_1\" turn=\"2\" agent=\"agy\">"));
+            assert!(text.contains("line 42"));
+            assert!(text.ends_with("Look at this screenshot"));
+        }
+        other => panic!("expected Text block at index 0, got {other:?}"),
+    }
+    match &blocks[1] {
+        ContentBlock::Image {
+            data,
+            mime_type,
+            uri,
+        } => {
+            assert_eq!(data, "iVBORw0KGgoAAAANSUhEUg==");
+            assert_eq!(mime_type, "image/png");
+            assert_eq!(uri, &None);
+        }
+        other => panic!("expected Image block at index 1, got {other:?}"),
+    }
+
+    let summaries: Vec<PromptAttachmentSummary> = req
+        .attachments
+        .into_iter()
+        .map(PromptAttachmentInput::into_summary)
+        .collect();
+    let serialized = serde_json::to_string(&summaries).expect("serialize summaries");
+    assert!(!serialized.contains("iVBORw0KGgo"));
+    assert!(!serialized.contains("bytesBase64"));
+    assert_eq!(summaries[0].display_name, "image.png");
+}
+
+#[test]
+fn image_only_remote_prompt_strips_data_url_prefix_and_omits_empty_text() {
+    let raw = json!({
+        "sessionId": "sess-img-only",
+        "prompt": "   ",
+        "attachments": [
+            {
+                "kind": "image",
+                "displayName": "shot.jpg",
+                "bytesBase64": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+            }
+        ]
+    });
+    let req: PromptSendRequest = serde_json::from_value(raw).expect("deserialize");
+    let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+    assert_eq!(blocks.len(), 1);
+    match &blocks[0] {
+        ContentBlock::Image {
+            data,
+            mime_type,
+            uri,
+        } => {
+            assert_eq!(data, "/9j/4AAQSkZJRg==");
+            assert_eq!(mime_type, "image/jpeg");
+            assert_eq!(uri, &None);
+        }
+        other => panic!("expected sole Image block, got {other:?}"),
+    }
+}

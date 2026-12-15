@@ -46,6 +46,23 @@ impl<T> Envelope<T> {
     }
 }
 
+impl Envelope<Value> {
+    /// Creates a protocol v1 envelope by serializing a strongly typed payload struct.
+    pub fn from_typed<T: Serialize>(
+        id: impl Into<String>,
+        message_type: impl Into<String>,
+        timestamp: impl Into<String>,
+        payload: &T,
+    ) -> serde_json::Result<Self> {
+        Ok(Self::new(
+            id,
+            message_type,
+            timestamp,
+            serde_json::to_value(payload)?,
+        ))
+    }
+}
+
 /// Kind of node connecting to `polyglot-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1409,6 +1426,196 @@ pub struct SessionSearchHit {
 pub struct SessionSearchResult {
     pub query: String,
     pub hits: Vec<SessionSearchHit>,
+}
+
+/// `projects.list.result` payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectsListResult {
+    pub projects: Vec<ProjectRecord>,
+}
+
+/// `session.list.result` payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListResult {
+    pub sessions: Vec<SessionHeader>,
+}
+
+/// `engine.lagged` payload emitted when a local event consumer lags behind the engine broadcast channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineLaggedEvent {
+    pub skipped: u64,
+}
+
+impl EngineLaggedEvent {
+    /// Builds a valid Hub Protocol v1 `engine.lagged` envelope.
+    pub fn into_envelope(skipped: u64, node_id: Option<String>) -> Envelope<Self> {
+        let mut env = Envelope::new(
+            format!("lag_{}", uuid::Uuid::new_v4().simple()),
+            "engine.lagged",
+            crate::now_rfc3339(),
+            Self { skipped },
+        );
+        env.node_id = node_id;
+        env
+    }
+}
+
+/// Failure modes when parsing an incoming [`Envelope`] into a strongly typed [`InboundCommand`].
+#[derive(Debug)]
+pub enum InboundParseError {
+    /// Valid protocol notifications/acks that `AcpdEngine` intentionally ignores.
+    Ignored,
+    /// Desktop host RPCs defined in Hub Protocol v1 that headless `acpd` does not execute.
+    UnsupportedInHeadlessAcpd(String),
+    /// Unrecognized message type.
+    UnsupportedType(String),
+    /// Recognized message type whose JSON payload failed typed deserialization.
+    InvalidPayload(serde_json::Error),
+}
+
+/// Strongly typed inbound command set handled by [`crate::engine::AcpdEngine`].
+#[derive(Debug, Clone)]
+pub enum InboundCommand {
+    ProjectsList,
+    ProjectsAdd(ProjectAddRequest),
+    ProjectsUpdate(ProjectUpdateRequest),
+    ProjectsRemove(ProjectRemoveRequest),
+    SessionList,
+    SessionCreate(SessionCreateRequest),
+    SessionHydrate(SessionHydrateRequest),
+    SessionUpdate(SessionUpdateRequest),
+    SessionDelete(SessionIdRequest),
+    SessionDisconnect(SessionDisconnectRequest),
+    SessionFork(SessionForkRequest),
+    SessionSwitchProvider(SessionSwitchProviderRequest),
+    SessionGoalControl(SessionGoalControlRequest),
+    SessionEntryAppend(SessionEntryAppendRequest),
+    SessionDiffsRead(SessionDiffsReadRequest),
+    SessionSubscribe(SessionSubscribeRequest),
+    SessionUnsubscribe(SessionUnsubscribeRequest),
+    SessionConfigSet(SessionConfigSetRequest),
+    SessionSearch(SessionSearchRequest),
+    PromptSend(PromptSendRequest),
+    PromptCancel(PromptCancelRequest),
+    PromptQueueControl(PromptQueueControlRequest),
+    ApprovalDecide(ApprovalDecideRequest),
+    SendToSession(SendToSessionRequest),
+    ProvidersUpsert(ProviderUpsertRequest),
+    ProvidersRemove(ProviderRemoveRequest),
+    ProviderProbe(ProviderProbeRequest),
+    ProviderAuth(ProviderAuthRequest),
+    ProviderAuthCancel(ProviderAuthCancelRequest),
+    ProviderLogout(ProviderLogoutRequest),
+    ProviderQuery(ProviderQueryRequest),
+}
+
+impl InboundCommand {
+    /// Parses a wire `message_type` + `payload` pair into a strongly typed command.
+    pub fn parse(message_type: &str, payload: Value) -> Result<Self, InboundParseError> {
+        let decode = |err| InboundParseError::InvalidPayload(err);
+        match message_type {
+            "ack" | "node.presence" | "node.heartbeat" | "approval.resolved" => {
+                Err(InboundParseError::Ignored)
+            }
+            "projects.list" => Ok(Self::ProjectsList),
+            "projects.add" => serde_json::from_value(payload)
+                .map(Self::ProjectsAdd)
+                .map_err(decode),
+            "projects.update" => serde_json::from_value(payload)
+                .map(Self::ProjectsUpdate)
+                .map_err(decode),
+            "projects.remove" => serde_json::from_value(payload)
+                .map(Self::ProjectsRemove)
+                .map_err(decode),
+            "session.list" => Ok(Self::SessionList),
+            "session.create" => serde_json::from_value(payload)
+                .map(Self::SessionCreate)
+                .map_err(decode),
+            "session.hydrate" => serde_json::from_value(payload)
+                .map(Self::SessionHydrate)
+                .map_err(decode),
+            "session.update" => serde_json::from_value(payload)
+                .map(Self::SessionUpdate)
+                .map_err(decode),
+            "session.delete" => serde_json::from_value(payload)
+                .map(Self::SessionDelete)
+                .map_err(decode),
+            "session.disconnect" => serde_json::from_value(payload)
+                .map(Self::SessionDisconnect)
+                .map_err(decode),
+            "session.fork" => serde_json::from_value(payload)
+                .map(Self::SessionFork)
+                .map_err(decode),
+            "session.switch_provider" => serde_json::from_value(payload)
+                .map(Self::SessionSwitchProvider)
+                .map_err(decode),
+            "session.goal.control" => serde_json::from_value(payload)
+                .map(Self::SessionGoalControl)
+                .map_err(decode),
+            "session.entry.append" => serde_json::from_value(payload)
+                .map(Self::SessionEntryAppend)
+                .map_err(decode),
+            "session.diffs.read" => serde_json::from_value(payload)
+                .map(Self::SessionDiffsRead)
+                .map_err(decode),
+            "session.subscribe" => serde_json::from_value(payload)
+                .map(Self::SessionSubscribe)
+                .map_err(decode),
+            "session.unsubscribe" => serde_json::from_value(payload)
+                .map(Self::SessionUnsubscribe)
+                .map_err(decode),
+            "session.config.set" => serde_json::from_value(payload)
+                .map(Self::SessionConfigSet)
+                .map_err(decode),
+            "session.search" => serde_json::from_value(payload)
+                .map(Self::SessionSearch)
+                .map_err(decode),
+            "prompt.send" | "session.prompt" => serde_json::from_value(payload)
+                .map(Self::PromptSend)
+                .map_err(decode),
+            "prompt.cancel" => serde_json::from_value(payload)
+                .map(Self::PromptCancel)
+                .map_err(decode),
+            "prompt.queue.control" => serde_json::from_value(payload)
+                .map(Self::PromptQueueControl)
+                .map_err(decode),
+            "approval.decide" | "approval.decision" => serde_json::from_value(payload)
+                .map(Self::ApprovalDecide)
+                .map_err(decode),
+            "orchestration.send_to_session" | "session.dispatch" => serde_json::from_value(payload)
+                .map(Self::SendToSession)
+                .map_err(decode),
+            "providers.upsert" => serde_json::from_value(payload)
+                .map(Self::ProvidersUpsert)
+                .map_err(decode),
+            "providers.remove" => serde_json::from_value(payload)
+                .map(Self::ProvidersRemove)
+                .map_err(decode),
+            "provider.probe" => serde_json::from_value(payload)
+                .map(Self::ProviderProbe)
+                .map_err(decode),
+            "provider.auth" => serde_json::from_value(payload)
+                .map(Self::ProviderAuth)
+                .map_err(decode),
+            "provider.auth.cancel" => serde_json::from_value(payload)
+                .map(Self::ProviderAuthCancel)
+                .map_err(decode),
+            "provider.logout" => serde_json::from_value(payload)
+                .map(Self::ProviderLogout)
+                .map_err(decode),
+            "provider.query" => serde_json::from_value(payload)
+                .map(Self::ProviderQuery)
+                .map_err(decode),
+            "session.shell" | "shell.highlight" | "shell.complete" | "node.skills.list"
+            | "node.file.read" | "node.file.write" | "node.mcp.call" => Err(
+                InboundParseError::UnsupportedInHeadlessAcpd(message_type.to_string()),
+            ),
+            other => Err(InboundParseError::UnsupportedType(other.to_string())),
+        }
+    }
 }
 
 #[cfg(test)]

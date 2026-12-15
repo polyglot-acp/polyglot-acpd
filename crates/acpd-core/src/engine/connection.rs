@@ -1,0 +1,456 @@
+//! Live ACP agent connection management, 3-tier cold resume, preference hydration, and peer event pumping.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+use crate::acp::{parse_session_update, SessionUpdateNotification};
+use crate::client::AcpClient;
+use crate::error::{AcpdError, Result};
+use crate::hub::{
+    AgentActivityState, ProviderAffinityRecord, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
+};
+use crate::now_rfc3339;
+use crate::transport::PeerEvent;
+
+use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
+use super::session::build_handoff_summary;
+use super::{AcpdEngine, LiveAgentHandle, BYPASS_PERMISSIONS_MODE_ID};
+
+impl AcpdEngine {
+    /// Ensures a live ACP subprocess + session exists for `session_id`, executing the 3-tier cold
+    /// resume waterfall without any database dependency:
+    /// 1. `session/resume`
+    /// 2. `session/load` (with replay dedup)
+    /// 3. `session/new` (with handoff context fallback)
+    pub(super) async fn ensure_connected(&self, session_id: &str) -> Result<(AcpClient, String)> {
+        let (
+            agent_id,
+            workspace_path,
+            full_handoff_summary,
+            delta_handoff_summary,
+            affinity,
+            mcp_servers,
+            system_prompt,
+            env_overrides,
+        ) = {
+            let mut map = self.inner.sessions.lock().await;
+            let sess = map
+                .get_mut(session_id)
+                .ok_or_else(|| AcpdError::NotFound(format!("session \"{session_id}\"")))?;
+            if let (Some(live), Some(acp_sid)) = (&sess.live, &sess.state.acp_session_id) {
+                if !live.client.peer().is_closed() {
+                    return Ok((live.client.clone(), acp_sid.clone()));
+                }
+            }
+            sess.state.header.status = SessionStatus::Connecting;
+            // Exclude the current turn's just-appended UserPrompt when building
+            // full or delta handoff summaries so the active prompt never echoes itself.
+            let prior_entries = match sess.state.entries.last() {
+                Some(TranscriptEntry::UserPrompt { .. }) => {
+                    &sess.state.entries[..sess.state.entries.len().saturating_sub(1)]
+                }
+                _ => &sess.state.entries[..],
+            };
+            let agent_id = sess.state.header.agent_id.clone();
+            let aff = sess.provider_affinities.get(&agent_id).cloned();
+            let full_summary = build_handoff_summary(prior_entries, false).or_else(|| {
+                sess.hydrated_fallback_summary.clone().map(|raw| {
+                    if raw.contains("<polyglot_handoff_context>") {
+                        raw
+                    } else {
+                        format!("<polyglot_handoff_context>\n{raw}\n</polyglot_handoff_context>")
+                    }
+                })
+            });
+            let delta_summary = aff.as_ref().and_then(|record| {
+                let synced = record.synced_entry_count as usize;
+                if synced < prior_entries.len() {
+                    build_handoff_summary(&prior_entries[synced..], true)
+                } else {
+                    None
+                }
+            });
+            (
+                agent_id,
+                sess.state.header.workspace_path.clone(),
+                full_summary,
+                delta_summary,
+                aff,
+                sess.mcp_servers.clone(),
+                sess.system_prompt.clone(),
+                sess.env_overrides.clone(),
+            )
+        };
+
+        let manifest = self.find_manifest(&agent_id).await.ok_or_else(|| {
+            AcpdError::NotFound(format!("provider manifest \"{agent_id}\" not loaded"))
+        })?;
+
+        let connected = self
+            .inner
+            .transport_factory
+            .connect(&manifest, &workspace_path, &env_overrides)
+            .await?;
+        let client = AcpClient::new(connected.peer);
+
+        // Spawn inbound event pump BEFORE initialize/load so notifications arrive in order.
+        self.spawn_peer_event_pump(session_id.to_string(), connected.events);
+
+        let client_meta = if manifest.capabilities.client_initialize_meta.is_null() {
+            None
+        } else {
+            Some(manifest.capabilities.client_initialize_meta.clone())
+        };
+        let init_timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(5));
+        let init_result = tokio::time::timeout(
+            init_timeout,
+            client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
+        )
+        .await
+        .map_err(|_| AcpdError::Timeout(format!("{} initialize timed out", manifest.name)))??;
+
+        let allow_http_mcp = init_result.supports_http_mcp()
+            || manifest.capabilities.force_http_mcp
+            || matches!(
+                manifest.provider_kind,
+                crate::hub::AgentProviderKind::Antigravity | crate::hub::AgentProviderKind::Codex
+            );
+        let filtered_mcp_servers: Vec<Value> = mcp_servers
+            .into_iter()
+            .filter(|srv| {
+                let kind = srv.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "http" | "sse") {
+                    allow_http_mcp
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let effective_system_prompt = if init_result.has_session_capability("systemPrompt") {
+            system_prompt
+        } else {
+            None
+        };
+
+        // 3-Tier Resume Ladder.
+        let mut used_native_resume = false;
+        let session_result = 'resume: {
+            if let Some(aff) = &affinity {
+                // Tier 1: session/resume
+                if init_result.has_session_capability("resume") {
+                    if let Ok(res) = client
+                        .resume_session(
+                            &aff.acp_session_id,
+                            &workspace_path,
+                            filtered_mcp_servers.clone(),
+                        )
+                        .await
+                    {
+                        used_native_resume = true;
+                        break 'resume res;
+                    }
+                }
+                // Tier 2: session/load with replay deduplication
+                if init_result.supports_load_session() {
+                    {
+                        let mut map = self.inner.sessions.lock().await;
+                        if let Some(sess) = map.get_mut(session_id) {
+                            sess.replaying_load = true;
+                        }
+                    }
+                    let load_res = client
+                        .load_session(
+                            &aff.acp_session_id,
+                            &workspace_path,
+                            filtered_mcp_servers.clone(),
+                        )
+                        .await;
+                    {
+                        let mut map = self.inner.sessions.lock().await;
+                        if let Some(sess) = map.get_mut(session_id) {
+                            sess.replaying_load = false;
+                        }
+                    }
+                    if let Ok(res) = load_res {
+                        used_native_resume = true;
+                        break 'resume res;
+                    }
+                }
+            }
+            // Tier 3: fresh session/new + full handoff if prior entries exist
+            client
+                .new_session(
+                    &workspace_path,
+                    filtered_mcp_servers,
+                    effective_system_prompt,
+                )
+                .await?
+        };
+
+        let acp_sid = session_result.session_id.clone();
+        let observed_config_options = session_result.config_options.clone();
+        let observed_tier = session_result.tier_name();
+        let (pref_model, pref_thought, pref_mode) = {
+            let mut map = self.inner.sessions.lock().await;
+            let mut prefs = (None, None, None);
+            if let Some(sess) = map.get_mut(session_id) {
+                let mut ops = sess
+                    .state
+                    .apply_session_new(&session_result, &now_rfc3339());
+                if !acp_sid.is_empty() {
+                    let synced = sess
+                        .provider_affinities
+                        .get(&agent_id)
+                        .filter(|a| a.acp_session_id == acp_sid)
+                        .map(|a| a.synced_entry_count)
+                        .unwrap_or(0);
+                    sess.provider_affinities.insert(
+                        agent_id.clone(),
+                        ProviderAffinityRecord {
+                            acp_session_id: acp_sid.clone(),
+                            synced_entry_count: synced,
+                        },
+                    );
+                    ops.push(sess.affinities_replace_op());
+                }
+                if sess.bypass_permissions {
+                    sess.state.header.current_mode_id =
+                        Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                }
+                self.push_ops_and_maybe_flush(sess, ops);
+                if sess.pending_handoff_context.is_none() {
+                    if used_native_resume {
+                        // Returning provider natively resumed its own ACP session: inject ONLY
+                        // the delta turns added by other providers since its last synced turn.
+                        sess.pending_handoff_context = delta_handoff_summary;
+                    } else {
+                        // Fresh session/new (first visit or Tier-3 fallback): inject full history.
+                        sess.pending_handoff_context = full_handoff_summary;
+                    }
+                }
+                sess.hydrated_fallback_summary = None;
+                sess.live = Some(LiveAgentHandle {
+                    client: client.clone(),
+                    init_result,
+                    child: connected.child,
+                });
+                prefs = (
+                    sess.preferred_model_id.take(),
+                    sess.preferred_thought_level.take(),
+                    sess.preferred_mode_id.take(),
+                );
+            }
+            prefs
+        };
+
+        // Lazily hydrate AgentDescriptor capabilities from live ACP sessions so headless
+        // `acpd-daemon` nodes advertise real models/effort/modes with zero startup spawn cost.
+        if (!observed_config_options.is_empty() || observed_tier.is_some())
+            && self
+                .cache_agent_capabilities(
+                    &agent_id,
+                    &observed_config_options,
+                    None,
+                    observed_tier,
+                    None,
+                )
+                .await
+        {
+            self.emit(self.build_incremental_inventory_envelope().await);
+        }
+
+        // Apply any initial or cold-session preferences (model -> thought_level -> mode)
+        // onto the newly connected ACP session before the first prompt executes.
+        if !acp_sid.is_empty()
+            && (pref_model.is_some() || pref_thought.is_some() || pref_mode.is_some())
+        {
+            self.apply_initial_session_preferences(
+                session_id,
+                &client,
+                &acp_sid,
+                pref_model,
+                pref_thought,
+                pref_mode,
+            )
+            .await;
+        }
+
+        Ok((client, acp_sid))
+    }
+
+    pub(super) async fn apply_initial_session_preferences(
+        &self,
+        session_id: &str,
+        client: &AcpClient,
+        acp_sid: &str,
+        pref_model: Option<String>,
+        pref_thought: Option<String>,
+        pref_mode: Option<String>,
+    ) {
+        let targets = [
+            ("model", pref_model),
+            ("thought", pref_thought),
+            ("mode", pref_mode),
+        ];
+        for (slot, desired_opt) in targets {
+            let Some(desired) = desired_opt else {
+                continue;
+            };
+            if slot == "mode" && desired == BYPASS_PERMISSIONS_MODE_ID {
+                continue;
+            }
+            let resolved_id_and_current = {
+                let map = self.inner.sessions.lock().await;
+                map.get(session_id).and_then(|sess| {
+                    sess.state
+                        .config_options
+                        .iter()
+                        .find(|opt| match slot {
+                            "model" => is_model_config_option(opt),
+                            "thought" => is_thought_config_option(opt),
+                            "mode" => is_mode_config_option(opt),
+                            _ => false,
+                        })
+                        .map(|opt| (opt.id.clone(), opt.current_value.clone()))
+                })
+            };
+            let (config_id, current_val) = match resolved_id_and_current {
+                Some((id, cur)) => (id, cur),
+                None if slot == "model" => ("model".to_string(), String::new()),
+                None if slot == "mode" => ("mode".to_string(), String::new()),
+                None => continue,
+            };
+            if !current_val.is_empty() && current_val == desired {
+                continue;
+            }
+            match client
+                .set_config_option(acp_sid, &config_id, &desired)
+                .await
+            {
+                Ok(res) => {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(session_id) {
+                        let now = now_rfc3339();
+                        let ops = sess.state.apply_update(
+                            &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
+                                config_options: res.config_options,
+                            },
+                            &now,
+                        );
+                        self.push_ops_and_maybe_flush(sess, ops);
+                    }
+                }
+                Err(err) if err.is_method_not_found() => {
+                    let legacy = if slot == "model" {
+                        client.set_model(acp_sid, &desired).await
+                    } else if slot == "mode" {
+                        client.set_mode(acp_sid, &desired).await
+                    } else {
+                        Err(err)
+                    };
+                    if let Err(lerr) = legacy {
+                        debug!(session_id, slot, error = %lerr, "Initial preference legacy fallback failed");
+                    }
+                }
+                Err(err) => {
+                    debug!(session_id, slot, error = %err, "Initial preference apply failed");
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn_peer_event_pump(
+        &self,
+        session_id: String,
+        mut events: mpsc::Receiver<PeerEvent>,
+    ) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    PeerEvent::Notification { method, params } => {
+                        if matches!(
+                            method.as_str(),
+                            "session/update"
+                                | "_x.ai/session/update"
+                                | "_x.ai/session_notification"
+                        ) {
+                            let Some(val) = params else { continue };
+                            let Ok(notif) =
+                                serde_json::from_value::<SessionUpdateNotification>(val)
+                            else {
+                                continue;
+                            };
+                            let parsed = parse_session_update(&notif.update);
+                            let mut map = engine.inner.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                // During Tier-2 `session/load`, suppress replayed chat entries that
+                                // are already hydrated while still accepting metadata/config.
+                                if sess.replaying_load
+                                    && matches!(
+                                        parsed,
+                                        crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
+                                            | crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
+                                            | crate::acp::ParsedSessionUpdate::ToolCall { .. }
+                                            | crate::acp::ParsedSessionUpdate::ToolCallUpdate { .. }
+                                    )
+                                {
+                                    continue;
+                                }
+                                let ops = sess.state.apply_update(&parsed, &now_rfc3339());
+                                engine.push_ops_and_maybe_flush(sess, ops);
+                            }
+                        }
+                    }
+                    PeerEvent::IncomingRequest(req) => {
+                        engine.handle_agent_incoming_request(&session_id, req).await;
+                    }
+                    PeerEvent::ProtocolError(msg) => {
+                        warn!(session_id = %session_id, error = %msg, "ACP protocol error");
+                    }
+                    PeerEvent::Closed => {
+                        engine
+                            .cancel_pending_approvals_for_session(&session_id)
+                            .await;
+                        let mut map = engine.inner.sessions.lock().await;
+                        if let Some(sess) = map.get_mut(&session_id) {
+                            let was_live = sess.live.take().is_some();
+                            sess.state.header.is_connected = false;
+                            if was_live
+                                && matches!(
+                                    sess.state.header.status,
+                                    SessionStatus::Running
+                                        | SessionStatus::Connecting
+                                        | SessionStatus::NeedsPermission
+                                )
+                            {
+                                let now = now_rfc3339();
+                                let mut ops = sess.state.finalize_all_open_entries(
+                                    &now,
+                                    crate::acp::ToolCallStatus::Failed,
+                                );
+                                sess.state.header.status = SessionStatus::Error;
+                                sess.state.header.activity_state = AgentActivityState::Error;
+                                sess.state.header.updated_at = Some(now);
+                                ops.push(TranscriptDeltaOp::StatusUpdate {
+                                    status: SessionStatus::Error,
+                                    activity_state: AgentActivityState::Error,
+                                    detail: Some(
+                                        "Agent connection closed unexpectedly.".to_string(),
+                                    ),
+                                    last_stop_reason: None,
+                                });
+                                engine.push_ops_and_maybe_flush(sess, ops);
+                            }
+                        }
+                        break;
+                    }
+                    PeerEvent::WireLog(_) => {}
+                }
+            }
+        });
+    }
+}

@@ -41,3 +41,17 @@ flowchart TB
 - **Zero-GC burst handling:** Bounded `tokio` channels + streaming NDJSON parsing so multi-MB tool outputs never stall approvals or heartbeats.
 - **Process-tree hygiene:** Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and Unix process groups (`setpgid`/`killpg`) plus `--exit-on-stdin-eof` watchdog guarantee zero orphan agent subprocesses on exit or crash.
 - **Cold resume without DB coupling:** Callers pass saved `providerAffinities`, `initialSeq`, and optional `handoffSummary` via `session.hydrate`; `acpd-core` executes the 3-tier cold resume (`session/resume` → `session/load` with replay dedup → `session/new` + handoff) and reports updated affinities back to the caller for persistence.
+
+## Internal Module Boundaries (`crates/acpd-core/src/engine/`)
+To keep the runtime legible and reviewable without introducing unnecessary indirection, `AcpdEngine` is split by domain under `crates/acpd-core/src/engine/`:
+- `mod.rs` — engine bootstrap, typed `InboundCommand` routing, shared emit/flush primitives, and shutdown
+- `inventory.rs` — `node.register`, `node.inventory`, `node.heartbeat`, project CRUD, and per-model config projection
+- `session.rs` — session CRUD, `session.hydrate`, fork, provider switching, subscriptions, snapshots, and handoff summary
+- `prompt.rs` — prompt dispatch, FIFO queue, mid-turn steer, cancel, cross-session delegation, and turn execution
+- `connection.rs` — live ACP connection setup, 3-tier cold resume, preference hydration, and peer event pump
+- `approval.rs` — single-winner permission / elicitation / interactive prompt arbitration
+- `provider.rs` — runtime provider upsert/remove, capability probe, auth/logout, and provider query
+
+## Engineering Guardrails
+1. **Schema-validated golden fixtures instead of multi-language codegen:** `spec/hub-protocol-v1.schema.json` and `spec/fixtures/hub_protocol_v1_golden.json` act as test-time contract gates across Rust, Go, Dart, and TypeScript. Protocol changes update the schema and golden fixtures alongside native structs, verified by unit/contract tests (`cargo test`, `go test`, `flutter test`, `vitest`) rather than generated boilerplate.
+2. **Module size discipline:** Keep domain modules focused (~300–1,000 LOC); extract a domain submodule before piling unrelated handlers into an existing file.

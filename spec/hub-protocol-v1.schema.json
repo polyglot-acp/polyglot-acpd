@@ -243,6 +243,10 @@
     {
       "if": { "properties": { "type": { "const": "node.mcp.call" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/NodeMcpCallRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "engine.lagged" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/EngineLaggedEvent" } } }
     }
   ],
   "$defs": {
@@ -309,7 +313,8 @@
         "provider.auth",
         "provider.logout",
         "orchestration.send_to_session",
-        "orchestration.send_to_session.result"
+        "orchestration.send_to_session.result",
+        "engine.lagged"
       ]
     },
     "AckPayload": {
@@ -1391,20 +1396,6 @@
         },
         {
           "type": "object",
-          "required": ["op", "queuedPrompts", "isQueuePaused", "queuePauseReason"],
-          "additionalProperties": false,
-          "properties": {
-            "op": { "const": "queue_update" },
-            "queuedPrompts": {
-              "type": "array",
-              "items": { "$ref": "#/$defs/QueuedPromptItem" }
-            },
-            "isQueuePaused": { "type": "boolean" },
-            "queuePauseReason": { "$ref": "#/$defs/PromptQueuePauseReason" }
-          }
-        },
-        {
-          "type": "object",
           "required": ["op"],
           "additionalProperties": false,
           "properties": {
@@ -1982,6 +1973,15 @@
           "type": "array",
           "items": { "type": "string" }
         }
+      }
+    },
+    "EngineLaggedEvent": {
+      "description": "Emitted by a local FFI/daemon bridge when an event subscriber falls behind the engine broadcast ring and should resync from fromSeq or request a fresh snapshot.",
+      "type": "object",
+      "required": ["skipped"],
+      "additionalProperties": false,
+      "properties": {
+        "skipped": { "type": "integer", "minimum": 0 }
       }
     }
   }

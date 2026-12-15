@@ -15,12 +15,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use acpd_core::engine::{AcpdEngine, EngineConfig};
-use acpd_core::hub::{Envelope, NodeKind};
+use acpd_core::hub::{EngineLaggedEvent, Envelope, NodeKind};
 use acpd_core::process::resolve_executable;
 use acpd_core::provider::{load_provider_manifest_str, ProviderManifest};
 use acpd_core::HUB_PROTOCOL_VERSION;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
 /// Asynchronous event callback pushed from Rust worker tasks to the host (e.g. Dart
@@ -126,6 +125,29 @@ struct FfiEngineConfig {
     coalesce_window_ms: Option<u32>,
 }
 
+#[derive(Debug, Serialize)]
+struct FfiOk {
+    ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct FfiError<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct FfiManifestOk {
+    ok: bool,
+    manifest: ProviderManifest,
+}
+
+#[derive(Debug, Serialize)]
+struct FfiExecutableOk {
+    ok: bool,
+    path: Option<String>,
+}
+
 fn into_c_string(s: String) -> *mut c_char {
     CString::new(s)
         .unwrap_or_else(|_| {
@@ -135,8 +157,22 @@ fn into_c_string(s: String) -> *mut c_char {
         .into_raw()
 }
 
-fn json_c_string(val: Value) -> *mut c_char {
-    into_c_string(val.to_string())
+fn serialize_c_string<T: Serialize>(value: &T) -> *mut c_char {
+    match serde_json::to_string(value) {
+        Ok(encoded) => into_c_string(encoded),
+        Err(err) => err_c_string(&err.to_string()),
+    }
+}
+
+fn ok_c_string() -> *mut c_char {
+    serialize_c_string(&FfiOk { ok: true })
+}
+
+fn err_c_string(message: &str) -> *mut c_char {
+    serialize_c_string(&FfiError {
+        ok: false,
+        error: message,
+    })
 }
 
 unsafe fn read_optional_c_str(ptr: *const c_char) -> Result<Option<String>, String> {
@@ -187,6 +223,7 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
     let engine_sink = EventSink::new(None);
     let mut rx = engine.subscribe_events();
     let sink_for_task = Arc::clone(&engine_sink);
+    let lagged_node_id = Some(engine.node_id().to_string());
     runtime.spawn(async move {
         loop {
             match rx.recv().await {
@@ -196,12 +233,10 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let lagged = json!({
-                        "v": HUB_PROTOCOL_VERSION,
-                        "type": "engine.lagged",
-                        "payload": { "skipped": skipped },
-                    });
-                    sink_for_task.emit(lagged.to_string());
+                    let lagged = EngineLaggedEvent::into_envelope(skipped, lagged_node_id.clone());
+                    if let Ok(encoded) = serde_json::to_string(&lagged) {
+                        sink_for_task.emit(encoded);
+                    }
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -292,15 +327,14 @@ pub unsafe extern "C" fn acpd_destroy(handle: *mut AcpdHandle) {
 /// `yaml` must be a valid, null-terminated UTF-8 C string pointer (or null).
 #[no_mangle]
 pub unsafe extern "C" fn acpd_parse_provider_manifest_json(yaml: *const c_char) -> *mut c_char {
-    let payload = match unsafe { read_optional_c_str(yaml) } {
+    match unsafe { read_optional_c_str(yaml) } {
         Ok(Some(text)) => match load_provider_manifest_str(&text, "<ffi>") {
-            Ok(manifest) => json!({ "ok": true, "manifest": manifest }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            Ok(manifest) => serialize_c_string(&FfiManifestOk { ok: true, manifest }),
+            Err(err) => err_c_string(&err.to_string()),
         },
-        Ok(None) => json!({ "ok": false, "error": "yaml pointer was null" }),
-        Err(err) => json!({ "ok": false, "error": err }),
-    };
-    json_c_string(payload)
+        Ok(None) => err_c_string("yaml pointer was null"),
+        Err(err) => err_c_string(&err),
+    }
 }
 
 /// Resolves an executable path using Rust `acpd-core` PATH + fallback-template rules.
@@ -315,8 +349,8 @@ pub unsafe extern "C" fn acpd_resolve_executable_json(
 ) -> *mut c_char {
     let cmd = match unsafe { read_optional_c_str(command) } {
         Ok(Some(c)) => c,
-        Ok(None) => return json_c_string(json!({ "ok": false, "error": "command was null" })),
-        Err(err) => return json_c_string(json!({ "ok": false, "error": err })),
+        Ok(None) => return err_c_string("command was null"),
+        Err(err) => return err_c_string(&err),
     };
     let fallbacks: Vec<String> = match unsafe { read_optional_c_str(fallbacks_json) } {
         Ok(Some(raw)) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
@@ -324,7 +358,10 @@ pub unsafe extern "C" fn acpd_resolve_executable_json(
     };
     let resolved =
         resolve_executable(&cmd, &fallbacks, None).map(|p| p.to_string_lossy().to_string());
-    json_c_string(json!({ "ok": true, "path": resolved }))
+    serialize_c_string(&FfiExecutableOk {
+        ok: true,
+        path: resolved,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -344,7 +381,7 @@ pub unsafe extern "C" fn acpd_engine_set_event_callback(
     user_data: *mut c_void,
 ) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
+        return err_c_string("handle was null");
     };
     handle
         .engine_sink
@@ -352,7 +389,7 @@ pub unsafe extern "C" fn acpd_engine_set_event_callback(
             callback: cb,
             user_data: user_data as usize,
         }));
-    json_c_string(json!({ "ok": true }))
+    ok_c_string()
 }
 
 /// Returns the embedded engine's `node.register` Hub Protocol v1 envelope JSON.
@@ -362,15 +399,12 @@ pub unsafe extern "C" fn acpd_engine_set_event_callback(
 #[no_mangle]
 pub unsafe extern "C" fn acpd_engine_register_json(handle: *mut AcpdHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
+        return err_c_string("handle was null");
     };
     let env = handle
         .runtime
         .block_on(handle.engine.build_node_register_envelope());
-    match serde_json::to_string(&env) {
-        Ok(s) => into_c_string(s),
-        Err(e) => json_c_string(json!({ "ok": false, "error": e.to_string() })),
-    }
+    serialize_c_string(&env)
 }
 
 /// Returns the embedded engine's current `node.inventory` Hub Protocol v1 envelope JSON.
@@ -380,15 +414,12 @@ pub unsafe extern "C" fn acpd_engine_register_json(handle: *mut AcpdHandle) -> *
 #[no_mangle]
 pub unsafe extern "C" fn acpd_engine_inventory_json(handle: *mut AcpdHandle) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
+        return err_c_string("handle was null");
     };
     let env = handle
         .runtime
         .block_on(handle.engine.build_node_inventory_envelope());
-    match serde_json::to_string(&env) {
-        Ok(s) => into_c_string(s),
-        Err(e) => json_c_string(json!({ "ok": false, "error": e.to_string() })),
-    }
+    serialize_c_string(&env)
 }
 
 /// Submits a Polyglot Node/Hub Protocol v1 [`Envelope`] JSON string into the embedded [`AcpdEngine`].
@@ -401,26 +432,22 @@ pub unsafe extern "C" fn acpd_engine_send_envelope(
     envelope_json: *const c_char,
 ) -> *mut c_char {
     let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return json_c_string(json!({ "ok": false, "error": "handle was null" }));
+        return err_c_string("handle was null");
     };
     let raw = match unsafe { read_optional_c_str(envelope_json) } {
         Ok(Some(s)) => s,
-        Ok(None) => {
-            return json_c_string(json!({ "ok": false, "error": "envelope_json was null" }))
-        }
-        Err(e) => return json_c_string(json!({ "ok": false, "error": e })),
+        Ok(None) => return err_c_string("envelope_json was null"),
+        Err(e) => return err_c_string(&e),
     };
     let env: Envelope = match serde_json::from_str(&raw) {
         Ok(e) => e,
-        Err(e) => {
-            return json_c_string(json!({ "ok": false, "error": format!("invalid envelope: {e}") }))
-        }
+        Err(e) => return err_c_string(&format!("invalid envelope: {e}")),
     };
     let engine = handle.engine.clone();
     handle.runtime.spawn(async move {
         engine.handle_envelope(env).await;
     });
-    json_c_string(json!({ "ok": true }))
+    ok_c_string()
 }
 
 /// Polls the next queued outgoing Hub Protocol v1 [`Envelope`] JSON from the embedded engine
@@ -459,7 +486,22 @@ pub unsafe extern "C" fn acpd_free_string(ptr: *mut c_char) {
 mod tests {
     use std::ffi::{CStr, CString};
 
+    use serde_json::{json, Value};
+
     use super::*;
+
+    #[test]
+    fn lagged_envelope_uses_standard_hub_protocol_v1_shape() {
+        let env = EngineLaggedEvent::into_envelope(7, Some("ffi-node-1".to_string()));
+        let encoded = serde_json::to_value(&env).expect("serialize lagged envelope");
+        assert_eq!(encoded["version"], 1);
+        assert!(encoded.get("v").is_none());
+        assert_eq!(encoded["type"], "engine.lagged");
+        assert_eq!(encoded["nodeId"], "ffi-node-1");
+        assert!(encoded["id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(encoded["timestamp"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(encoded["payload"]["skipped"], 7);
+    }
 
     unsafe fn take_c_string(ptr: *mut c_char) -> String {
         assert!(!ptr.is_null());

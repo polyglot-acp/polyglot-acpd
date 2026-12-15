@@ -1,0 +1,703 @@
+//! Full Polyglot Node/Hub Protocol v1 stateless-disk compute runtime (`AcpdEngine`).
+//!
+//! Shared identically by:
+//! - `acpd-daemon` (headless AF_UNIX UDS / loopback WS backend for `polyglot-server`)
+//! - `acpd-ffi` (zero-IPC-hop embedded runtime for `polyglot-client` Desktop)
+//!
+//! Architectural invariant: `acpd-core` holds **no disk database** (no SQLite). Durable session
+//! storage, FTS indexing, and cloud sync belong to the Control Plane / Host, which hydrates cold
+//! sessions via `session.hydrate` and persists normalized `session.delta` / `AffinitiesReplace`
+//! events to its own store (local Desktop SQLite, pure-Go SQLite, or PostgreSQL).
+
+mod approval;
+mod connection;
+mod inventory;
+mod prompt;
+mod provider;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
+use tracing::debug;
+use uuid::Uuid;
+
+use crate::acp::{ContentBlock, InitializeResult};
+use crate::client::AcpClient;
+use crate::coalescer::DeltaCoalescer;
+use crate::error::{AcpdError, Result};
+use crate::hub::{
+    AckPayload, AgentDescriptor, ApprovalRequestedEvent, Envelope, ErrorPayload, InboundCommand,
+    InboundParseError, NodeKind, PlatformKind, ProjectRecord, PromptAttachmentSummary,
+    ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, TranscriptDeltaOp,
+};
+use crate::process::{ManagedChild, SpawnConfig};
+use crate::provider::{load_providers_from_dir, ProviderManifest};
+use crate::reducer::SessionState;
+use crate::sync::{DeltaRingBuffer, IdempotencyWindow};
+use crate::transport::{JsonRpcPeer, PeerEvent, RequestResponder};
+use crate::{now_rfc3339, DEFAULT_DELTA_COALESCE_WINDOW_MS};
+
+pub(super) const MAX_DELEGATION_DEPTH: usize = 5;
+pub(super) const BYPASS_PERMISSIONS_MODE_ID: &str = "bypass-permissions";
+
+/// Result of opening a live ACP transport connection for a provider.
+pub struct ConnectedTransport {
+    pub peer: JsonRpcPeer,
+    pub events: mpsc::Receiver<PeerEvent>,
+    pub child: Option<ManagedChild>,
+    pub stderr: Option<mpsc::Receiver<String>>,
+}
+
+/// Pluggable transport factory allowing real OS subprocesses in production and in-memory duplex
+/// agents in deterministic tests.
+pub trait AgentTransportFactory: Send + Sync {
+    fn connect<'a>(
+        &'a self,
+        manifest: &'a ProviderManifest,
+        working_dir: &'a str,
+        env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>>;
+}
+
+/// Production transport factory spawning provider CLIs via [`ManagedChild`] (Win32 Job Objects / Unix pgid).
+pub struct ProcessTransportFactory;
+
+impl AgentTransportFactory for ProcessTransportFactory {
+    fn connect<'a>(
+        &'a self,
+        manifest: &'a ProviderManifest,
+        working_dir: &'a str,
+        env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+        Box::pin(async move {
+            let fallback_paths = if cfg!(windows) {
+                manifest.fallback_search_paths.windows.clone()
+            } else {
+                manifest.fallback_search_paths.unix.clone()
+            };
+            let mut merged_env = manifest.launch.env_templates.clone();
+            for (k, v) in env_overrides {
+                merged_env.insert(k.clone(), v.clone());
+            }
+            let config = SpawnConfig {
+                command: manifest.launch.command.clone(),
+                args: manifest.launch.args.clone(),
+                working_dir: (!working_dir.trim().is_empty()).then(|| PathBuf::from(working_dir)),
+                env: merged_env,
+                fallback_search_paths: fallback_paths,
+            };
+            let mut child = ManagedChild::spawn(&config)?;
+            let stdin = child
+                .take_stdin()
+                .ok_or_else(|| AcpdError::Transport("child stdin unavailable".to_string()))?;
+            let stdout = child
+                .take_stdout()
+                .ok_or_else(|| AcpdError::Transport("child stdout unavailable".to_string()))?;
+            let stderr_rx = if let Some(stderr) = child.take_stderr() {
+                let provider_id = manifest.id.clone();
+                let (tx, rx) = mpsc::channel::<String>(256);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, BufReader};
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end().to_string();
+                        debug!(provider = %provider_id, stderr = %trimmed, "agent stderr");
+                        let _ = tx.try_send(trimmed);
+                        line.clear();
+                    }
+                });
+                Some(rx)
+            } else {
+                None
+            };
+            let (peer, events) = JsonRpcPeer::spawn(stdout, stdin);
+            Ok(ConnectedTransport {
+                peer,
+                events,
+                child: Some(child),
+                stderr: stderr_rx,
+            })
+        })
+    }
+}
+
+/// Configuration for creating a stateless-disk [`AcpdEngine`].
+#[derive(Clone)]
+pub struct EngineConfig {
+    pub node_id: String,
+    pub node_name: String,
+    pub node_kind: NodeKind,
+    pub providers_dir: Option<PathBuf>,
+    pub manifests: Vec<ProviderManifest>,
+    pub coalesce_window_ms: u32,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            node_id: "acpd-local".to_string(),
+            node_name: "Polyglot ACP Daemon".to_string(),
+            node_kind: NodeKind::AcpdDaemon,
+            providers_dir: None,
+            manifests: Vec::new(),
+            coalesce_window_ms: DEFAULT_DELTA_COALESCE_WINDOW_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct QueuedPrompt {
+    pub(super) id: String,
+    pub(super) prompt: String,
+    pub(super) blocks: Vec<ContentBlock>,
+    pub(super) attachments: Vec<PromptAttachmentSummary>,
+    pub(super) invoked_skill_label: Option<String>,
+    pub(super) compat_notice: Option<String>,
+    pub(super) workflow_mode_name: Option<String>,
+    pub(super) sender_device_name: Option<String>,
+    pub(super) source_session_id: Option<String>,
+    pub(super) source_session_title: Option<String>,
+    pub(super) delegation_depth: Option<u32>,
+    pub(super) delegation_chain: Vec<String>,
+    pub(super) created_at: String,
+}
+
+impl QueuedPrompt {
+    pub(super) fn to_record(&self) -> QueuedPromptRecord {
+        QueuedPromptRecord {
+            id: self.id.clone(),
+            text: self.prompt.clone(),
+            blocks: self.blocks.clone(),
+            attachments: self.attachments.clone(),
+            workflow_mode_name: self.workflow_mode_name.clone(),
+            sender_device_name: self.sender_device_name.clone(),
+            source_session_id: self.source_session_id.clone(),
+            source_session_title: self.source_session_title.clone(),
+            delegation_depth: self.delegation_depth,
+            delegation_chain: self.delegation_chain.clone(),
+            created_at: Some(self.created_at.clone()),
+        }
+    }
+
+    pub(super) fn from_record(rec: QueuedPromptRecord) -> Self {
+        Self {
+            id: rec.id,
+            prompt: rec.text,
+            blocks: rec.blocks,
+            attachments: rec.attachments,
+            invoked_skill_label: None,
+            compat_notice: None,
+            workflow_mode_name: rec.workflow_mode_name,
+            sender_device_name: rec.sender_device_name,
+            source_session_id: rec.source_session_id,
+            source_session_title: rec.source_session_title,
+            delegation_depth: rec.delegation_depth,
+            delegation_chain: rec.delegation_chain,
+            created_at: rec.created_at.unwrap_or_else(now_rfc3339),
+        }
+    }
+}
+
+pub(super) enum ApprovalResponderKind {
+    Permission,
+    Elicitation,
+    GrokAskUser { question_keys: Vec<String> },
+}
+
+pub(super) struct PendingApprovalEntry {
+    pub(super) event: ApprovalRequestedEvent,
+    pub(super) responder: RequestResponder,
+    pub(super) kind: ApprovalResponderKind,
+}
+
+pub(super) struct LiveAgentHandle {
+    pub(super) client: AcpClient,
+    #[allow(dead_code)]
+    pub(super) init_result: InitializeResult,
+    pub(super) child: Option<ManagedChild>,
+}
+
+pub(super) struct ManagedSession {
+    pub(super) state: SessionState,
+    pub(super) live: Option<LiveAgentHandle>,
+    pub(super) coalescer: DeltaCoalescer,
+    pub(super) delta_ring: DeltaRingBuffer,
+    pub(super) idempotency: IdempotencyWindow,
+    pub(super) provider_affinities: BTreeMap<String, ProviderAffinityRecord>,
+    pub(super) mcp_servers: Vec<Value>,
+    pub(super) system_prompt: Option<Value>,
+    pub(super) env_overrides: BTreeMap<String, String>,
+    pub(super) bypass_permissions: bool,
+    pub(super) preferred_model_id: Option<String>,
+    pub(super) preferred_thought_level: Option<String>,
+    pub(super) preferred_mode_id: Option<String>,
+    pub(super) queued_prompts: VecDeque<QueuedPrompt>,
+    pub(super) is_queue_paused: bool,
+    pub(super) queue_pause_reason: Option<String>,
+    pub(super) pending_handoff_context: Option<String>,
+    pub(super) hydrated_fallback_summary: Option<String>,
+    pub(super) replaying_load: bool,
+    pub(super) subscribers: u32,
+}
+
+impl ManagedSession {
+    pub(super) fn new(
+        state: SessionState,
+        coalesce_window_ms: u32,
+        mcp_servers: Vec<Value>,
+        system_prompt: Option<Value>,
+        env_overrides: BTreeMap<String, String>,
+        bypass_permissions: bool,
+    ) -> Self {
+        Self {
+            state,
+            live: None,
+            coalescer: DeltaCoalescer::new(coalesce_window_ms),
+            delta_ring: DeltaRingBuffer::default(),
+            idempotency: IdempotencyWindow::default(),
+            provider_affinities: BTreeMap::new(),
+            mcp_servers,
+            system_prompt,
+            env_overrides,
+            bypass_permissions,
+            preferred_model_id: None,
+            preferred_thought_level: None,
+            preferred_mode_id: None,
+            queued_prompts: VecDeque::new(),
+            is_queue_paused: false,
+            queue_pause_reason: None,
+            pending_handoff_context: None,
+            hydrated_fallback_summary: None,
+            replaying_load: false,
+            subscribers: 0,
+        }
+    }
+
+    pub(super) fn queue_records(&self) -> Vec<QueuedPromptRecord> {
+        self.queued_prompts
+            .iter()
+            .map(QueuedPrompt::to_record)
+            .collect()
+    }
+
+    pub(super) fn queue_replace_op(&self) -> TranscriptDeltaOp {
+        TranscriptDeltaOp::QueueReplace {
+            queued_prompts: self.queue_records(),
+            is_paused: self.is_queue_paused,
+            pause_reason: self.queue_pause_reason.clone(),
+        }
+    }
+
+    pub(super) fn affinities_replace_op(&self) -> TranscriptDeltaOp {
+        TranscriptDeltaOp::AffinitiesReplace {
+            provider_affinities: self.provider_affinities.clone(),
+            acp_session_id: self.state.acp_session_id.clone(),
+        }
+    }
+}
+
+pub(super) struct EngineInner {
+    pub(super) config: EngineConfig,
+    pub(super) started_at: Instant,
+    pub(super) manifests: Mutex<Vec<ProviderManifest>>,
+    pub(super) agents: Mutex<Vec<AgentDescriptor>>,
+    pub(super) agents_dirty: AtomicBool,
+    pub(super) transport_factory: Arc<dyn AgentTransportFactory>,
+    pub(super) outbound_tx: broadcast::Sender<Envelope>,
+    pub(super) projects: Mutex<Vec<ProjectRecord>>,
+    pub(super) sessions: Mutex<HashMap<String, ManagedSession>>,
+    pub(super) approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    pub(super) auth_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    pub(super) flush_notify: Arc<Notify>,
+    pub(super) flush_pending: AtomicBool,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.flush_notify.notify_one();
+    }
+}
+
+/// Unified stateless-disk Rust ACP Engine speaking Polyglot Node/Hub Protocol v1.
+#[derive(Clone)]
+pub struct AcpdEngine {
+    pub(super) inner: Arc<EngineInner>,
+}
+
+impl AcpdEngine {
+    /// Initializes an [`AcpdEngine`] with the production process transport factory.
+    pub async fn new(config: EngineConfig) -> Result<Self> {
+        Self::with_transport_factory(config, Arc::new(ProcessTransportFactory)).await
+    }
+
+    /// Initializes an [`AcpdEngine`] with a custom [`AgentTransportFactory`].
+    pub async fn with_transport_factory(
+        config: EngineConfig,
+        transport_factory: Arc<dyn AgentTransportFactory>,
+    ) -> Result<Self> {
+        let manifests = if !config.manifests.is_empty() {
+            config.manifests.clone()
+        } else if let Some(dir) = &config.providers_dir {
+            load_providers_from_dir(dir)?
+        } else {
+            Vec::new()
+        };
+
+        let agents = inventory::probe_agents(&manifests);
+        let (outbound_tx, _) = broadcast::channel(4096);
+        let flush_notify = Arc::new(Notify::new());
+        let engine = Self {
+            inner: Arc::new(EngineInner {
+                config,
+                started_at: Instant::now(),
+                manifests: Mutex::new(manifests),
+                agents: Mutex::new(agents),
+                agents_dirty: AtomicBool::new(false),
+                transport_factory,
+                outbound_tx,
+                projects: Mutex::new(Vec::new()),
+                sessions: Mutex::new(HashMap::new()),
+                approvals: Mutex::new(HashMap::new()),
+                auth_cancels: Mutex::new(HashMap::new()),
+                flush_notify: Arc::clone(&flush_notify),
+                flush_pending: AtomicBool::new(false),
+            }),
+        };
+
+        // Event-driven coalescer flusher: parks with 0 Hz wakeups while idle,
+        // wakes immediately when deltas buffer, and drains at `window_ms` until quiet.
+        let weak_inner = Arc::downgrade(&engine.inner);
+        let window = Duration::from_millis(engine.inner.config.coalesce_window_ms.max(4) as u64);
+        tokio::spawn(async move {
+            loop {
+                {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        break;
+                    };
+                    if !inner.flush_pending.swap(false, Ordering::AcqRel) {
+                        drop(inner);
+                        flush_notify.notified().await;
+                        let Some(inner) = weak_inner.upgrade() else {
+                            break;
+                        };
+                        inner.flush_pending.store(false, Ordering::Release);
+                    }
+                }
+                loop {
+                    tokio::time::sleep(window).await;
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let flusher = AcpdEngine {
+                        inner: Arc::clone(&inner),
+                    };
+                    let any_remaining = flusher.flush_due_deltas().await;
+                    if !any_remaining && !inner.flush_pending.swap(false, Ordering::AcqRel) {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(engine)
+    }
+
+    /// Subscribes to outbound Node/Hub Protocol v1 [`Envelope`] events emitted by this engine.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Envelope> {
+        self.inner.outbound_tx.subscribe()
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.inner.config.node_id
+    }
+
+    pub async fn manifests_snapshot(&self) -> Vec<ProviderManifest> {
+        self.inner.manifests.lock().await.clone()
+    }
+
+    /// Handles an incoming Polyglot Node/Hub Protocol v1 [`Envelope`] and emits any correlated
+    /// replies, snapshots, deltas, or inventory broadcasts to subscribers.
+    pub async fn handle_envelope(&self, env: Envelope) {
+        let corr_id = env
+            .correlation_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| env.id.clone());
+
+        let command = match InboundCommand::parse(&env.message_type, env.payload) {
+            Ok(cmd) => cmd,
+            Err(InboundParseError::Ignored) => return,
+            Err(InboundParseError::InvalidPayload(err)) => {
+                self.emit_error(corr_id, "invalid_payload", err.to_string());
+                return;
+            }
+            Err(InboundParseError::UnsupportedInHeadlessAcpd(msg_type)) => {
+                self.emit_error(
+                    corr_id,
+                    "unsupported_in_headless_acpd",
+                    format!("headless acpd does not implement desktop host RPC \"{msg_type}\""),
+                );
+                return;
+            }
+            Err(InboundParseError::UnsupportedType(other)) => {
+                self.emit_error(
+                    corr_id,
+                    "unsupported_type",
+                    format!("acpd does not handle message type \"{other}\""),
+                );
+                return;
+            }
+        };
+
+        match command {
+            InboundCommand::ProjectsList => self.handle_projects_list(corr_id).await,
+            InboundCommand::ProjectsAdd(req) => self.handle_projects_add(corr_id, req).await,
+            InboundCommand::ProjectsUpdate(req) => self.handle_projects_update(corr_id, req).await,
+            InboundCommand::ProjectsRemove(req) => self.handle_projects_remove(corr_id, req).await,
+            InboundCommand::SessionList => self.handle_session_list(corr_id).await,
+            InboundCommand::SessionCreate(req) => self.handle_session_create(corr_id, req).await,
+            InboundCommand::SessionHydrate(req) => self.handle_session_hydrate(corr_id, req).await,
+            InboundCommand::SessionUpdate(req) => self.handle_session_update(corr_id, req).await,
+            InboundCommand::SessionDelete(req) => self.handle_session_delete(corr_id, req).await,
+            InboundCommand::SessionDisconnect(req) => {
+                self.handle_session_disconnect(corr_id, req).await
+            }
+            InboundCommand::SessionFork(req) => self.handle_session_fork(corr_id, req).await,
+            InboundCommand::SessionSwitchProvider(req) => {
+                self.handle_session_switch_provider(corr_id, req).await
+            }
+            InboundCommand::SessionGoalControl(req) => {
+                self.handle_session_goal_control(corr_id, req).await
+            }
+            InboundCommand::SessionEntryAppend(req) => {
+                self.handle_session_entry_append(corr_id, req).await
+            }
+            InboundCommand::SessionDiffsRead(req) => {
+                self.handle_session_diffs_read(corr_id, req).await
+            }
+            InboundCommand::SessionSubscribe(req) => {
+                self.handle_session_subscribe(corr_id, req).await
+            }
+            InboundCommand::SessionUnsubscribe(req) => self.handle_session_unsubscribe(req).await,
+            InboundCommand::SessionConfigSet(req) => {
+                self.handle_session_config_set(corr_id, req).await
+            }
+            InboundCommand::SessionSearch(req) => {
+                self.handle_session_search_in_memory(corr_id, req).await
+            }
+            InboundCommand::PromptSend(req) => self.handle_prompt_send(corr_id, req).await,
+            InboundCommand::PromptCancel(req) => self.handle_prompt_cancel(corr_id, req).await,
+            InboundCommand::PromptQueueControl(req) => {
+                self.handle_prompt_queue_control(corr_id, req).await
+            }
+            InboundCommand::ApprovalDecide(req) => self.handle_approval_decide(corr_id, req).await,
+            InboundCommand::SendToSession(req) => self.handle_send_to_session(corr_id, req).await,
+            InboundCommand::ProvidersUpsert(req) => self.handle_provider_upsert(corr_id, req).await,
+            InboundCommand::ProvidersRemove(req) => self.handle_provider_remove(corr_id, req).await,
+            InboundCommand::ProviderProbe(req) => {
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    engine.handle_provider_probe(corr_id, req).await;
+                });
+            }
+            InboundCommand::ProviderAuth(req) => {
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    engine.handle_provider_auth(corr_id, req).await;
+                });
+            }
+            InboundCommand::ProviderAuthCancel(req) => {
+                self.handle_provider_auth_cancel(corr_id, req).await
+            }
+            InboundCommand::ProviderLogout(req) => {
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    engine.handle_provider_logout(corr_id, req).await;
+                });
+            }
+            InboundCommand::ProviderQuery(req) => {
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    engine.handle_provider_query(corr_id, req).await;
+                });
+            }
+        }
+    }
+    /// Cleanly terminates all running child agent subprocesses.
+    pub async fn shutdown(&self) {
+        let mut sessions = self.inner.sessions.lock().await;
+        for sess in sessions.values_mut() {
+            if let Some(mut live) = sess.live.take() {
+                live.client.close().await;
+                if let Some(mut child) = live.child.take() {
+                    child.kill_tree().await;
+                }
+            }
+        }
+    }
+
+    pub(super) fn push_ops_and_maybe_flush(
+        &self,
+        sess: &mut ManagedSession,
+        ops: Vec<TranscriptDeltaOp>,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut should_flush = false;
+        for op in ops {
+            if sess.coalescer.push(op) {
+                should_flush = true;
+            }
+        }
+        if should_flush {
+            let sid = sess.state.header.id.clone();
+            let seq = sess.state.next_seq();
+            if let Some(batch) = sess.coalescer.flush(&sid, seq) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
+        } else if !sess.coalescer.is_empty() {
+            self.inner.flush_pending.store(true, Ordering::Release);
+            self.inner.flush_notify.notify_one();
+        }
+    }
+
+    async fn flush_due_deltas(&self) -> bool {
+        let now = Instant::now();
+        let mut map = self.inner.sessions.lock().await;
+        let mut any_remaining = false;
+        for (sid, sess) in map.iter_mut() {
+            if sess.coalescer.should_flush(now) {
+                let seq = sess.state.next_seq();
+                if let Some(batch) = sess.coalescer.flush(sid, seq) {
+                    sess.delta_ring.push(batch.clone());
+                    self.emit_delta(batch);
+                }
+            } else if !sess.coalescer.is_empty() {
+                any_remaining = true;
+            }
+        }
+        any_remaining
+    }
+
+    pub(super) fn emit_delta(&self, delta: crate::hub::SessionDelta) {
+        let mut env = Envelope::new(
+            new_msg_id(),
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(delta).unwrap_or_else(|_| json!({})),
+        );
+        env.node_id = Some(self.inner.config.node_id.clone());
+        self.emit(env);
+    }
+
+    pub(super) fn emit_ack(
+        &self,
+        correlation_id: String,
+        detail: Option<String>,
+        session: Option<SessionHeader>,
+    ) {
+        self.emit_ack_extra(correlation_id, detail, session, BTreeMap::new());
+    }
+
+    pub(super) fn emit_ack_extra(
+        &self,
+        correlation_id: String,
+        detail: Option<String>,
+        session: Option<SessionHeader>,
+        extra: BTreeMap<String, Value>,
+    ) {
+        let payload = AckPayload {
+            ok: true,
+            detail,
+            session,
+            extra,
+        };
+        let mut env = Envelope::new(
+            new_msg_id(),
+            "ack",
+            now_rfc3339(),
+            serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+        );
+        env.node_id = Some(self.inner.config.node_id.clone());
+        env.correlation_id = Some(correlation_id);
+        self.emit(env);
+    }
+
+    pub(super) fn emit_error(&self, correlation_id: String, code: &str, message: String) {
+        let payload = ErrorPayload {
+            code: code.to_string(),
+            message,
+            retryable: false,
+            details: None,
+        };
+        let mut env = Envelope::new(
+            new_msg_id(),
+            "error",
+            now_rfc3339(),
+            serde_json::to_value(payload).unwrap_or_else(|_| json!({})),
+        );
+        env.node_id = Some(self.inner.config.node_id.clone());
+        env.correlation_id = Some(correlation_id);
+        self.emit(env);
+    }
+
+    pub(super) fn emit(&self, env: Envelope) {
+        let _ = self.inner.outbound_tx.send(env);
+    }
+
+    pub(super) async fn find_manifest(&self, agent_id: &str) -> Option<ProviderManifest> {
+        self.inner
+            .manifests
+            .lock()
+            .await
+            .iter()
+            .find(|m| m.id == agent_id)
+            .cloned()
+    }
+
+    pub(super) fn emit_typed<T: Serialize>(
+        &self,
+        message_type: &str,
+        correlation_id: Option<String>,
+        payload: &T,
+    ) {
+        let mut env = Envelope::from_typed(new_msg_id(), message_type, now_rfc3339(), payload)
+            .unwrap_or_else(|_| {
+                Envelope::new(new_msg_id(), message_type, now_rfc3339(), json!({}))
+            });
+        env.node_id = Some(self.inner.config.node_id.clone());
+        env.correlation_id = correlation_id;
+        self.emit(env);
+    }
+}
+
+pub(super) fn current_platform() -> PlatformKind {
+    if cfg!(target_os = "windows") {
+        PlatformKind::Windows
+    } else if cfg!(target_os = "macos") {
+        PlatformKind::Macos
+    } else {
+        PlatformKind::Linux
+    }
+}
+
+pub(super) fn new_msg_id() -> String {
+    format!("msg_{}", Uuid::new_v4().simple())
+}
