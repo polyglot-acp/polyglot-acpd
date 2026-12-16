@@ -1646,4 +1646,94 @@ mod tests {
         );
         assert_eq!(state.header.current_model_label.as_deref(), Some("6.2 Sol"));
     }
+
+    #[test]
+    fn golden_conformance_grouped_config_options_fixture() {
+        let dir = fixtures_dir();
+        let raw = std::fs::read_to_string(dir.join("grouped_config_options.ndjson"))
+            .expect("grouped_config_options.ndjson");
+        let expected: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("grouped_config_options.expected.json"))
+                .expect("grouped_config_options.expected.json"),
+        )
+        .expect("valid expected JSON");
+
+        let frames: Vec<JsonRpcFrame> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid JSON-RPC frame"))
+            .collect();
+        assert_eq!(frames.len(), 3);
+
+        let sess_new: SessionNewResult =
+            serde_json::from_value(frames[1].result.clone().unwrap()).expect("session/new");
+        let now = "2026-12-16T00:00:00Z";
+        let mut state = SessionState::new(
+            "local-grouped-1",
+            None,
+            None,
+            "/workspace/demo",
+            "custom-grouped",
+            "Grouped Test",
+            now,
+        );
+        state.apply_session_new(&sess_new, now);
+
+        let exp_new = &expected["afterSessionNew"];
+        assert_eq!(
+            state.acp_session_id.as_deref(),
+            exp_new["acpSessionId"].as_str()
+        );
+        assert_eq!(
+            state.header.current_model_id.as_deref(),
+            exp_new["currentModelId"].as_str()
+        );
+        assert_eq!(
+            state.header.current_model_label.as_deref(),
+            exp_new["currentModelLabel"].as_str()
+        );
+        assert_eq!(
+            state.header.current_thought_level_label.as_deref(),
+            exp_new["currentThoughtLevel"].as_str()
+        );
+        let exp_opts = exp_new["configOptions"].as_array().unwrap();
+        assert_eq!(state.config_options.len(), exp_opts.len());
+        for (actual, exp) in state.config_options.iter().zip(exp_opts.iter()) {
+            assert_eq!(actual.id, exp["id"].as_str().unwrap());
+            let exp_choices = exp["options"].as_array().unwrap();
+            assert_eq!(actual.options.len(), exp_choices.len());
+            for (ac, ec) in actual.options.iter().zip(exp_choices.iter()) {
+                assert_eq!(ac.value, ec["value"].as_str().unwrap());
+                assert_eq!(ac.name, ec["name"].as_str().unwrap());
+                assert_eq!(ac.group.as_deref(), ec["group"].as_str());
+            }
+        }
+
+        let notif: SessionUpdateNotification =
+            serde_json::from_value(frames[2].params.clone().unwrap()).expect("notif");
+        let parsed = parse_session_update(&notif.update);
+        state.apply_update(&parsed, now);
+
+        let exp_upd = &expected["afterConfigUpdate"];
+        assert_eq!(
+            state.header.current_model_id.as_deref(),
+            exp_upd["currentModelId"].as_str()
+        );
+        assert_eq!(
+            state.header.current_model_label.as_deref(),
+            exp_upd["currentModelLabel"].as_str()
+        );
+        let model_opt = state
+            .config_options
+            .iter()
+            .find(|o| o.id == "model")
+            .expect("model config option");
+        let exp_model_choices = exp_upd["modelOptions"].as_array().unwrap();
+        assert_eq!(model_opt.options.len(), exp_model_choices.len());
+        for (ac, ec) in model_opt.options.iter().zip(exp_model_choices.iter()) {
+            assert_eq!(ac.value, ec["value"].as_str().unwrap());
+            assert_eq!(ac.name, ec["name"].as_str().unwrap());
+            assert_eq!(ac.group.as_deref(), ec["group"].as_str());
+        }
+    }
 }
