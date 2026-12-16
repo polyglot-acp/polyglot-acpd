@@ -187,7 +187,10 @@ impl AcpdEngine {
             title,
             req.created_at.as_deref().unwrap_or(&now),
         );
-        state.header.custom_title = req.custom_title;
+        state.header.custom_title = req
+            .custom_title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !crate::reducer::is_placeholder_title(t));
         state.header.pinned = req.pinned;
         state.header.is_cold_restored = true;
         state.header.parent_session_id = req.parent_session_id;
