@@ -767,7 +767,11 @@ impl AcpdEngine {
             )
         };
 
-        self.emit_ack(corr_id, Some("branch_turn_started".to_string()), Some(header));
+        self.emit_ack(
+            corr_id,
+            Some("branch_turn_started".to_string()),
+            Some(header),
+        );
 
         let engine = self.clone();
         let session_id = req.session_id;

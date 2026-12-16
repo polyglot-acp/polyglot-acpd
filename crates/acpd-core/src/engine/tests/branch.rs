@@ -942,8 +942,10 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
                             }
                             _ => {
                                 if let Some(rid) = id {
-                                    let reply = json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
-                                    let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let reply =
+                                        json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
                                     let _ = server_w.flush().await;
                                 }
                             }
@@ -1116,7 +1118,10 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
             && e.correlation_id.as_deref() == Some("land1")
     })
     .await;
-    let first_summary_id = land1.payload["summaryEntryId"].as_str().unwrap().to_string();
+    let first_summary_id = land1.payload["summaryEntryId"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     engine
         .handle_envelope(Envelope::new(
@@ -1210,7 +1215,10 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
         .unwrap();
     assert_eq!(agy_rec.title.as_deref(), Some("Caching winner"));
     assert!(agy_rec.pinned);
-    assert_eq!(agy_rec.tags, vec!["perf".to_string(), "adopted".to_string()]);
+    assert_eq!(
+        agy_rec.tags,
+        vec!["perf".to_string(), "adopted".to_string()]
+    );
     assert_eq!(agy_rec.status, SideBranchStatus::Landed);
 
     let codex_rec = sess

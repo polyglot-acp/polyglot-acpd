@@ -316,7 +316,11 @@ impl SessionState {
             .find(|b| b.branch_id == branch_id)?;
         if let Some(t) = title {
             let trimmed = t.trim().to_string();
-            branch.title = if trimmed.is_empty() { None } else { Some(trimmed) };
+            branch.title = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
         }
         if let Some(p) = pinned {
             branch.pinned = p;
