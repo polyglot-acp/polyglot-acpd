@@ -354,6 +354,8 @@ pub enum TranscriptEntry {
         detached_at_epoch: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_of_branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        landed_by: Option<super::BranchLandedBy>,
     },
     ToolCall {
         id: String,

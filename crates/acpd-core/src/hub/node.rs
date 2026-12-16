@@ -420,6 +420,8 @@ pub struct ApprovalRequestedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
     pub kind: ApprovalKind,
     pub received_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

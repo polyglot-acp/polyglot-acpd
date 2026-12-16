@@ -63,6 +63,7 @@ impl AcpdEngine {
                             | SessionStatus::NeedsPermission
                     ) {
                         disconnect_live = sess.live.take();
+                        sess.live_synced_up_to_entry_id = None;
                         sess.state.header.is_connected = false;
                     }
                 }
@@ -914,14 +915,26 @@ impl AcpdEngine {
                             }
                             if let Some(aid) = sess.state.acp_session_id.clone() {
                                 let agent_id = sess.state.header.agent_id.clone();
-                                let entry_count = sess.state.entries.len() as u64;
+                                let entry_count =
+                                    sess.state
+                                        .entries
+                                        .iter()
+                                        .filter(|e| {
+                                            !crate::reducer::entry_is_detached(e)
+                                                && crate::reducer::entry_branch_id(e).is_none()
+                                        })
+                                        .count() as u64;
                                 let last_entry_id = sess
                                     .state
                                     .entries
                                     .iter()
                                     .rev()
-                                    .find(|e| !crate::reducer::entry_is_detached(e))
+                                    .find(|e| {
+                                        !crate::reducer::entry_is_detached(e)
+                                            && crate::reducer::entry_branch_id(e).is_none()
+                                    })
                                     .map(|e| crate::reducer::entry_id_of(e).to_string());
+                                sess.live_synced_up_to_entry_id = last_entry_id.clone();
                                 sess.provider_affinities.insert(
                                     agent_id,
                                     ProviderAffinityRecord {

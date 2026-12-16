@@ -1250,3 +1250,1788 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
         "branch-scoped handoff should include target branch entries: {codex_handoff}"
     );
 }
+
+#[test]
+fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist() {
+    use crate::engine::branch::{
+        append_branch_scope_to_url, build_branch_context_directive, decide_side_branch_permission,
+        prepare_side_branch_mcp_servers,
+    };
+    use crate::hub::BranchReturnPolicy;
+
+    assert_eq!(
+        append_branch_scope_to_url("http://127.0.0.1:4200/mcp/sessions/s1?token=abc", "br_1"),
+        "http://127.0.0.1:4200/mcp/sessions/s1/branches/br_1?token=abc"
+    );
+    assert_eq!(
+        append_branch_scope_to_url("http://127.0.0.1:4200/mcp/sessions/s1/", "br_1"),
+        "http://127.0.0.1:4200/mcp/sessions/s1/branches/br_1"
+    );
+    // Idempotent when already branch-scoped
+    assert_eq!(
+        append_branch_scope_to_url(
+            "http://127.0.0.1:4200/mcp/sessions/s1/branches/br_1",
+            "br_1"
+        ),
+        "http://127.0.0.1:4200/mcp/sessions/s1/branches/br_1"
+    );
+
+    let servers = vec![
+        json!({ "name": "polyglot_plan", "type": "http", "url": "http://127.0.0.1:4100/plan/s1" }),
+        json!({ "name": "polyglot_browser", "type": "http", "url": "http://127.0.0.1:4101/mcp" }),
+        json!({ "name": "polyglot_computer_use", "type": "http", "url": "http://127.0.0.1:4102/mcp" }),
+        json!({ "name": "acme_docs", "type": "http", "url": "https://api.example.com/mcp" }),
+        json!({ "name": "polyglot_app", "type": "http", "url": "http://127.0.0.1:4200/mcp/sessions/s1?k=v" }),
+    ];
+
+    // Read-only branch with HTTP MCP allowed: third-party `/mcp` stays untouched while `polyglot_app` is rewritten.
+    let ro_allowed = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_1", true, true);
+    assert_eq!(ro_allowed.len(), 2);
+    assert_eq!(ro_allowed[0]["name"], "acme_docs");
+    assert_eq!(ro_allowed[0]["url"], "https://api.example.com/mcp");
+    assert_eq!(ro_allowed[1]["name"], "polyglot_app");
+    assert_eq!(
+        ro_allowed[1]["url"],
+        "http://127.0.0.1:4200/mcp/sessions/s1/branches/br_ro_1?k=v"
+    );
+
+    // Provider without HTTP MCP capability: HTTP servers are filtered cleanly.
+    let no_http = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_2", true, false);
+    assert!(no_http.is_empty());
+
+    // Worktree writable branch: still strips `polyglot_plan`, keeps `polyglot_browser`, `polyglot_computer_use`, `acme_docs`, and rewritten `polyglot_app`.
+    let rw_allowed = prepare_side_branch_mcp_servers(servers, "br_wt_1", false, true);
+    assert_eq!(rw_allowed.len(), 4);
+    assert!(!rw_allowed.iter().any(|s| s["name"] == "polyglot_plan"));
+    assert_eq!(
+        rw_allowed
+            .iter()
+            .find(|s| s["name"] == "acme_docs")
+            .unwrap()["url"],
+        "https://api.example.com/mcp"
+    );
+
+    // Permission allowlist: `polyglot_branch_return` & `polyglot_branch_peek` allowed in read-only
+    // even when ACP provider reports `kind: "other"` or empty `kind`.
+    let make_perm = |title: &str, tool_name: &str, kind: &str| {
+        Some(json!({
+            "sessionId": "acp-1",
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "title": title,
+                "toolName": tool_name,
+                "kind": kind,
+                "status": "pending"
+            },
+            "options": [
+                { "optionId": "allow_once", "name": "Allow", "kind": "allow_once" }
+            ]
+        }))
+    };
+
+    let ret_ok = decide_side_branch_permission(
+        make_perm(
+            "Return branch",
+            "mcp__polyglot_app__polyglot_branch_return",
+            "other",
+        ),
+        true,
+    );
+    assert_eq!(ret_ok["outcome"]["outcome"], "selected");
+
+    let peek_ok = decide_side_branch_permission(
+        make_perm(
+            "Call polyglot_branch_peek",
+            "polyglot_app__polyglot_branch_peek",
+            "",
+        ),
+        true,
+    );
+    assert_eq!(peek_ok["outcome"]["outcome"], "selected");
+
+    let fanout_blocked = decide_side_branch_permission(
+        make_perm("Fanout", "polyglot_app__polyglot_branch_fanout", "read"),
+        false,
+    );
+    assert_eq!(fanout_blocked["outcome"]["outcome"], "cancelled");
+
+    let plan_blocked = decide_side_branch_permission(
+        make_perm("Update plan", "polyglot_plan__update_plan", "read"),
+        false,
+    );
+    assert_eq!(plan_blocked["outcome"]["outcome"], "cancelled");
+
+    let send_blocked_ro =
+        decide_side_branch_permission(make_perm("Send", "polyglot_send_to_session", "other"), true);
+    assert_eq!(send_blocked_ro["outcome"]["outcome"], "cancelled");
+
+    let edit_blocked_ro =
+        decide_side_branch_permission(make_perm("Edit file", "edit_file", "edit"), true);
+    assert_eq!(edit_blocked_ro["outcome"]["outcome"], "cancelled");
+
+    let directive = build_branch_context_directive(
+        "sess-1",
+        "br_agy_001",
+        BranchReturnPolicy::AgentDecided,
+        true,
+    );
+    assert!(directive.contains("branch_id=\"br_agy_001\""));
+    assert!(directive.contains("return_policy=\"agent_decided\""));
+    assert!(directive.contains("polyglot_branch_return"));
+}
+
+#[test]
+fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and_truncation() {
+    use crate::acp::{
+        ParsedSessionUpdate, SessionPromptResult, StopReason, TokenUsage, ToolCallStatus,
+    };
+    use crate::hub::{BranchLandedBy, SideBranchStatus};
+    use crate::reducer::{
+        entry_branch_id, entry_id_of, entry_is_detached, BranchLandError, SessionState,
+        DEFAULT_BRANCH_INLINE_MAX_CHARS,
+    };
+
+    assert_eq!(DEFAULT_BRANCH_INLINE_MAX_CHARS, 2_000);
+
+    let mut st = SessionState::new(
+        "sess-iso",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Isolation Test",
+        "2026-12-16T00:00:00Z",
+    );
+    let _ = st.apply_user_prompt(
+        "Hello mainline",
+        "2026-12-16T00:00:01Z",
+        false,
+        None,
+        None,
+        None,
+    );
+    let _ = st.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Main part 1 ".to_string(),
+            message_id: None,
+            phase: None,
+        },
+        "2026-12-16T00:00:02Z",
+    );
+
+    // Start a concurrent side branch while mainline is streaming.
+    let anchor_id = entry_id_of(&st.entries[0]).to_string();
+    st.create_side_branch(
+        "br_a".to_string(),
+        anchor_id.clone(),
+        "deepseek".to_string(),
+        None,
+        None,
+        "2026-12-16T00:00:02Z",
+    );
+    let _ = st.apply_branch_thought_chunk(
+        "br_a",
+        "deepseek",
+        "Thinking on branch",
+        "2026-12-16T00:00:03Z",
+    );
+    let _ = st.apply_branch_tool_call(
+        "br_a",
+        "deepseek",
+        "tc-shared-1",
+        "Branch Tool",
+        &Some("read".to_string()),
+        ToolCallStatus::InProgress,
+        &[],
+        &[],
+        &None,
+        &None,
+        "2026-12-16T00:00:03Z",
+    );
+    let _ =
+        st.apply_branch_message_chunk("br_a", "deepseek", "Branch reply A", "2026-12-16T00:00:03Z");
+
+    // Mainline continues streaming AFTER side-branch entries were appended at the end of `entries`.
+    let _ = st.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Main part 2".to_string(),
+            message_id: None,
+            phase: None,
+        },
+        "2026-12-16T00:00:04Z",
+    );
+    // Mainline turn settles -> MUST NOT finalize side-branch streaming entries or stamp usage onto them!
+    let _ = st.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(20),
+                total_tokens: Some(30),
+                thought_tokens: None,
+                cached_read_tokens: None,
+                cached_write_tokens: None,
+            }),
+            meta: None,
+        },
+        "2026-12-16T00:00:05Z",
+        Some(1234),
+    );
+
+    // Mainline entry received both chunks + usage; branch entries remain open & streaming!
+    let main_msg = st
+        .entries
+        .iter()
+        .find(|e| {
+            matches!(
+                e,
+                TranscriptEntry::AssistantMessage {
+                    branch_id: None,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    match main_msg {
+        TranscriptEntry::AssistantMessage {
+            text,
+            is_streaming,
+            turn_duration_ms,
+            ..
+        } => {
+            assert_eq!(text, "Main part 1 Main part 2");
+            assert!(!is_streaming);
+            assert_eq!(*turn_duration_ms, Some(1234));
+        }
+        _ => unreachable!(),
+    }
+    let br_msg = st
+        .entries
+        .iter()
+        .find(|e| matches!(e, TranscriptEntry::AssistantMessage { branch_id: Some(b), .. } if b == "br_a"))
+        .unwrap();
+    match br_msg {
+        TranscriptEntry::AssistantMessage {
+            text,
+            is_streaming,
+            turn_usage,
+            ..
+        } => {
+            assert_eq!(text, "Branch reply A");
+            assert!(
+                *is_streaming,
+                "mainline settle must NOT freeze live side branch"
+            );
+            assert!(turn_usage.is_none());
+        }
+        _ => unreachable!(),
+    }
+    let br_tool = st
+        .entries
+        .iter()
+        .find(|e| matches!(e, TranscriptEntry::ToolCall { branch_id: Some(b), .. } if b == "br_a"))
+        .unwrap();
+    match br_tool {
+        TranscriptEntry::ToolCall { status, .. } => {
+            assert_eq!(*status, ToolCallStatus::InProgress);
+        }
+        _ => unreachable!(),
+    }
+    // Header entry_count counts ONLY active mainline entries (2: user + assistant).
+    assert_eq!(st.header.entry_count, 2);
+
+    // Empty branch without explicit summaryText must be rejected.
+    st.create_side_branch(
+        "br_empty".to_string(),
+        anchor_id.clone(),
+        "codex".to_string(),
+        None,
+        None,
+        "2026-12-16T00:00:05Z",
+    );
+    assert_eq!(
+        st.try_land_side_branch(
+            "br_empty",
+            None,
+            None,
+            false,
+            None,
+            None,
+            "2026-12-16T00:00:06Z"
+        ),
+        Err(BranchLandError::EmptyBranch("br_empty".to_string()))
+    );
+
+    // Multi-turn short branch must NOT append spurious "…".
+    let _ = st.finalize_branch_streaming("br_a", "2026-12-16T00:00:06Z");
+    let _ = st.apply_branch_user_prompt("br_a", "Follow up".to_string(), "2026-12-16T00:00:07Z");
+    let _ = st.apply_branch_message_chunk(
+        "br_a",
+        "deepseek",
+        "Short turn 2 reply",
+        "2026-12-16T00:00:08Z",
+    );
+    let _ = st.finalize_branch_streaming("br_a", "2026-12-16T00:00:08Z");
+
+    st.create_side_branch(
+        "br_b".to_string(),
+        anchor_id.clone(),
+        "agy".to_string(),
+        None,
+        None,
+        "2026-12-16T00:00:08Z",
+    );
+    let _ = st.apply_branch_message_chunk("br_b", "agy", "Branch B reply", "2026-12-16T00:00:09Z");
+    let _ = st.finalize_branch_streaming("br_b", "2026-12-16T00:00:09Z");
+
+    st.create_side_branch(
+        "br_c".to_string(),
+        anchor_id.clone(),
+        "codex".to_string(),
+        None,
+        None,
+        "2026-12-16T00:00:09Z",
+    );
+    let _ =
+        st.apply_branch_message_chunk("br_c", "codex", "Branch C winner", "2026-12-16T00:00:10Z");
+    let _ = st.finalize_branch_streaming("br_c", "2026-12-16T00:00:10Z");
+
+    // Batch-land br_a and br_b together in order.
+    let batch = st
+        .try_land_side_branches_batch(
+            &["br_a".to_string(), "br_b".to_string()],
+            &BTreeMap::new(),
+            None,
+            false,
+            Some(BranchLandedBy::User),
+            "2026-12-16T00:00:11Z",
+        )
+        .expect("batch land");
+    assert_eq!(batch.items.len(), 2);
+    assert_eq!(batch.items[0].branch_id, "br_a");
+    assert_eq!(batch.items[1].branch_id, "br_b");
+    assert!(!batch.mutated_existing_mainline);
+    // Verify br_a landed text has NO spurious "…"
+    let landed_a = st
+        .entries
+        .iter()
+        .find(|e| entry_id_of(e) == batch.items[0].summary_entry_id)
+        .unwrap();
+    match landed_a {
+        TranscriptEntry::AssistantMessage {
+            text, landed_by, ..
+        } => {
+            assert_eq!(text, "Short turn 2 reply");
+            assert_eq!(*landed_by, Some(BranchLandedBy::User));
+        }
+        _ => unreachable!(),
+    }
+
+    // Now switch_adopted to br_c when BOTH br_a and br_b are already landed!
+    // Must overwrite one entry, detach the OTHER sibling summary entry (ZERO orphans), and bump epoch.
+    let sw = st
+        .try_land_side_branch(
+            "br_c",
+            None,
+            None,
+            true,
+            None,
+            Some(BranchLandedBy::User),
+            "2026-12-16T00:00:12Z",
+        )
+        .expect("switch adopted");
+    assert!(sw.mutated_existing_mainline);
+    assert_eq!(sw.mainline_epoch, 1);
+    assert_eq!(st.mainline_epoch, 1);
+
+    let active_main_landed: Vec<&TranscriptEntry> = st
+        .entries
+        .iter()
+        .filter(|e| {
+            !entry_is_detached(e)
+                && entry_branch_id(e).is_none()
+                && matches!(
+                    e,
+                    TranscriptEntry::AssistantMessage {
+                        summary_of_branch_id: Some(_),
+                        ..
+                    }
+                )
+        })
+        .collect();
+    assert_eq!(
+        active_main_landed.len(),
+        1,
+        "exactly one landed mainline summary must remain after multi-sibling switch_adopted"
+    );
+    match active_main_landed[0] {
+        TranscriptEntry::AssistantMessage {
+            summary_of_branch_id,
+            text,
+            ..
+        } => {
+            assert_eq!(summary_of_branch_id.as_deref(), Some("br_c"));
+            assert_eq!(text, "Branch C winner");
+        }
+        _ => unreachable!(),
+    }
+    for bid in ["br_a", "br_b"] {
+        let b = st
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == bid)
+            .unwrap();
+        assert_eq!(b.status, SideBranchStatus::Active);
+        assert!(b.summary_entry_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn p0_01_p0_02_p1_01_p1_02_p1_03_p1_04_p1_09_end_to_end_multi_branch_autonomous_and_handoff()
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct QaProbeFactory {
+        recorded_prompts: Arc<Mutex<Vec<(String, Value)>>>,
+        recorded_new_sessions: Arc<Mutex<Vec<(String, Value)>>>,
+        recorded_configs: Arc<Mutex<Vec<(String, String, String)>>>,
+        recorded_cancels: Arc<Mutex<Vec<String>>>,
+        recorded_disposals: Arc<Mutex<Vec<(String, String, String)>>>,
+        hold_turn_gate: Arc<tokio::sync::Notify>,
+        turn_started_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    impl AgentTransportFactory for QaProbeFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _workspace_path: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let pid = manifest.id.clone();
+            let prompts = self.recorded_prompts.clone();
+            let new_sessions = self.recorded_new_sessions.clone();
+            let configs = self.recorded_configs.clone();
+            let cancels = self.recorded_cancels.clone();
+            let disposals = self.recorded_disposals.clone();
+            let gate = self.hold_turn_gate.clone();
+            let started_tx = self.turn_started_tx.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    let sid = format!("acp-{pid}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let method = msg
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let id = msg.get("id").cloned();
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+
+                        match method.as_str() {
+                            "initialize" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentInfo": { "name": pid, "version": "1.0.0" },
+                                        "agentCapabilities": {
+                                            "mcpCapabilities": { "http": true },
+                                            "sessionCapabilities": {
+                                                "close": {},
+                                                "delete": {},
+                                                "systemPrompt": {}
+                                            }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/new" => {
+                                new_sessions.lock().await.push((pid.clone(), params));
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/set_config_option" => {
+                                let cid = params["configId"].as_str().unwrap_or("").to_string();
+                                let val = params["value"].as_str().unwrap_or("").to_string();
+                                configs.lock().await.push((pid.clone(), cid, val));
+                                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/cancel" => {
+                                cancels.lock().await.push(sid.clone());
+                            }
+                            "session/close" | "session/delete" => {
+                                let target_sid =
+                                    params["sessionId"].as_str().unwrap_or("").to_string();
+                                disposals.lock().await.push((
+                                    pid.clone(),
+                                    method.clone(),
+                                    target_sid,
+                                ));
+                                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/prompt" => {
+                                prompts.lock().await.push((pid.clone(), params.clone()));
+                                if pid == "failer" {
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32000, "message": "upstream failure" }
+                                    });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                    continue;
+                                }
+                                if pid == "slow_agent" {
+                                    // Emit a tool_call, an elicitation (must increment suppressedQuestionsCount),
+                                    // and an assistant chunk, then pause until gate notifies so test can call
+                                    // `land` mid-turn (verifying deferred disposal!) or `cancel`.
+                                    let tc = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": "tc-br-1",
+                                                "title": "polyglot_branch_peek",
+                                                "kind": "read",
+                                                "status": "completed"
+                                            }
+                                        }
+                                    });
+                                    let _ = server_w.write_all(format!("{tc}\n").as_bytes()).await;
+                                    let elicit = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 7777,
+                                        "method": "elicitation/create",
+                                        "params": { "message": "Should I proceed?" }
+                                    });
+                                    let _ =
+                                        server_w.write_all(format!("{elicit}\n").as_bytes()).await;
+                                    let chunk = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Autonomous agent analysis complete" }
+                                            }
+                                        }
+                                    });
+                                    let _ =
+                                        server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                    if let Some(tx) = started_tx.lock().await.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    gate.notified().await;
+                                } else {
+                                    let chunk = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sid,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": format!("Answer from {pid}") }
+                                            }
+                                        }
+                                    });
+                                    let _ =
+                                        server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            _ => {
+                                if let Some(rid) = id {
+                                    let reply =
+                                        json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+    let recorded_new_sessions = Arc::new(Mutex::new(Vec::new()));
+    let recorded_configs = Arc::new(Mutex::new(Vec::new()));
+    let recorded_cancels = Arc::new(Mutex::new(Vec::new()));
+    let recorded_disposals = Arc::new(Mutex::new(Vec::new()));
+    let hold_turn_gate = Arc::new(tokio::sync::Notify::new());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let factory = Arc::new(QaProbeFactory {
+        recorded_prompts: recorded_prompts.clone(),
+        recorded_new_sessions: recorded_new_sessions.clone(),
+        recorded_configs: recorded_configs.clone(),
+        recorded_cancels: recorded_cancels.clone(),
+        recorded_disposals: recorded_disposals.clone(),
+        hold_turn_gate: hold_turn_gate.clone(),
+        turn_started_tx: Arc::new(Mutex::new(Some(started_tx))),
+    });
+
+    let cfg = EngineConfig {
+        manifests: vec![
+            fake_manifest("agy"),
+            fake_manifest("deepseek"),
+            fake_manifest("slow_agent"),
+            fake_manifest("failer"),
+        ],
+        coalesce_window_ms: 1,
+        ..EngineConfig::default()
+    };
+    let engine = AcpdEngine::with_transport_factory(cfg, factory)
+        .await
+        .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "c1",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "QA Session",
+                "mcpServers": [
+                    { "name": "polyglot_plan", "type": "http", "url": "http://127.0.0.1:4100/plan/s-qa" },
+                    { "name": "polyglot_app", "type": "http", "url": "http://127.0.0.1:4200/mcp/sessions/s-qa" }
+                ]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("c1")).await;
+
+    // Guard check: > 4 targets or missing manifest must fail BEFORE mutating mainline!
+    engine
+        .handle_envelope(Envelope::new(
+            "err-5",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "prompt": "Too many targets",
+                "targets": [
+                    { "agentProfileId": "agy" },
+                    { "agentProfileId": "deepseek" },
+                    { "agentProfileId": "agy" },
+                    { "agentProfileId": "deepseek" },
+                    { "agentProfileId": "agy" }
+                ]
+            }),
+        ))
+        .await;
+    let e5 = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("err-5")).await;
+    assert_eq!(e5.message_type, "error");
+    assert_eq!(e5.payload["code"], "invalid_payload");
+
+    engine
+        .handle_envelope(Envelope::new(
+            "err-missing",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "prompt": "Unknown provider",
+                "targets": [{ "agentProfileId": "nonexistent-provider" }]
+            }),
+        ))
+        .await;
+    let em = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("err-missing")
+    })
+    .await;
+    assert_eq!(em.message_type, "error");
+    assert_eq!(em.payload["code"], "provider_not_found");
+    assert!(
+        engine
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get("s-qa")
+            .unwrap()
+            .state
+            .entries
+            .is_empty(),
+        "rejected broadcast must NOT append orphan mainline prompt"
+    );
+
+    // 1. Run mainline Turn 1 so `sess.live` is hot and synced!
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-qa", "prompt": "Mainline turn 1" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    // 2. Broadcast to `agy` (with configOverrides) + `deepseek` and batch-land BOTH!
+    engine
+        .handle_envelope(Envelope::new(
+            "bc1",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "prompt": "Compare dual perspectives",
+                "targets": [
+                    {
+                        "agentProfileId": "agy",
+                        "configOverrides": { "model": "gemini-4-neon" }
+                    },
+                    { "agentProfileId": "deepseek" }
+                ]
+            }),
+        ))
+        .await;
+    let bc_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc1")
+    })
+    .await;
+    let br_agy = bc_res.payload["branches"][0]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let br_ds = bc_res.payload["branches"][1]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..80 {
+        let ready = {
+            let map = engine.inner.sessions.lock().await;
+            let s = map.get("s-qa").unwrap();
+            !s.active_branch_turns.contains(&br_agy) && !s.active_branch_turns.contains(&br_ds)
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Verify per-target configOverride was applied and side branch got rewritten MCP URL without polyglot_plan.
+    assert!(
+        recorded_configs
+            .lock()
+            .await
+            .iter()
+            .any(|(p, k, v)| p == "agy" && k == "model" && v == "gemini-4-neon"),
+        "expected per-target configOverrides to be applied"
+    );
+    {
+        let ns = recorded_new_sessions.lock().await;
+        let ds_new = ns
+            .iter()
+            .find(|(p, _)| p == "deepseek")
+            .expect("deepseek session/new");
+        let mcps = ds_new.1["mcpServers"].as_array().unwrap();
+        assert_eq!(mcps.len(), 1);
+        assert_eq!(mcps[0]["name"], "polyglot_app");
+        assert!(
+            mcps[0]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("/branches/{br_ds}")),
+            "expected branch-scoped MCP URL, got: {}",
+            mcps[0]["url"]
+        );
+    }
+
+    // Verify `peek` returns active `summaryPreview` + `turnStatus` + `messageCount` BEFORE landing (P1-16).
+    engine
+        .handle_envelope(Envelope::new(
+            "peek-active",
+            "session.branch.peek",
+            now_rfc3339(),
+            json!({ "sessionId": "s-qa", "branchId": br_agy }),
+        ))
+        .await;
+    let peek_active = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.peek.result"
+            && e.correlation_id.as_deref() == Some("peek-active")
+    })
+    .await;
+    let ds_summary = peek_active.payload["siblingSummaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["branchId"] == br_ds)
+        .expect("deepseek sibling summary");
+    assert_eq!(ds_summary["summaryPreview"], "Answer from deepseek");
+    assert_eq!(ds_summary["turnStatus"], "idle");
+    assert_eq!(ds_summary["messageCount"], 1);
+
+    // Atomic batch land BOTH branches!
+    engine
+        .handle_envelope(Envelope::new(
+            "lb1",
+            "session.branch.land_batch",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "branchIds": [br_agy, br_ds],
+                "switchAdopted": false,
+                "disposeUpstream": true,
+                "landedBy": "user"
+            }),
+        ))
+        .await;
+    let lb_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land_batch.result"
+            && e.correlation_id.as_deref() == Some("lb1")
+    })
+    .await;
+    assert_eq!(lb_res.payload["items"].as_array().unwrap().len(), 2);
+
+    // 3. P0-01 verification: send Turn 2 on the HOT mainline connection -> MUST inject broadcast
+    //    prompt + BOTH landed branch replies via `<polyglot_handoff_context>`!
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-qa", "prompt": "Synthesize both answers" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+    {
+        let prompts = recorded_prompts.lock().await;
+        let last_main = prompts
+            .iter()
+            .rev()
+            .find(|(p, val)| {
+                p == "agy"
+                    && val["prompt"][0]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Synthesize both answers"))
+            })
+            .expect("hot mainline turn 2 prompt");
+        let text = last_main.1["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Compare dual perspectives")
+                && text.contains("Answer from agy")
+                && text.contains("Answer from deepseek"),
+            "hot mainline turn must receive broadcast prompt + both landed replies, got:\n{text}"
+        );
+    }
+
+    // 4. P1-01 verification: `autoLand: true` on failing provider MUST NOT auto-land error text onto main!
+    let main_entries_before_fail = engine
+        .inner
+        .sessions
+        .lock()
+        .await
+        .get("s-qa")
+        .unwrap()
+        .state
+        .header
+        .entry_count;
+    let anchor_id = {
+        let map = engine.inner.sessions.lock().await;
+        crate::reducer::entry_id_of(&map.get("s-qa").unwrap().state.entries[0]).to_string()
+    };
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-fail",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "prompt": "Trigger error",
+                "anchorEntryId": anchor_id,
+                "targets": [{ "agentProfileId": "failer" }],
+                "autoLand": true
+            }),
+        ))
+        .await;
+    let fail_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc-fail")
+    })
+    .await;
+    let br_fail = fail_res.payload["branches"][0]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..80 {
+        let done = !engine
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get("s-qa")
+            .unwrap()
+            .active_branch_turns
+            .contains(&br_fail);
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get("s-qa").unwrap();
+        assert_eq!(
+            s.state.header.entry_count, main_entries_before_fail,
+            "failed autoLand turn must NOT land error text onto mainline"
+        );
+        let fb = s
+            .state
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == br_fail)
+            .unwrap();
+        assert_eq!(fb.status, SideBranchStatus::Active);
+        assert_eq!(fb.turn_status, Some(crate::hub::BranchTurnStatus::Error));
+    }
+
+    // 5. P0-02 + P1-03 + P1-04 verification: autonomous mid-turn `land` defers upstream disposal
+    //    until turn finishes, ToolCall & suppressedQuestionsCount are recorded, and busy send is rejected!
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-slow",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "prompt": "Analyze autonomously",
+                "anchorEntryId": anchor_id,
+                "targets": [{ "agentProfileId": "slow_agent" }],
+                "returnPolicy": "agent_decided",
+                "autoLand": false
+            }),
+        ))
+        .await;
+    let slow_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc-slow")
+    })
+    .await;
+    let br_slow = slow_res.payload["branches"][0]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until `slow_agent` has entered `session/prompt`, emitted ToolCall + Elicitation + chunk.
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .expect("slow_agent prompt started")
+        .expect("oneshot ok");
+
+    // Concurrent send on busy branch must fail cleanly with `branch_busy`.
+    engine
+        .handle_envelope(Envelope::new(
+            "busy-send",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-qa", "branchId": br_slow, "prompt": "race" }),
+        ))
+        .await;
+    let busy_err = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("busy-send")
+    })
+    .await;
+    assert_eq!(busy_err.message_type, "error");
+    assert_eq!(busy_err.payload["code"], "branch_busy");
+
+    // Call `land` MID-TURN (simulating `polyglot_branch_return` MCP tool call) -> MUST defer disposal!
+    engine
+        .handle_envelope(Envelope::new(
+            "mid-land",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "branchId": br_slow,
+                "summaryText": "Autonomous conclusion from agent",
+                "disposeUpstream": true,
+                "landedBy": "agent"
+            }),
+        ))
+        .await;
+    let mid_land = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("mid-land")
+    })
+    .await;
+    assert_eq!(mid_land.payload["disposalDeferred"], true);
+    assert_eq!(mid_land.payload["disposedUpstream"], false);
+    // Upstream must NOT be disposed yet while turn is still active!
+    assert!(
+        !recorded_disposals
+            .lock()
+            .await
+            .iter()
+            .any(|(p, _, _)| p == "slow_agent"),
+        "mid-turn land must NOT kill upstream before prompt finishes"
+    );
+
+    // Unblock `slow_agent` turn -> deferred disposal must execute automatically!
+    hold_turn_gate.notify_one();
+    let disposed_ev = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.disposed" && e.payload["branchId"] == br_slow
+    })
+    .await;
+    assert_eq!(disposed_ev.payload["closedUpstream"], true);
+    assert_eq!(disposed_ev.payload["deleteOutcome"], "deleted");
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get("s-qa").unwrap();
+        let sb = s
+            .state
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == br_slow)
+            .unwrap();
+        assert_eq!(sb.suppressed_questions_count, 1);
+        assert_eq!(sb.landed_by, Some(crate::hub::BranchLandedBy::Agent));
+        assert!(s.state.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::ToolCall { branch_id: Some(b), tool_call_id, .. }
+                if b == &br_slow && tool_call_id == "tc-br-1"
+        )));
+    }
+
+    // 6. P1-02 + P1-11 verification: cold branch follow-up slices strictly at anchor (NEVER leaks
+    //    post-anchor mainline turns!), prepends staleness hint, and `session.search` honors `scope`.
+    engine
+        .handle_envelope(Envelope::new(
+            "cold-fu",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-qa",
+                "branchId": br_slow,
+                "prompt": "Cold follow-up check"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("cold-fu")).await;
+    // Wait briefly for `slow_agent` prompt #2 to arrive (it won't block because we notify gate).
+    hold_turn_gate.notify_one();
+    for _ in 0..80 {
+        let saw_fu = recorded_prompts.lock().await.iter().any(|(p, val)| {
+            p == "slow_agent"
+                && val["prompt"][0]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Cold follow-up check"))
+        });
+        if saw_fu {
+            break;
+        }
+        hold_turn_gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    {
+        let prompts = recorded_prompts.lock().await;
+        let fu = prompts
+            .iter()
+            .rev()
+            .find(|(p, val)| {
+                p == "slow_agent"
+                    && val["prompt"][0]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Cold follow-up check"))
+            })
+            .expect("cold follow-up prompt");
+        let text = fu.1["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("mainline +") && text.contains("turns since fork"),
+            "expected staleness hint on follow-up, got:\n{text}"
+        );
+        assert!(
+            !text.contains("Synthesize both answers"),
+            "cold reconnect MUST NOT leak post-anchor mainline turns, got:\n{text}"
+        );
+    }
+
+    // Search scope test: "Autonomous agent analysis" exists ONLY in `br_slow`, NOT on mainline.
+    engine
+        .handle_envelope(Envelope::new(
+            "srch-main",
+            "session.search",
+            now_rfc3339(),
+            json!({ "query": "Autonomous agent analysis", "scope": "mainline" }),
+        ))
+        .await;
+    let sm = next_matching(&mut rx, |e| {
+        e.message_type == "session.search.result"
+            && e.correlation_id.as_deref() == Some("srch-main")
+    })
+    .await;
+    assert!(sm.payload["hits"].as_array().unwrap().is_empty());
+
+    engine
+        .handle_envelope(Envelope::new(
+            "srch-br",
+            "session.search",
+            now_rfc3339(),
+            json!({ "query": "Autonomous agent analysis", "scope": "branch", "branchId": br_slow }),
+        ))
+        .await;
+    let sb_hits = next_matching(&mut rx, |e| {
+        e.message_type == "session.search.result" && e.correlation_id.as_deref() == Some("srch-br")
+    })
+    .await;
+    assert!(!sb_hits.payload["hits"].as_array().unwrap().is_empty());
+
+    // Cancel an active branch cleanly (`session.branch.cancel`) and verify `shutdown()` cleans up.
+    engine
+        .handle_envelope(Envelope::new(
+            "cancel-br",
+            "session.branch.cancel",
+            now_rfc3339(),
+            json!({ "sessionId": "s-qa", "branchId": br_slow }),
+        ))
+        .await;
+    let cancel_ack = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("cancel-br")
+    })
+    .await;
+    assert_eq!(cancel_ack.message_type, "ack");
+    assert_eq!(cancel_ack.payload["detail"], "branch_cancelled");
+
+    engine.shutdown().await;
+    assert!(
+        engine
+            .inner
+            .sessions
+            .lock()
+            .await
+            .get("s-qa")
+            .unwrap()
+            .live_branches
+            .is_empty(),
+        "shutdown must drain all live_branches"
+    );
+}
+
+#[tokio::test]
+async fn p1_06_p1_08_dispose_targets_latest_active_handle_and_undo_invalidates_post_reset_handles()
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct DisposalHandleProbeFactory {
+        deleted_sids: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AgentTransportFactory for DisposalHandleProbeFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _workspace_path: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let deleted = self.deleted_sids.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        let reply = match method {
+                            "initialize" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentInfo": { "name": "codex", "version": "1.0.0" },
+                                    "agentCapabilities": {
+                                        "sessionCapabilities": { "close": {}, "delete": {} }
+                                    }
+                                }
+                            }),
+                            "session/new" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "acp-main-live" }
+                            }),
+                            "session/delete" => {
+                                if let Some(s) = params["sessionId"].as_str() {
+                                    deleted.lock().await.push(s.to_string());
+                                }
+                                json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            }
+                            "session/prompt" => {
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-main-live",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "ok" }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                        let _ = server_w.flush().await;
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let deleted_sids = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(DisposalHandleProbeFactory {
+        deleted_sids: deleted_sids.clone(),
+    });
+    let cfg = EngineConfig {
+        manifests: vec![fake_manifest("codex")],
+        coalesce_window_ms: 1,
+        ..EngineConfig::default()
+    };
+    let engine = AcpdEngine::with_transport_factory(cfg, factory)
+        .await
+        .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    // Hydrate with an old disposed handle FIRST and a newer active handle SECOND for `br-reconn`.
+    engine
+        .handle_envelope(Envelope::new(
+            "h1",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-h",
+                "agentId": "codex",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "Handle Test",
+                "entries": [
+                    { "type": "user_prompt", "id": "u1", "timestamp": "2026-12-16T00:00:00Z", "text": "a" },
+                    { "type": "assistant_message", "id": "a1", "timestamp": "2026-12-16T00:00:01Z", "text": "b", "isStreaming": false }
+                ],
+                "branchHandles": [
+                    {
+                        "branchId": "br-reconn",
+                        "agentProfileId": "codex",
+                        "mainlineEpoch": 0,
+                        "acpSessionId": "old-stale-sid",
+                        "syncedEntryCount": 1,
+                        "status": "disposed"
+                    },
+                    {
+                        "branchId": "br-reconn",
+                        "agentProfileId": "codex",
+                        "mainlineEpoch": 0,
+                        "acpSessionId": "latest-active-sid",
+                        "syncedEntryCount": 2,
+                        "status": "active"
+                    }
+                ]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("h1")).await;
+
+    // Bring mainline live so fallback disposal routes over live `codex` client.
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-h", "prompt": "hi" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    // P1-06: Dispose `br-reconn` -> MUST delete `latest-active-sid`, NOT `old-stale-sid`!
+    engine
+        .handle_envelope(Envelope::new(
+            "d1",
+            "session.branch.dispose",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-h",
+                "branchId": "br-reconn",
+                "agentProfileId": "codex",
+                "reason": "landed"
+            }),
+        ))
+        .await;
+    let d_ev = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.disposed" && e.correlation_id.as_deref() == Some("d1")
+    })
+    .await;
+    assert_eq!(d_ev.payload["acpSessionId"], "latest-active-sid");
+    assert_eq!(deleted_sids.lock().await.as_slice(), ["latest-active-sid"]);
+
+    // P1-08: Reset mainline to `u1`, send a post-reset prompt (creating hot live + epoch 1 affinity),
+    // then `undo_reset` -> MUST disconnect `sess.live` and invalidate epoch 1 affinity!
+    engine
+        .handle_envelope(Envelope::new(
+            "r1",
+            "session.mainline.reset",
+            now_rfc3339(),
+            json!({ "sessionId": "s-h", "anchorEntryId": "u1" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.mainline.reset.result"
+            && e.correlation_id.as_deref() == Some("r1")
+    })
+    .await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-h", "prompt": "post-reset turn" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+    assert!(engine
+        .inner
+        .sessions
+        .lock()
+        .await
+        .get("s-h")
+        .unwrap()
+        .live
+        .is_some());
+
+    engine
+        .handle_envelope(Envelope::new(
+            "u1",
+            "session.mainline.undo_reset",
+            now_rfc3339(),
+            json!({ "sessionId": "s-h" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("u1")).await;
+
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("s-h").unwrap();
+    assert!(
+        sess.live.is_none(),
+        "undo_reset must disconnect post-reset live handle"
+    );
+    assert_eq!(sess.state.mainline_epoch, 2);
+    assert!(
+        sess.provider_affinities.values().all(|a| a.invalidated),
+        "undo_reset must invalidate post-reset provider affinities"
+    );
+}
+
+#[tokio::test]
+async fn verifier_fixes_mid_turn_branch_land_handoff_and_whitespace_anchor_dedup() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct MidTurnFactory {
+        recorded_prompts: Arc<Mutex<Vec<(String, String)>>>,
+        main_gate: Arc<tokio::sync::Notify>,
+        main_started_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    impl AgentTransportFactory for MidTurnFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _workspace_path: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let pid = manifest.id.clone();
+            let prompts = self.recorded_prompts.clone();
+            let gate = self.main_gate.clone();
+            let started_tx = self.main_started_tx.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    let sid = format!("acp-{pid}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+                    let mut turn = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        match method {
+                            "initialize" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentInfo": { "name": pid, "version": "1.0.0" },
+                                        "agentCapabilities": {
+                                            "sessionCapabilities": { "close": {} }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/new" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/prompt" => {
+                                turn += 1;
+                                let text = params["prompt"][0]["text"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                prompts.lock().await.push((pid.clone(), text.clone()));
+                                if pid == "agy" && turn == 1 {
+                                    if let Some(tx) = started_tx.lock().await.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    gate.notified().await;
+                                }
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("{pid} reply #{turn}") }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            _ => {
+                                if let Some(rid) = id {
+                                    let reply =
+                                        json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+    let main_gate = Arc::new(tokio::sync::Notify::new());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let factory = Arc::new(MidTurnFactory {
+        recorded_prompts: recorded_prompts.clone(),
+        main_gate: main_gate.clone(),
+        main_started_tx: Arc::new(Mutex::new(Some(started_tx))),
+    });
+    let cfg = EngineConfig {
+        manifests: vec![fake_manifest("agy"), fake_manifest("deepseek")],
+        coalesce_window_ms: 1,
+        ..EngineConfig::default()
+    };
+    let engine = AcpdEngine::with_transport_factory(cfg, factory)
+        .await
+        .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "h1",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-mid",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "Mid Turn Land Test",
+                "entries": [
+                    { "type": "user_prompt", "id": "u0", "timestamp": "2026-12-16T00:00:00Z", "text": "Initial anchor" },
+                    { "type": "assistant_message", "id": "bmsg1", "timestamp": "2026-12-16T00:00:01Z", "text": "Mid-turn branch insight", "isStreaming": false, "agentId": "deepseek", "branchId": "br_mid" }
+                ],
+                "sideBranches": [
+                    {
+                        "branchId": "br_mid",
+                        "anchorEntryId": "u0",
+                        "agentProfileId": "deepseek",
+                        "status": "active",
+                        "mainlineEpoch": 0,
+                        "createdAt": "2026-12-16T00:00:00Z"
+                    }
+                ]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("h1")).await;
+
+    // 1. Start hot mainline Turn 1 and pause it mid-flight.
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-mid", "prompt": "Mainline turn 1" }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .expect("mainline turn 1 started")
+        .expect("oneshot ok");
+
+    // 2. While mainline Turn 1 is actively running, land `br_mid` onto `main`!
+    engine
+        .handle_envelope(Envelope::new(
+            "land-mid",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-mid",
+                "branchId": "br_mid",
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land-mid")
+    })
+    .await;
+
+    // 3. Let mainline Turn 1 complete -> `live_synced_up_to_entry_id` advances, yet `br_mid`'s
+    //    landed entry must still be queued in `unseen_mainline_entry_ids` for Turn 2!
+    main_gate.notify_one();
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    // 4. Send hot mainline Turn 2 -> MUST receive "Mid-turn branch insight" via handoff delta!
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-mid", "prompt": "Mainline turn 2" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    // 5. Send hot mainline Turn 3 -> MUST NOT double-inject "Mid-turn branch insight"!
+    engine
+        .handle_envelope(Envelope::new(
+            "p3",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-mid", "prompt": "Mainline turn 3" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    {
+        let prompts = recorded_prompts.lock().await;
+        let t2 = prompts
+            .iter()
+            .find(|(p, t)| p == "agy" && t.contains("Mainline turn 2"))
+            .expect("turn 2 prompt");
+        assert!(
+            t2.1.contains("Mid-turn branch insight"),
+            "hot mainline turn 2 must receive branch landed during turn 1, got:\n{}",
+            t2.1
+        );
+        let t3 = prompts
+            .iter()
+            .find(|(p, t)| p == "agy" && t.contains("Mainline turn 3"))
+            .expect("turn 3 prompt");
+        assert!(
+            !t3.1.contains("Mid-turn branch insight"),
+            "hot mainline turn 3 must not double-inject already-delivered branch, got:\n{}",
+            t3.1
+        );
+    }
+
+    // 6. Finding #3: whitespace-only `anchorEntryId` must NOT echo the newly appended broadcast
+    //    prompt inside `<polyglot_handoff_context>`!
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-ws",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-mid",
+                "prompt": "Unique whitespace anchor prompt",
+                "anchorEntryId": "   ",
+                "targets": [{ "agentProfileId": "deepseek" }]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc-ws")
+    })
+    .await;
+    for _ in 0..80 {
+        if recorded_prompts
+            .lock()
+            .await
+            .iter()
+            .any(|(p, _)| p == "deepseek")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let ds_prompt = recorded_prompts
+        .lock()
+        .await
+        .iter()
+        .find(|(p, _)| p == "deepseek")
+        .expect("deepseek branch prompt")
+        .1
+        .clone();
+    assert_eq!(
+        ds_prompt.matches("Unique whitespace anchor prompt").count(),
+        1,
+        "whitespace-only anchorEntryId must not echo newly created prompt in handoff:\n{ds_prompt}"
+    );
+
+    engine.shutdown().await;
+}

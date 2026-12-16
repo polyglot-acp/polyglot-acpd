@@ -451,6 +451,16 @@ pub struct PromptCancelRequest {
     pub session_id: String,
 }
 
+/// Transcript scope filter for `session.search` (ADR 0007 §5.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSearchScope {
+    #[default]
+    Mainline,
+    Branch,
+    AllActive,
+}
+
 /// `session.search` FTS5 query request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -458,6 +468,10 @@ pub struct SessionSearchRequest {
     pub query: String,
     #[serde(default)]
     pub include_detached: bool,
+    #[serde(default)]
+    pub scope: SessionSearchScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
 }

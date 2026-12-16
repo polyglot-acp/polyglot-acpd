@@ -592,6 +592,110 @@
         "sessionId": "sess-golden-1",
         "branchId": "br-agy-1"
       }
+    },
+    "session_branch_broadcast_rich": {
+      "version": 1,
+      "id": "golden-branch-broadcast-rich-1",
+      "type": "session.branch.broadcast",
+      "timestamp": "2026-12-16T12:03:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "prompt": "Review caching edge cases for acme/demo-app",
+        "targets": [
+          {
+            "agentProfileId": "agy",
+            "title": "Gemini review",
+            "configOverrides": {
+              "model": "gemini-4-neon",
+              "thought_level": "high"
+            }
+          },
+          {
+            "agentProfileId": "deepseek",
+            "title": "DeepSeek review"
+          }
+        ],
+        "autoLand": false,
+        "returnPolicy": "agent_decided",
+        "maxRounds": 2,
+        "fanoutDepth": 0
+      }
+    },
+    "session_branch_land_batch": {
+      "version": 1,
+      "id": "golden-branch-land-batch-1",
+      "type": "session.branch.land_batch",
+      "timestamp": "2026-12-16T12:03:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "branchIds": ["br-agy-1", "br-deepseek-1"],
+        "switchAdopted": false,
+        "summaryTexts": {
+          "br-agy-1": "Verified lock-free read path."
+        },
+        "directInsertMaxChars": 2000,
+        "disposeUpstream": true,
+        "landedBy": "user"
+      }
+    },
+    "session_branch_land_batch_result": {
+      "version": 1,
+      "id": "golden-branch-land-batch-result-1",
+      "type": "session.branch.land_batch.result",
+      "timestamp": "2026-12-16T12:03:06Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-branch-land-batch-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "mainlineEpoch": 1,
+        "items": [
+          {
+            "branchId": "br-agy-1",
+            "summaryEntryId": "land_1",
+            "directInserted": false,
+            "disposedUpstream": true,
+            "disposalDeferred": false,
+            "replacedExisting": false
+          },
+          {
+            "branchId": "br-deepseek-1",
+            "summaryEntryId": "land_2",
+            "directInserted": true,
+            "disposedUpstream": false,
+            "disposalDeferred": true,
+            "replacedExisting": false
+          }
+        ]
+      }
+    },
+    "session_branch_cancel": {
+      "version": 1,
+      "id": "golden-branch-cancel-1",
+      "type": "session.branch.cancel",
+      "timestamp": "2026-12-16T12:03:07Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "branchId": "br-deepseek-1"
+      }
+    },
+    "session_search_branch_scope": {
+      "version": 1,
+      "id": "golden-search-branch-1",
+      "type": "session.search",
+      "timestamp": "2026-12-16T12:03:08Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "query": "caching",
+        "scope": "branch",
+        "branchId": "br-agy-1",
+        "limit": 10
+      }
     }
   }
 }

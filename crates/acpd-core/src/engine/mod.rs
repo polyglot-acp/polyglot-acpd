@@ -20,7 +20,7 @@ mod session;
 mod tests;
 mod transfer;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -39,9 +39,10 @@ use crate::client::AcpClient;
 use crate::coalescer::DeltaCoalescer;
 use crate::error::{AcpdError, Result};
 use crate::hub::{
-    AckPayload, AgentDescriptor, ApprovalRequestedEvent, Envelope, ErrorPayload, InboundCommand,
-    InboundParseError, NodeKind, PlatformKind, ProjectRecord, PromptAttachmentSummary,
-    ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase, TranscriptDeltaOp,
+    AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, Envelope,
+    ErrorPayload, InboundCommand, InboundParseError, NodeKind, PlatformKind, ProjectRecord,
+    PromptAttachmentSummary, ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase,
+    TranscriptDeltaOp,
 };
 use crate::process::{ManagedChild, SpawnConfig};
 use crate::provider::{load_providers_from_dir, ProviderManifest};
@@ -247,6 +248,19 @@ pub(super) struct ManagedSession {
     pub(super) live: Option<LiveAgentHandle>,
     /// Dedicated per-side-branch live ACP handles keyed by `branch_id` (ADR 0007 M2).
     pub(super) live_branches: HashMap<String, LiveAgentHandle>,
+    /// Branch IDs currently executing an in-flight ACP `session/prompt` turn (used for
+    /// per-branch serialization and deferred upstream disposal on mid-turn `polyglot_branch_return`).
+    pub(super) active_branch_turns: HashSet<String>,
+    /// Terminal disposal requests deferred until the target branch's active turn finishes.
+    pub(super) pending_branch_disposals: HashMap<String, BranchDisposalReason>,
+    /// Branch IDs explicitly cancelled via `session.branch.cancel` so the in-flight runner
+    /// suppresses spurious `"Branch turn error"` notes.
+    pub(super) cancelled_branches: HashSet<String>,
+    /// Last active mainline entry ID already delivered to the currently live mainline ACP handle.
+    pub(super) live_synced_up_to_entry_id: Option<String>,
+    /// Mainline entry IDs (e.g. broadcast prompts or landed branch summaries) appended while a
+    /// mainline turn was already in flight and therefore unseen by the live/resumed mainline session.
+    pub(super) unseen_mainline_entry_ids: Vec<String>,
     pub(super) coalescer: DeltaCoalescer,
     pub(super) delta_ring: DeltaRingBuffer,
     pub(super) idempotency: IdempotencyWindow,
@@ -297,6 +311,11 @@ impl ManagedSession {
             state,
             live: None,
             live_branches: HashMap::new(),
+            active_branch_turns: HashSet::new(),
+            pending_branch_disposals: HashMap::new(),
+            cancelled_branches: HashSet::new(),
+            live_synced_up_to_entry_id: None,
+            unseen_mainline_entry_ids: Vec::new(),
             coalescer: DeltaCoalescer::new(coalesce_window_ms),
             delta_ring: DeltaRingBuffer::default(),
             idempotency: IdempotencyWindow::default(),
@@ -564,6 +583,12 @@ impl AcpdEngine {
             InboundCommand::SessionBranchLand(req) => {
                 self.handle_session_branch_land(corr_id, req).await
             }
+            InboundCommand::SessionBranchLandBatch(req) => {
+                self.handle_session_branch_land_batch(corr_id, req).await
+            }
+            InboundCommand::SessionBranchCancel(req) => {
+                self.handle_session_branch_cancel(corr_id, req).await
+            }
             InboundCommand::SessionBranchPrune(req) => {
                 self.handle_session_branch_prune(corr_id, req).await
             }
@@ -645,15 +670,29 @@ impl AcpdEngine {
             }
         }
     }
-    /// Cleanly terminates all running child agent subprocesses.
+    /// Cleanly terminates all running child agent subprocesses (mainline and side branches).
     pub async fn shutdown(&self) {
-        let mut sessions = self.inner.sessions.lock().await;
-        for sess in sessions.values_mut() {
-            if let Some(mut live) = sess.live.take() {
-                live.client.close().await;
-                if let Some(mut child) = live.child.take() {
-                    child.kill_tree().await;
+        let mut to_close: Vec<LiveAgentHandle> = Vec::new();
+        {
+            let mut sessions = self.inner.sessions.lock().await;
+            for sess in sessions.values_mut() {
+                if let Some(live) = sess.live.take() {
+                    to_close.push(live);
                 }
+                for (_, branch_live) in sess.live_branches.drain() {
+                    to_close.push(branch_live);
+                }
+                sess.active_branch_turns.clear();
+                sess.pending_branch_disposals.clear();
+                sess.cancelled_branches.clear();
+                sess.live_synced_up_to_entry_id = None;
+                sess.unseen_mainline_entry_ids.clear();
+            }
+        }
+        for mut live in to_close {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
             }
         }
     }

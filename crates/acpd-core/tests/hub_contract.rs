@@ -304,7 +304,71 @@ fn inbound_golden_fixtures_decode_without_dropping_fields() {
         other => panic!("expected NodeFileTransferAbort, got {other:?}"),
     }
 
-    // 4. approval.decide.
+    // 5. ADR 0007 multi-branch & autonomous extensions round-trip decode.
+    let rich_bc: Envelope =
+        serde_json::from_value(cases["session_branch_broadcast_rich"].clone()).expect("env");
+    match InboundCommand::parse(&rich_bc.message_type, rich_bc.payload).expect("parse broadcast") {
+        InboundCommand::SessionBranchBroadcast(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.targets.len(), 2);
+            assert_eq!(
+                req.targets[0]
+                    .config_overrides
+                    .get("model")
+                    .map(String::as_str),
+                Some("gemini-4-neon")
+            );
+            assert_eq!(
+                req.return_policy,
+                Some(acpd_core::hub::BranchReturnPolicy::AgentDecided)
+            );
+            assert_eq!(req.max_rounds, Some(2));
+        }
+        other => panic!("expected SessionBranchBroadcast, got {other:?}"),
+    }
+
+    let land_batch: Envelope =
+        serde_json::from_value(cases["session_branch_land_batch"].clone()).expect("env");
+    match InboundCommand::parse(&land_batch.message_type, land_batch.payload)
+        .expect("parse land_batch")
+    {
+        InboundCommand::SessionBranchLandBatch(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.branch_ids, vec!["br-agy-1", "br-deepseek-1"]);
+            assert!(!req.switch_adopted);
+            assert_eq!(req.landed_by, Some(acpd_core::hub::BranchLandedBy::User));
+            assert_eq!(
+                req.summary_texts.get("br-agy-1").map(String::as_str),
+                Some("Verified lock-free read path.")
+            );
+        }
+        other => panic!("expected SessionBranchLandBatch, got {other:?}"),
+    }
+
+    let cancel_env: Envelope =
+        serde_json::from_value(cases["session_branch_cancel"].clone()).expect("env");
+    match InboundCommand::parse(&cancel_env.message_type, cancel_env.payload).expect("parse cancel")
+    {
+        InboundCommand::SessionBranchCancel(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.branch_id, "br-deepseek-1");
+        }
+        other => panic!("expected SessionBranchCancel, got {other:?}"),
+    }
+
+    let search_env: Envelope =
+        serde_json::from_value(cases["session_search_branch_scope"].clone()).expect("env");
+    match InboundCommand::parse(&search_env.message_type, search_env.payload).expect("parse search")
+    {
+        InboundCommand::SessionSearch(req) => {
+            assert_eq!(req.query, "caching");
+            assert_eq!(req.scope, acpd_core::hub::SessionSearchScope::Branch);
+            assert_eq!(req.branch_id.as_deref(), Some("br-agy-1"));
+        }
+        other => panic!("expected SessionSearch, got {other:?}"),
+    }
+
+    // 6. approval.decide.
     let apr_env: Envelope =
         serde_json::from_value(cases["approval_decide_allow"].clone()).expect("env");
     match InboundCommand::parse(&apr_env.message_type, apr_env.payload).expect("parse approval") {

@@ -8,12 +8,13 @@ use super::{
     ProjectRemoveRequest, ProjectUpdateRequest, PromptCancelRequest, PromptQueueControlRequest,
     PromptSendRequest, ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest,
     ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest,
-    SendToSessionRequest, SessionBranchBroadcastRequest, SessionBranchDisposeRequest,
-    SessionBranchForkRequest, SessionBranchLandRequest, SessionBranchPeekRequest,
-    SessionBranchPruneRequest, SessionBranchRestoreRequest, SessionBranchSendRequest,
-    SessionBranchUpdateRequest, SessionConfigSetRequest, SessionCreateRequest,
-    SessionDiffsReadRequest, SessionDisconnectRequest, SessionEntryAppendRequest,
-    SessionForkRequest, SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
+    SendToSessionRequest, SessionBranchBroadcastRequest, SessionBranchCancelRequest,
+    SessionBranchDisposeRequest, SessionBranchForkRequest, SessionBranchLandBatchRequest,
+    SessionBranchLandRequest, SessionBranchPeekRequest, SessionBranchPruneRequest,
+    SessionBranchRestoreRequest, SessionBranchSendRequest, SessionBranchUpdateRequest,
+    SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
+    SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
+    SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
     SessionMainlineResetRequest, SessionMainlineUndoResetRequest, SessionSearchRequest,
     SessionSubscribeRequest, SessionSwitchProviderRequest, SessionUnsubscribeRequest,
     SessionUpdateRequest,
@@ -54,6 +55,8 @@ pub enum InboundCommand {
     SessionBranchBroadcast(SessionBranchBroadcastRequest),
     SessionBranchFork(SessionBranchForkRequest),
     SessionBranchLand(SessionBranchLandRequest),
+    SessionBranchLandBatch(SessionBranchLandBatchRequest),
+    SessionBranchCancel(SessionBranchCancelRequest),
     SessionBranchPrune(SessionBranchPruneRequest),
     SessionBranchPeek(SessionBranchPeekRequest),
     SessionBranchSend(SessionBranchSendRequest),
@@ -143,6 +146,12 @@ impl InboundCommand {
                 .map_err(decode),
             "session.branch.land" => serde_json::from_value(payload)
                 .map(Self::SessionBranchLand)
+                .map_err(decode),
+            "session.branch.land_batch" => serde_json::from_value(payload)
+                .map(Self::SessionBranchLandBatch)
+                .map_err(decode),
+            "session.branch.cancel" => serde_json::from_value(payload)
+                .map(Self::SessionBranchCancel)
                 .map_err(decode),
             "session.branch.prune" => serde_json::from_value(payload)
                 .map(Self::SessionBranchPrune)

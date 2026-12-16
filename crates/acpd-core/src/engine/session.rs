@@ -239,17 +239,25 @@ impl AcpdEngine {
         }
         let header = managed.state.header.clone();
 
-        {
+        let old_handles = {
             let mut map = self.inner.sessions.lock().await;
+            let mut handles = Vec::new();
             if let Some(mut old) = map.remove(&req.session_id) {
-                if let Some(mut live) = old.live.take() {
-                    live.client.close().await;
-                    if let Some(mut child) = live.child.take() {
-                        child.kill_tree().await;
-                    }
+                if let Some(live) = old.live.take() {
+                    handles.push(live);
+                }
+                for (_, branch_live) in old.live_branches.drain() {
+                    handles.push(branch_live);
                 }
             }
             map.insert(req.session_id, managed);
+            handles
+        };
+        for mut live in old_handles {
+            live.client.close().await;
+            if let Some(mut child) = live.child.take() {
+                child.kill_tree().await;
+            }
         }
 
         self.emit_ack(corr_id, Some("session_hydrated".to_string()), Some(header));
@@ -284,6 +292,7 @@ impl AcpdEngine {
                     sess.state.header.workspace_path = ws.clone();
                     sess.state.header.has_workspace = !ws.trim().is_empty();
                     disconnect_live = sess.live.take();
+                    sess.live_synced_up_to_entry_id = None;
                     sess.state.header.is_connected = false;
                 }
             }
@@ -292,6 +301,7 @@ impl AcpdEngine {
                     sess.mcp_servers = mcp;
                     if disconnect_live.is_none() {
                         disconnect_live = sess.live.take();
+                        sess.live_synced_up_to_entry_id = None;
                         sess.state.header.is_connected = false;
                     }
                 }
@@ -301,6 +311,7 @@ impl AcpdEngine {
                     sess.system_prompt = if sp.is_null() { None } else { Some(sp) };
                     if disconnect_live.is_none() {
                         disconnect_live = sess.live.take();
+                        sess.live_synced_up_to_entry_id = None;
                         sess.state.header.is_connected = false;
                     }
                 }
@@ -310,6 +321,7 @@ impl AcpdEngine {
                     sess.env_overrides = env_ov;
                     if disconnect_live.is_none() {
                         disconnect_live = sess.live.take();
+                        sess.live_synced_up_to_entry_id = None;
                         sess.state.header.is_connected = false;
                     }
                 }
@@ -344,6 +356,12 @@ impl AcpdEngine {
                     child.kill_tree().await;
                 }
             }
+            for (_, mut branch_live) in sess.live_branches.drain() {
+                branch_live.client.close().await;
+                if let Some(mut child) = branch_live.child.take() {
+                    child.kill_tree().await;
+                }
+            }
         }
         self.inner.transfers.cleanup_session(&req.session_id);
         self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
@@ -357,21 +375,37 @@ impl AcpdEngine {
     ) {
         self.cancel_pending_approvals_for_session(&req.session_id)
             .await;
-        let live_opt = {
+        let to_close = {
             let mut map = self.inner.sessions.lock().await;
+            let mut handles = Vec::new();
             if req.evict {
-                map.remove(&req.session_id).and_then(|mut s| s.live.take())
+                if let Some(mut s) = map.remove(&req.session_id) {
+                    if let Some(live) = s.live.take() {
+                        handles.push(live);
+                    }
+                    for (_, branch_live) in s.live_branches.drain() {
+                        handles.push(branch_live);
+                    }
+                }
             } else if let Some(sess) = map.get_mut(&req.session_id) {
                 sess.state.header.is_connected = false;
                 sess.state.acp_session_id = None;
+                sess.live_synced_up_to_entry_id = None;
                 sess.coalescer.clear();
                 sess.delta_ring.clear();
-                sess.live.take()
-            } else {
-                None
+                if let Some(live) = sess.live.take() {
+                    handles.push(live);
+                }
+                for (_, branch_live) in sess.live_branches.drain() {
+                    handles.push(branch_live);
+                }
+                sess.active_branch_turns.clear();
+                sess.pending_branch_disposals.clear();
+                sess.cancelled_branches.clear();
             }
+            handles
         };
-        if let Some(mut live) = live_opt {
+        for mut live in to_close {
             live.client.close().await;
             if let Some(mut child) = live.child.take() {
                 child.kill_tree().await;
@@ -496,11 +530,17 @@ impl AcpdEngine {
                 return;
             }
             let old_live = sess.live.take();
+            sess.live_synced_up_to_entry_id = None;
             sess.state.header.is_connected = false;
             sess.deferred_config_updates.clear();
             sess.semantic
                 .set_background_tool_names(target_manifest_bg_tools);
-            let target_affinity = sess.provider_affinities.get(&req.target_agent_id).cloned();
+            let current_epoch = sess.state.mainline_epoch;
+            let target_affinity = sess
+                .provider_affinities
+                .get(&req.target_agent_id)
+                .filter(|a| !a.invalidated && a.mainline_epoch == current_epoch)
+                .cloned();
             sess.state.acp_session_id = target_affinity.as_ref().map(|a| a.acp_session_id.clone());
             sess.state.header.is_cold_restored = target_affinity.is_some();
             sess.state.header.agent_id = req.target_agent_id.clone();
@@ -581,7 +621,7 @@ impl AcpdEngine {
                         participants.push(req.target_agent_id.clone());
                     }
                     sess.state.header.participating_agent_ids = participants;
-                    sess.state.header.entry_count = sess.state.entries.len() as u64;
+                    sess.state.refresh_branch_header_fields();
                     sess.state.seq = sess.state.seq.saturating_add(1);
                     let snap = build_session_snapshot(sess, Vec::new());
                     snapshot_to_emit = Some(snap);
@@ -820,12 +860,32 @@ impl AcpdEngine {
         req: SessionSearchRequest,
     ) {
         let query_lower = req.query.trim().to_lowercase();
+        let filter_branch = req
+            .branch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut hits = Vec::new();
         if !query_lower.is_empty() {
             let map = self.inner.sessions.lock().await;
             'outer: for (sid, sess) in map.iter() {
                 for entry in &sess.state.entries {
                     if !req.include_detached && entry_is_detached(entry) {
+                        continue;
+                    }
+                    let entry_bid = crate::reducer::entry_branch_id(entry);
+                    let in_scope = match req.scope {
+                        crate::hub::SessionSearchScope::Mainline => entry_bid.is_none(),
+                        crate::hub::SessionSearchScope::Branch => match filter_branch {
+                            Some(target) => entry_bid == Some(target),
+                            None => entry_bid.is_some(),
+                        },
+                        crate::hub::SessionSearchScope::AllActive => match filter_branch {
+                            Some(target) => entry_bid == Some(target),
+                            None => true,
+                        },
+                    };
+                    if !in_scope {
                         continue;
                     }
                     let body = entry_searchable_text(entry);

@@ -1,30 +1,58 @@
 //! Linear mainline reset, undo, and side-branch state transitions (ADR 0007).
 
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::Value;
+
+use crate::acp::{TokenUsage, ToolCallContent, ToolCallLocation, ToolCallStatus};
 use crate::hub::{
-    BranchHandleStatus, SideBranchRecord, SideBranchStatus, SideBranchSummaryIndex,
+    BranchHandleStatus, BranchLandedBy, BranchReturnPolicy, BranchTurnStatus,
+    PromptAttachmentSummary, SideBranchRecord, SideBranchStatus, SideBranchSummaryIndex,
     TranscriptDeltaOp, TranscriptEntry,
 };
 
+use super::acp_updates::apply_terminal_meta_to_content;
 use super::{
     derive_prompt_fallback_title, entry_branch_id, entry_id_of, entry_is_detached,
     entry_searchable_text, is_placeholder_title, set_entry_detached, SessionState,
 };
 
 /// Default character threshold below which a single-turn side-branch reply
-/// inserts directly onto `main` without secondary summarization (ADR 0007).
-pub const DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS: usize = 1_500;
+/// inserts directly onto `main` without secondary summarization (ADR 0007 §3.2).
+pub const DEFAULT_BRANCH_INLINE_MAX_CHARS: usize = 2_000;
 
-/// Resolves the direct-insert character threshold from explicit override or
-/// `POLYGLOT_BRANCH_DIRECT_INSERT_MAX_CHARS` env var.
+/// Legacy constant alias preserved for backward compatibility.
+pub const DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS: usize = DEFAULT_BRANCH_INLINE_MAX_CHARS;
+
+/// Resolves the inline direct-insert character threshold from explicit override,
+/// `POLYGLOT_BRANCH_INLINE_MAX_CHARS` (ADR 0007 §3.2), or compatibility fallback
+/// `POLYGLOT_BRANCH_DIRECT_INSERT_MAX_CHARS`.
 pub fn resolve_direct_insert_max_chars(override_chars: Option<usize>) -> usize {
     if let Some(v) = override_chars {
         return v.max(1);
     }
-    std::env::var("POLYGLOT_BRANCH_DIRECT_INSERT_MAX_CHARS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS)
+    for key in [
+        "POLYGLOT_BRANCH_INLINE_MAX_CHARS",
+        "POLYGLOT_BRANCH_DIRECT_INSERT_MAX_CHARS",
+    ] {
+        if let Some(val) = std::env::var(key)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+        {
+            return val;
+        }
+    }
+    DEFAULT_BRANCH_INLINE_MAX_CHARS
+}
+
+/// Failure modes when landing a side branch onto `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchLandError {
+    /// Target branch does not exist or is already `detached`.
+    NotFound(String),
+    /// Branch has no non-empty assistant output and no explicit `summary_text`.
+    EmptyBranch(String),
 }
 
 /// Saved pre-reset snapshot allowing lossless `session.mainline.undo_reset` (ADR 0007).
@@ -55,14 +83,37 @@ pub struct MainlineUndoOutcome {
     pub restored_branch_ids: Vec<String>,
 }
 
-/// Summary returned by [`SessionState::land_side_branch`].
+/// Summary returned by [`SessionState::try_land_side_branch`] / [`SessionState::land_side_branch`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchLandOutcome {
     pub summary_entry: TranscriptEntry,
     pub summary_entry_id: String,
     pub direct_inserted: bool,
     pub replaced_existing: bool,
+    /// `true` when existing canonical mainline entries were mutated or detached (e.g. re-land or
+    /// `switch_adopted`), indicating `mainline_epoch` incremented and hot mainline handles must reset.
+    pub mutated_existing_mainline: bool,
+    pub mainline_epoch: u64,
     pub agent_profile_id: String,
+    pub ops: Vec<TranscriptDeltaOp>,
+}
+
+/// Per-branch outcome inside [`BranchLandBatchOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchLandBatchItemOutcome {
+    pub branch_id: String,
+    pub summary_entry_id: String,
+    pub direct_inserted: bool,
+    pub replaced_existing: bool,
+    pub agent_profile_id: String,
+}
+
+/// Summary returned by [`SessionState::try_land_side_branches_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BranchLandBatchOutcome {
+    pub items: Vec<BranchLandBatchItemOutcome>,
+    pub mutated_existing_mainline: bool,
+    pub mainline_epoch: u64,
     pub ops: Vec<TranscriptDeltaOp>,
 }
 
@@ -83,6 +134,39 @@ pub struct BranchPeekData {
     pub peer_entries: Vec<TranscriptEntry>,
 }
 
+/// Clean boundary-aware truncation for oversized landed branch excerpts.
+fn truncate_clean_boundary(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let slice = &chars[..max_chars];
+    let min_keep = (max_chars * 3) / 4;
+
+    // Prefer paragraph, newline, sentence, or whitespace boundaries in the trailing quarter.
+    let cut = slice
+        .iter()
+        .enumerate()
+        .skip(min_keep)
+        .rev()
+        .find(|(_, c)| matches!(c, '\n' | '.' | '!' | '?' | '。' | '！' | '？'))
+        .map(|(idx, c)| if *c == '\n' { idx } else { idx + 1 })
+        .or_else(|| {
+            slice
+                .iter()
+                .enumerate()
+                .skip(min_keep)
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map(|(idx, _)| idx)
+        })
+        .unwrap_or(max_chars);
+
+    let candidate: String = chars[..cut].iter().collect();
+    let trimmed = candidate.trim_end();
+    format!("{trimmed}…")
+}
+
 impl SessionState {
     /// Appends a mainline `UserPrompt` anchor for a side-branch broadcast without
     /// locking the main session into `SessionStatus::Running` (side branches stream
@@ -92,6 +176,16 @@ impl SessionState {
         text: impl Into<String>,
         now: &str,
     ) -> (String, Vec<TranscriptDeltaOp>) {
+        self.append_broadcast_anchor_prompt_rich(text, Vec::new(), now)
+    }
+
+    /// Appends a mainline `UserPrompt` anchor with optional attachment summaries.
+    pub fn append_broadcast_anchor_prompt_rich(
+        &mut self,
+        text: impl Into<String>,
+        attachments: Vec<PromptAttachmentSummary>,
+        now: &str,
+    ) -> (String, Vec<TranscriptDeltaOp>) {
         let mut ops = self.finalize_streaming_tail(now);
         let prompt_text: String = text.into();
         let id = self.next_entry_id("user");
@@ -99,7 +193,7 @@ impl SessionState {
             id: id.clone(),
             timestamp: now.to_string(),
             text: prompt_text.clone(),
-            attachments: Vec::new(),
+            attachments,
             invoked_skill_label: None,
             compat_notice: None,
             is_steered: false,
@@ -126,7 +220,7 @@ impl SessionState {
     }
 
     /// Refreshes header counters (`entry_count`, `mainline_epoch`, `active_branch_count`)
-    /// from the active non-detached entries and side branches.
+    /// from the active non-detached mainline entries and side branches.
     pub fn refresh_branch_header_fields(&mut self) {
         self.header.mainline_epoch = self.mainline_epoch;
         self.header.entry_count = self
@@ -139,6 +233,33 @@ impl SessionState {
             .iter()
             .filter(|b| b.status == SideBranchStatus::Active)
             .count() as u32;
+    }
+
+    /// Counts how many active mainline turns occurred strictly after `anchor_entry_id`.
+    pub fn mainline_turns_since_anchor(&self, anchor_entry_id: &str) -> usize {
+        let active_main: Vec<&TranscriptEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !entry_is_detached(e) && entry_branch_id(e).is_none())
+            .collect();
+        let Some(pos) = active_main
+            .iter()
+            .position(|e| entry_id_of(e) == anchor_entry_id)
+        else {
+            return 0;
+        };
+        let tail = &active_main[pos + 1..];
+        let user_turns = tail
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::UserPrompt { .. }))
+            .count();
+        if user_turns > 0 {
+            user_turns
+        } else {
+            tail.iter()
+                .filter(|e| matches!(e, TranscriptEntry::AssistantMessage { .. }))
+                .count()
+        }
     }
 
     /// Resets the canonical mainline back to `anchor_entry_id` (inclusive), cascading
@@ -159,7 +280,7 @@ impl SessionState {
         let previous_epoch = self.mainline_epoch;
         let new_epoch = previous_epoch.saturating_add(1);
         let mut detached_entry_ids = Vec::new();
-        let mut detached_entry_set = std::collections::HashSet::new();
+        let mut detached_entry_set = HashSet::new();
 
         for entry in self.entries.iter_mut().skip(anchor_pos + 1) {
             if !entry_is_detached(entry) && entry_branch_id(entry).is_none() {
@@ -172,7 +293,7 @@ impl SessionState {
 
         let mut detached_branch_ids = Vec::new();
         let mut detached_branch_prev = Vec::new();
-        let mut detached_branch_set = std::collections::HashSet::new();
+        let mut detached_branch_set = HashSet::new();
         for branch in &mut self.side_branches {
             if branch.status != SideBranchStatus::Detached
                 && detached_entry_set.contains(&branch.anchor_entry_id)
@@ -180,6 +301,7 @@ impl SessionState {
                 detached_branch_prev.push((branch.branch_id.clone(), branch.status));
                 branch.status = SideBranchStatus::Detached;
                 branch.detached_at_epoch = Some(new_epoch);
+                branch.turn_status = Some(BranchTurnStatus::Idle);
                 branch.updated_at = Some(now.to_string());
                 detached_branch_set.insert(branch.branch_id.clone());
                 detached_branch_ids.push(branch.branch_id.clone());
@@ -237,8 +359,7 @@ impl SessionState {
     /// Reverses the most recent `reset_mainline` operation using retained `detached` tombstones.
     pub fn undo_mainline_reset(&mut self, now: &str) -> Option<MainlineUndoOutcome> {
         let undo = self.last_reset_undo.take()?;
-        let entry_set: std::collections::HashSet<&str> =
-            undo.detached_entry_ids.iter().map(String::as_str).collect();
+        let entry_set: HashSet<&str> = undo.detached_entry_ids.iter().map(String::as_str).collect();
         for entry in &mut self.entries {
             if entry_set.contains(entry_id_of(entry)) {
                 set_entry_detached(entry, false, None);
@@ -256,6 +377,11 @@ impl SessionState {
         // Advance epoch forward rather than reusing a previously invalidated epoch so stale
         // upstream provider handles never silently resume with diverged server state.
         let new_epoch = self.mainline_epoch.saturating_add(1);
+        for handle in &mut self.branch_handles {
+            if handle.status == BranchHandleStatus::Active && handle.mainline_epoch < new_epoch {
+                handle.status = BranchHandleStatus::Invalidated;
+            }
+        }
         self.mainline_epoch = new_epoch;
         self.header.updated_at = Some(now.to_string());
         self.refresh_branch_header_fields();
@@ -278,6 +404,29 @@ impl SessionState {
         worktree_path: Option<String>,
         now: &str,
     ) -> SideBranchRecord {
+        self.create_side_branch_with_policy(
+            branch_id,
+            anchor_entry_id,
+            agent_profile_id,
+            title,
+            worktree_path,
+            None,
+            now,
+        )
+    }
+
+    /// Registers a new attached side branch with an explicit [`BranchReturnPolicy`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_side_branch_with_policy(
+        &mut self,
+        branch_id: String,
+        anchor_entry_id: String,
+        agent_profile_id: String,
+        title: Option<String>,
+        worktree_path: Option<String>,
+        return_policy: Option<BranchReturnPolicy>,
+        now: &str,
+    ) -> SideBranchRecord {
         let record = SideBranchRecord {
             branch_id,
             anchor_entry_id,
@@ -290,6 +439,11 @@ impl SessionState {
             detached_at_epoch: None,
             pinned: false,
             tags: Vec::new(),
+            return_policy,
+            landed_by: None,
+            turn_status: Some(BranchTurnStatus::Idle),
+            suppressed_questions_count: 0,
+            has_unlanded_updates: false,
             created_at: now.to_string(),
             updated_at: Some(now.to_string()),
         };
@@ -297,6 +451,53 @@ impl SessionState {
         self.header.updated_at = Some(now.to_string());
         self.refresh_branch_header_fields();
         record
+    }
+
+    /// Updates live `turn_status` (`idle` | `running` | `error`) on a side branch.
+    pub fn set_branch_turn_status(
+        &mut self,
+        branch_id: &str,
+        turn_status: BranchTurnStatus,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        let Some(branch) = self
+            .side_branches
+            .iter_mut()
+            .find(|b| b.branch_id == branch_id)
+        else {
+            return Vec::new();
+        };
+        if branch.turn_status == Some(turn_status) {
+            return Vec::new();
+        }
+        branch.turn_status = Some(turn_status);
+        branch.updated_at = Some(now.to_string());
+        self.header.updated_at = Some(now.to_string());
+        vec![TranscriptDeltaOp::SideBranchesReplace {
+            side_branches: self.side_branches.clone(),
+        }]
+    }
+
+    /// Increments the silent suppressed-questions counter when a side branch attempts an
+    /// interactive question/elicitation (`ask_question`) that cannot hijack mainline (ADR 0007 §2.3).
+    pub fn increment_branch_suppressed_questions(
+        &mut self,
+        branch_id: &str,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        let Some(branch) = self
+            .side_branches
+            .iter_mut()
+            .find(|b| b.branch_id == branch_id)
+        else {
+            return Vec::new();
+        };
+        branch.suppressed_questions_count = branch.suppressed_questions_count.saturating_add(1);
+        branch.updated_at = Some(now.to_string());
+        self.header.updated_at = Some(now.to_string());
+        vec![TranscriptDeltaOp::SideBranchesReplace {
+            side_branches: self.side_branches.clone(),
+        }]
     }
 
     /// Appends a follow-up user prompt inside an existing side branch (ADR 0007 M3).
@@ -330,8 +531,18 @@ impl SessionState {
         };
         self.entries.push(entry.clone());
         let mut ops = vec![TranscriptDeltaOp::EntryAppend { entry }];
+        let mut metadata_changed = false;
         if self.side_branches[idx].status == SideBranchStatus::Landed {
             self.side_branches[idx].status = SideBranchStatus::Active;
+            metadata_changed = true;
+        }
+        if self.side_branches[idx].summary_entry_id.is_some()
+            && !self.side_branches[idx].has_unlanded_updates
+        {
+            self.side_branches[idx].has_unlanded_updates = true;
+            metadata_changed = true;
+        }
+        if metadata_changed {
             self.side_branches[idx].updated_at = Some(now.to_string());
             self.refresh_branch_header_fields();
             ops.push(TranscriptDeltaOp::SideBranchesReplace {
@@ -395,6 +606,7 @@ impl SessionState {
             .position(|b| b.branch_id == branch_id && b.status == SideBranchStatus::Detached)?;
         self.side_branches[idx].status = SideBranchStatus::Active;
         self.side_branches[idx].detached_at_epoch = None;
+        self.side_branches[idx].turn_status = Some(BranchTurnStatus::Idle);
         self.side_branches[idx].updated_at = Some(now.to_string());
 
         let mut ops = Vec::new();
@@ -469,6 +681,7 @@ impl SessionState {
             detached: false,
             detached_at_epoch: None,
             summary_of_branch_id: None,
+            landed_by: None,
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]
@@ -526,11 +739,278 @@ impl SessionState {
         vec![TranscriptDeltaOp::EntryAppend { entry }]
     }
 
-    /// Finalizes any open streaming assistant/thought entries belonging to `branch_id`.
+    /// Appends or updates a `ToolCall` entry strictly scoped to `branch_id` without
+    /// touching canonical mainline `header.entry_count`, `activity_state`, or `plan`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_branch_tool_call(
+        &mut self,
+        branch_id: &str,
+        agent_id: &str,
+        tool_call_id: &str,
+        title: &str,
+        kind: &Option<String>,
+        status: ToolCallStatus,
+        locations: &[ToolCallLocation],
+        content: &[ToolCallContent],
+        raw_input: &Option<Value>,
+        raw_output: &Option<Value>,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        self.header.updated_at = Some(now.to_string());
+        if let Some(TranscriptEntry::ToolCall {
+            id,
+            title: cur_title,
+            kind: cur_kind,
+            status: cur_status,
+            locations: cur_locs,
+            content: cur_content,
+            raw_input: cur_in,
+            raw_output: cur_out,
+            ..
+        }) = self.find_branch_tool_call_mut(branch_id, tool_call_id)
+        {
+            *cur_title = title.to_string();
+            if kind.is_some() {
+                *cur_kind = kind.clone();
+            }
+            *cur_status = status;
+            if !locations.is_empty() {
+                *cur_locs = locations.to_vec();
+            }
+            if !content.is_empty() {
+                *cur_content = content.to_vec();
+            }
+            if raw_input.is_some() {
+                *cur_in = raw_input.clone();
+            }
+            if raw_output.is_some() {
+                *cur_out = raw_output.clone();
+            }
+            let entry_id = id.clone();
+            return vec![TranscriptDeltaOp::ToolCallPatch {
+                entry_id,
+                tool_call_id: tool_call_id.to_string(),
+                title: Some(title.to_string()),
+                kind: kind.clone(),
+                status: Some(status),
+                locations: (!locations.is_empty()).then(|| locations.to_vec()),
+                content: (!content.is_empty()).then(|| content.to_vec()),
+                raw_input: raw_input.clone(),
+                raw_output: raw_output.clone(),
+                terminal_output_delta: None,
+                terminal_meta_id: None,
+                terminal_exit_code: None,
+            }];
+        }
+
+        let entry_id = self.next_entry_id("br_tool");
+        let entry = TranscriptEntry::ToolCall {
+            id: entry_id,
+            timestamp: now.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            title: title.to_string(),
+            kind: kind.clone(),
+            status,
+            locations: locations.to_vec(),
+            content: content.to_vec(),
+            raw_input: raw_input.clone(),
+            raw_output: raw_output.clone(),
+            agent_id: Some(agent_id.to_string()),
+            branch_id: Some(branch_id.to_string()),
+            detached: false,
+            detached_at_epoch: None,
+        };
+        self.entries.push(entry.clone());
+        vec![TranscriptDeltaOp::EntryAppend { entry }]
+    }
+
+    /// Patches or synthesizes a `ToolCallUpdate` strictly scoped to `branch_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_branch_tool_call_update(
+        &mut self,
+        branch_id: &str,
+        agent_id: &str,
+        tool_call_id: &str,
+        title: &Option<String>,
+        kind: &Option<String>,
+        status: Option<ToolCallStatus>,
+        locations: &Option<Vec<ToolCallLocation>>,
+        content: &Option<Vec<ToolCallContent>>,
+        raw_input: &Option<Value>,
+        raw_output: &Option<Value>,
+        terminal_meta_id: &Option<String>,
+        terminal_output_delta: &Option<String>,
+        terminal_exit_code: Option<i32>,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        self.header.updated_at = Some(now.to_string());
+        if let Some(TranscriptEntry::ToolCall {
+            id,
+            title: cur_title,
+            kind: cur_kind,
+            status: cur_status,
+            locations: cur_locs,
+            content: cur_content,
+            raw_input: cur_in,
+            raw_output: cur_out,
+            ..
+        }) = self.find_branch_tool_call_mut(branch_id, tool_call_id)
+        {
+            if let Some(t) = title {
+                *cur_title = t.clone();
+            }
+            if let Some(k) = kind {
+                *cur_kind = Some(k.clone());
+            }
+            if let Some(st) = status {
+                *cur_status = st;
+            }
+            if let Some(locs) = locations {
+                *cur_locs = locs.clone();
+            }
+            if let Some(cnt) = content {
+                *cur_content = cnt.clone();
+            }
+            if let Some(ri) = raw_input {
+                *cur_in = Some(ri.clone());
+            }
+            if let Some(ro) = raw_output {
+                *cur_out = Some(ro.clone());
+            }
+            if terminal_output_delta.is_some() || terminal_exit_code.is_some() {
+                apply_terminal_meta_to_content(
+                    cur_content,
+                    terminal_meta_id.as_deref().unwrap_or(tool_call_id),
+                    terminal_output_delta.as_deref(),
+                    terminal_exit_code,
+                );
+            }
+            let entry_id = id.clone();
+            return vec![TranscriptDeltaOp::ToolCallPatch {
+                entry_id,
+                tool_call_id: tool_call_id.to_string(),
+                title: title.clone(),
+                kind: kind.clone(),
+                status,
+                locations: locations.clone(),
+                content: content.clone(),
+                raw_input: raw_input.clone(),
+                raw_output: raw_output.clone(),
+                terminal_output_delta: terminal_output_delta.clone(),
+                terminal_meta_id: terminal_meta_id.clone(),
+                terminal_exit_code,
+            }];
+        }
+
+        let mut initial_content = content.clone().unwrap_or_default();
+        if terminal_output_delta.is_some() || terminal_exit_code.is_some() {
+            apply_terminal_meta_to_content(
+                &mut initial_content,
+                terminal_meta_id.as_deref().unwrap_or(tool_call_id),
+                terminal_output_delta.as_deref(),
+                terminal_exit_code,
+            );
+        }
+        let entry_id = self.next_entry_id("br_tool");
+        let entry = TranscriptEntry::ToolCall {
+            id: entry_id,
+            timestamp: now.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            title: title.clone().unwrap_or_else(|| "Tool call".to_string()),
+            kind: kind.clone(),
+            status: status.unwrap_or(ToolCallStatus::InProgress),
+            locations: locations.clone().unwrap_or_default(),
+            content: initial_content,
+            raw_input: raw_input.clone(),
+            raw_output: raw_output.clone(),
+            agent_id: Some(agent_id.to_string()),
+            branch_id: Some(branch_id.to_string()),
+            detached: false,
+            detached_at_epoch: None,
+        };
+        self.entries.push(entry.clone());
+        vec![TranscriptDeltaOp::EntryAppend { entry }]
+    }
+
+    fn find_branch_tool_call_mut(
+        &mut self,
+        branch_id: &str,
+        tool_call_id: &str,
+    ) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().rev().find(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::ToolCall {
+                    tool_call_id: id,
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                } if id == tool_call_id && bid == branch_id
+            )
+        })
+    }
+
+    /// Stamps `turn_usage` / `turn_duration_ms` onto the latest active `AssistantMessage` in `branch_id`.
+    pub fn apply_branch_turn_usage(
+        &mut self,
+        branch_id: &str,
+        usage: Option<TokenUsage>,
+        turn_duration_ms: Option<u64>,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        if usage.is_none() && turn_duration_ms.is_none() {
+            return Vec::new();
+        }
+        if let Some(TranscriptEntry::AssistantMessage {
+            id,
+            turn_usage,
+            turn_duration_ms: dur,
+            is_streaming,
+            ..
+        }) = self.entries.iter_mut().rev().find(|e| {
+            matches!(
+                e,
+                TranscriptEntry::AssistantMessage {
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                } if bid == branch_id
+            )
+        }) {
+            if usage.is_some() {
+                *turn_usage = usage.clone();
+            }
+            if turn_duration_ms.is_some() {
+                *dur = turn_duration_ms;
+            }
+            return vec![TranscriptDeltaOp::EntryFinalize {
+                entry_id: id.clone(),
+                completed_at: Some(now.to_string()),
+                is_streaming: *is_streaming,
+                exit_code: None,
+                duration_ms: None,
+                turn_usage: usage,
+                turn_duration_ms,
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Finalizes any open streaming assistant/thought/tool entries belonging to `branch_id`.
     pub fn finalize_branch_streaming(
         &mut self,
         branch_id: &str,
         now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        self.finalize_branch_open_entries(branch_id, now, ToolCallStatus::Completed)
+    }
+
+    /// Finalizes open streaming assistant/thought entries and unresolved tool calls scoped to `branch_id`.
+    pub fn finalize_branch_open_entries(
+        &mut self,
+        branch_id: &str,
+        now: &str,
+        tool_terminal_status: ToolCallStatus,
     ) -> Vec<TranscriptDeltaOp> {
         let mut ops = Vec::new();
         for entry in &mut self.entries {
@@ -569,35 +1049,50 @@ impl SessionState {
                         turn_duration_ms: None,
                     });
                 }
+                TranscriptEntry::ToolCall {
+                    id,
+                    tool_call_id,
+                    status,
+                    branch_id: Some(bid),
+                    ..
+                } if bid == branch_id
+                    && matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress) =>
+                {
+                    *status = tool_terminal_status;
+                    ops.push(TranscriptDeltaOp::ToolCallPatch {
+                        entry_id: id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        title: None,
+                        kind: None,
+                        status: Some(tool_terminal_status),
+                        locations: None,
+                        content: None,
+                        raw_input: None,
+                        raw_output: None,
+                        terminal_output_delta: None,
+                        terminal_meta_id: None,
+                        terminal_exit_code: None,
+                    });
+                }
                 _ => {}
             }
         }
         ops
     }
 
-    /// Lands a side branch back onto canonical `main` (ADR 0007 M2).
-    ///
-    /// - When `summary_text` is explicitly supplied, lands that concise return message with a
-    ///   `summary_of_branch_id` link back to the full branch transcript.
-    /// - Otherwise, inspects the branch's assistant replies and turn count: single-turn replies
-    ///   within `direct_insert_max_chars` insert directly onto `main` (`direct_inserted = true`);
-    ///   longer or multi-turn branches insert a concise excerpt linked to the full branch index.
-    pub fn land_side_branch(
-        &mut self,
+    fn resolve_landed_text(
+        &self,
         branch_id: &str,
         summary_text: Option<String>,
         direct_insert_max_chars: Option<usize>,
-        switch_adopted: bool,
-        replace_summary_entry_id: Option<String>,
-        now: &str,
-    ) -> Option<BranchLandOutcome> {
-        let branch_idx = self
-            .side_branches
-            .iter()
-            .position(|b| b.branch_id == branch_id && b.status != SideBranchStatus::Detached)?;
-        let agent_profile_id = self.side_branches[branch_idx].agent_profile_id.clone();
-        let anchor_entry_id = self.side_branches[branch_idx].anchor_entry_id.clone();
-        let own_existing_summary_id = self.side_branches[branch_idx].summary_entry_id.clone();
+    ) -> Result<(String, bool), BranchLandError> {
+        let threshold = resolve_direct_insert_max_chars(direct_insert_max_chars);
+        if let Some(explicit) = summary_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok((explicit, false));
+        }
 
         let branch_messages: Vec<&str> = self
             .entries
@@ -608,53 +1103,124 @@ impl SessionState {
                     branch_id: Some(bid),
                     detached: false,
                     ..
-                } if bid == branch_id => Some(text.as_str()),
+                } if bid == branch_id => {
+                    let t = text.trim();
+                    (!t.is_empty()).then_some(t)
+                }
                 _ => None,
             })
             .collect();
 
-        let threshold = resolve_direct_insert_max_chars(direct_insert_max_chars);
-        let (landed_text, direct_inserted) = if let Some(explicit) = summary_text
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            (explicit, false)
-        } else {
-            let latest = branch_messages.last().copied().unwrap_or("").trim();
-            let char_count = latest.chars().count();
-            if branch_messages.len() <= 1 && char_count <= threshold {
-                (latest.to_string(), true)
-            } else {
-                let excerpt: String = latest.chars().take(threshold).collect();
-                (format!("{excerpt}…"), false)
-            }
+        let Some(latest) = branch_messages.last().copied() else {
+            return Err(BranchLandError::EmptyBranch(branch_id.to_string()));
         };
 
-        // Determine if this land replaces an existing mainline entry (re-land of this branch
-        // or switch-adopted replacement of a sibling branch at the same anchor).
-        let sibling_summary_to_replace = if switch_adopted {
-            self.side_branches.iter().find_map(|b| {
-                if b.branch_id != branch_id
-                    && b.anchor_entry_id == anchor_entry_id
-                    && b.status == SideBranchStatus::Landed
-                {
-                    b.summary_entry_id.clone()
-                } else {
-                    None
-                }
-            })
+        let char_count = latest.chars().count();
+        if branch_messages.len() <= 1 && char_count <= threshold {
+            Ok((latest.to_string(), true))
+        } else if char_count <= threshold {
+            Ok((latest.to_string(), false))
         } else {
-            None
+            Ok((truncate_clean_boundary(latest, threshold), false))
+        }
+    }
+
+    /// Lands a side branch back onto canonical `main` (`session.branch.land`, ADR 0007 M2/M3).
+    ///
+    /// Returns [`Err(BranchLandError::EmptyBranch)`] when the branch has no non-empty assistant
+    /// output and no explicit `summary_text` was supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_land_side_branch(
+        &mut self,
+        branch_id: &str,
+        summary_text: Option<String>,
+        direct_insert_max_chars: Option<usize>,
+        switch_adopted: bool,
+        replace_summary_entry_id: Option<String>,
+        landed_by: Option<BranchLandedBy>,
+        now: &str,
+    ) -> Result<BranchLandOutcome, BranchLandError> {
+        let branch_idx = self
+            .side_branches
+            .iter()
+            .position(|b| b.branch_id == branch_id && b.status != SideBranchStatus::Detached)
+            .ok_or_else(|| BranchLandError::NotFound(branch_id.to_string()))?;
+
+        let (landed_text, direct_inserted) =
+            self.resolve_landed_text(branch_id, summary_text, direct_insert_max_chars)?;
+
+        let agent_profile_id = self.side_branches[branch_idx].agent_profile_id.clone();
+        let anchor_entry_id = self.side_branches[branch_idx].anchor_entry_id.clone();
+        let own_existing_summary_id = self.side_branches[branch_idx].summary_entry_id.clone();
+
+        // Collect ALL landed sibling summary entry IDs at the same anchor when switching adopted
+        // so that 2+ previously landed siblings leave zero orphaned mainline entries.
+        let sibling_summary_ids: Vec<String> = if switch_adopted {
+            self.side_branches
+                .iter()
+                .filter_map(|b| {
+                    if b.branch_id != branch_id
+                        && b.anchor_entry_id == anchor_entry_id
+                        && b.status == SideBranchStatus::Landed
+                    {
+                        b.summary_entry_id.clone()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
+
+        let first_sibling_summary_id = sibling_summary_ids.first().cloned();
         let target_replace_id = replace_summary_entry_id
             .or(own_existing_summary_id)
-            .or(sibling_summary_to_replace);
+            .or(first_sibling_summary_id);
 
         let existing_entry_idx = target_replace_id.as_deref().and_then(|eid| {
             self.entries
                 .iter()
                 .position(|e| entry_id_of(e) == eid && !entry_is_detached(e))
         });
+
+        let replaced_existing_id =
+            existing_entry_idx.map(|eidx| entry_id_of(&self.entries[eidx]).to_string());
+
+        // Any other landed sibling summary entry NOT being overwritten in place must be detached.
+        let extra_detach_ids: Vec<String> = sibling_summary_ids
+            .into_iter()
+            .filter(|sid| replaced_existing_id.as_deref() != Some(sid.as_str()))
+            .collect();
+
+        let mutated_existing_mainline =
+            existing_entry_idx.is_some() || !extra_detach_ids.is_empty();
+        if mutated_existing_mainline {
+            self.mainline_epoch = self.mainline_epoch.saturating_add(1);
+            for handle in &mut self.branch_handles {
+                if handle.branch_id == "main"
+                    && handle.status == BranchHandleStatus::Active
+                    && handle.mainline_epoch < self.mainline_epoch
+                {
+                    handle.status = BranchHandleStatus::Invalidated;
+                }
+            }
+        }
+        let current_epoch = self.mainline_epoch;
+
+        let mut ops = Vec::new();
+        if !extra_detach_ids.is_empty() {
+            let detach_set: HashSet<&str> = extra_detach_ids.iter().map(String::as_str).collect();
+            for entry in &mut self.entries {
+                if !entry_is_detached(entry) && detach_set.contains(entry_id_of(entry)) {
+                    set_entry_detached(entry, true, Some(current_epoch));
+                    ops.push(TranscriptDeltaOp::EntryUpdate {
+                        entry_id: entry_id_of(entry).to_string(),
+                        entry: entry.clone(),
+                    });
+                }
+            }
+        }
 
         let (summary_entry_id, summary_entry, replaced_existing, primary_op) =
             if let Some(eidx) = existing_entry_idx {
@@ -674,6 +1240,7 @@ impl SessionState {
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(branch_id.to_string()),
+                    landed_by,
                 };
                 self.entries[eidx] = updated.clone();
                 (
@@ -702,6 +1269,7 @@ impl SessionState {
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(branch_id.to_string()),
+                    landed_by,
                 };
                 self.entries.push(created.clone());
                 (
@@ -711,6 +1279,7 @@ impl SessionState {
                     TranscriptDeltaOp::EntryAppend { entry: created },
                 )
             };
+        ops.push(primary_op);
 
         if switch_adopted {
             for sibling in &mut self.side_branches {
@@ -720,6 +1289,7 @@ impl SessionState {
                 {
                     sibling.status = SideBranchStatus::Active;
                     sibling.summary_entry_id = None;
+                    sibling.landed_by = None;
                     sibling.updated_at = Some(now.to_string());
                 }
             }
@@ -728,24 +1298,291 @@ impl SessionState {
         if let Some(branch) = self.side_branches.get_mut(branch_idx) {
             branch.status = SideBranchStatus::Landed;
             branch.summary_entry_id = Some(summary_entry_id.clone());
+            branch.landed_by = landed_by;
+            branch.has_unlanded_updates = false;
             branch.updated_at = Some(now.to_string());
+        }
+        if !self
+            .header
+            .participating_agent_ids
+            .iter()
+            .any(|p| p == &agent_profile_id)
+        {
+            self.header
+                .participating_agent_ids
+                .push(agent_profile_id.clone());
         }
         self.header.updated_at = Some(now.to_string());
         self.refresh_branch_header_fields();
 
-        let ops = vec![
-            primary_op,
-            TranscriptDeltaOp::SideBranchesReplace {
-                side_branches: self.side_branches.clone(),
-            },
-        ];
+        ops.push(TranscriptDeltaOp::SideBranchesReplace {
+            side_branches: self.side_branches.clone(),
+        });
+        if mutated_existing_mainline {
+            ops.push(TranscriptDeltaOp::BranchHandlesReplace {
+                branch_handles: self.branch_handles.clone(),
+            });
+        }
 
-        Some(BranchLandOutcome {
+        Ok(BranchLandOutcome {
             summary_entry,
             summary_entry_id,
             direct_inserted,
             replaced_existing,
+            mutated_existing_mainline,
+            mainline_epoch: current_epoch,
             agent_profile_id,
+            ops,
+        })
+    }
+
+    /// Backward-compatible wrapper around [`Self::try_land_side_branch`].
+    pub fn land_side_branch(
+        &mut self,
+        branch_id: &str,
+        summary_text: Option<String>,
+        direct_insert_max_chars: Option<usize>,
+        switch_adopted: bool,
+        replace_summary_entry_id: Option<String>,
+        now: &str,
+    ) -> Option<BranchLandOutcome> {
+        self.try_land_side_branch(
+            branch_id,
+            summary_text,
+            direct_insert_max_chars,
+            switch_adopted,
+            replace_summary_entry_id,
+            None,
+            now,
+        )
+        .ok()
+    }
+
+    /// Atomically lands multiple side branches onto `main` in exact caller-specified order
+    /// (`session.branch.land_batch`, ADR 0007).
+    ///
+    /// Pre-validates all requested branches before mutating state so partial failures cannot
+    /// leave half-landed state. When `switch_adopted == true`, detaches ALL previously landed
+    /// siblings at any touched anchor that are NOT part of `branch_ids` and increments
+    /// `mainline_epoch` once.
+    pub fn try_land_side_branches_batch(
+        &mut self,
+        branch_ids: &[String],
+        summary_texts: &BTreeMap<String, String>,
+        direct_insert_max_chars: Option<usize>,
+        switch_adopted: bool,
+        landed_by: Option<BranchLandedBy>,
+        now: &str,
+    ) -> Result<BranchLandBatchOutcome, BranchLandError> {
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for bid in branch_ids {
+            let trimmed = bid.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                ordered_ids.push(trimmed.to_string());
+            }
+        }
+        if ordered_ids.is_empty() {
+            return Err(BranchLandError::NotFound(String::new()));
+        }
+
+        // Pre-validate every requested branch before mutating anything.
+        struct PreparedItem {
+            branch_id: String,
+            agent_profile_id: String,
+            own_existing_summary_id: Option<String>,
+            landed_text: String,
+            direct_inserted: bool,
+        }
+        let mut prepared = Vec::with_capacity(ordered_ids.len());
+        let mut touched_anchors = HashSet::new();
+        for bid in &ordered_ids {
+            let Some(branch) = self
+                .side_branches
+                .iter()
+                .find(|b| b.branch_id == *bid && b.status != SideBranchStatus::Detached)
+            else {
+                return Err(BranchLandError::NotFound(bid.clone()));
+            };
+            let explicit = summary_texts.get(bid).cloned();
+            let (landed_text, direct_inserted) =
+                self.resolve_landed_text(bid, explicit, direct_insert_max_chars)?;
+            touched_anchors.insert(branch.anchor_entry_id.clone());
+            prepared.push(PreparedItem {
+                branch_id: bid.clone(),
+                agent_profile_id: branch.agent_profile_id.clone(),
+                own_existing_summary_id: branch.summary_entry_id.clone(),
+                landed_text,
+                direct_inserted,
+            });
+        }
+
+        let selected_set: HashSet<&str> = ordered_ids.iter().map(String::as_str).collect();
+        let mut superseded_summary_ids: Vec<String> = Vec::new();
+        if switch_adopted {
+            for sibling in &self.side_branches {
+                if !selected_set.contains(sibling.branch_id.as_str())
+                    && touched_anchors.contains(&sibling.anchor_entry_id)
+                    && sibling.status == SideBranchStatus::Landed
+                {
+                    if let Some(sid) = &sibling.summary_entry_id {
+                        superseded_summary_ids.push(sid.clone());
+                    }
+                }
+            }
+        }
+
+        let any_in_place_reland = prepared.iter().any(|item| {
+            item.own_existing_summary_id.as_deref().is_some_and(|eid| {
+                self.entries
+                    .iter()
+                    .any(|e| entry_id_of(e) == eid && !entry_is_detached(e))
+            })
+        });
+        let mutated_existing_mainline = any_in_place_reland || !superseded_summary_ids.is_empty();
+        if mutated_existing_mainline {
+            self.mainline_epoch = self.mainline_epoch.saturating_add(1);
+            for handle in &mut self.branch_handles {
+                if handle.branch_id == "main"
+                    && handle.status == BranchHandleStatus::Active
+                    && handle.mainline_epoch < self.mainline_epoch
+                {
+                    handle.status = BranchHandleStatus::Invalidated;
+                }
+            }
+        }
+        let current_epoch = self.mainline_epoch;
+
+        let mut ops = Vec::new();
+        if !superseded_summary_ids.is_empty() {
+            let detach_set: HashSet<&str> =
+                superseded_summary_ids.iter().map(String::as_str).collect();
+            for entry in &mut self.entries {
+                if !entry_is_detached(entry) && detach_set.contains(entry_id_of(entry)) {
+                    set_entry_detached(entry, true, Some(current_epoch));
+                    ops.push(TranscriptDeltaOp::EntryUpdate {
+                        entry_id: entry_id_of(entry).to_string(),
+                        entry: entry.clone(),
+                    });
+                }
+            }
+        }
+
+        if switch_adopted {
+            for sibling in &mut self.side_branches {
+                if !selected_set.contains(sibling.branch_id.as_str())
+                    && touched_anchors.contains(&sibling.anchor_entry_id)
+                    && sibling.status == SideBranchStatus::Landed
+                {
+                    sibling.status = SideBranchStatus::Active;
+                    sibling.summary_entry_id = None;
+                    sibling.landed_by = None;
+                    sibling.updated_at = Some(now.to_string());
+                }
+            }
+        }
+
+        let mut items = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let existing_idx = item.own_existing_summary_id.as_deref().and_then(|eid| {
+                self.entries
+                    .iter()
+                    .position(|e| entry_id_of(e) == eid && !entry_is_detached(e))
+            });
+            let (summary_entry_id, replaced_existing) = if let Some(eidx) = existing_idx {
+                let eid = entry_id_of(&self.entries[eidx]).to_string();
+                let updated = TranscriptEntry::AssistantMessage {
+                    id: eid.clone(),
+                    timestamp: now.to_string(),
+                    text: item.landed_text,
+                    is_streaming: false,
+                    message_id: None,
+                    agent_id: Some(item.agent_profile_id.clone()),
+                    model_id: None,
+                    model_label: None,
+                    turn_usage: None,
+                    turn_duration_ms: None,
+                    branch_id: None,
+                    detached: false,
+                    detached_at_epoch: None,
+                    summary_of_branch_id: Some(item.branch_id.clone()),
+                    landed_by,
+                };
+                self.entries[eidx] = updated.clone();
+                ops.push(TranscriptDeltaOp::EntryUpdate {
+                    entry_id: eid.clone(),
+                    entry: updated,
+                });
+                (eid, true)
+            } else {
+                let eid = self.next_entry_id("land");
+                let created = TranscriptEntry::AssistantMessage {
+                    id: eid.clone(),
+                    timestamp: now.to_string(),
+                    text: item.landed_text,
+                    is_streaming: false,
+                    message_id: None,
+                    agent_id: Some(item.agent_profile_id.clone()),
+                    model_id: None,
+                    model_label: None,
+                    turn_usage: None,
+                    turn_duration_ms: None,
+                    branch_id: None,
+                    detached: false,
+                    detached_at_epoch: None,
+                    summary_of_branch_id: Some(item.branch_id.clone()),
+                    landed_by,
+                };
+                self.entries.push(created.clone());
+                ops.push(TranscriptDeltaOp::EntryAppend { entry: created });
+                (eid, false)
+            };
+
+            if let Some(branch) = self
+                .side_branches
+                .iter_mut()
+                .find(|b| b.branch_id == item.branch_id)
+            {
+                branch.status = SideBranchStatus::Landed;
+                branch.summary_entry_id = Some(summary_entry_id.clone());
+                branch.landed_by = landed_by;
+                branch.has_unlanded_updates = false;
+                branch.updated_at = Some(now.to_string());
+            }
+            if !self
+                .header
+                .participating_agent_ids
+                .iter()
+                .any(|p| p == &item.agent_profile_id)
+            {
+                self.header
+                    .participating_agent_ids
+                    .push(item.agent_profile_id.clone());
+            }
+            items.push(BranchLandBatchItemOutcome {
+                branch_id: item.branch_id,
+                summary_entry_id,
+                direct_inserted: item.direct_inserted,
+                replaced_existing,
+                agent_profile_id: item.agent_profile_id,
+            });
+        }
+
+        self.header.updated_at = Some(now.to_string());
+        self.refresh_branch_header_fields();
+        ops.push(TranscriptDeltaOp::SideBranchesReplace {
+            side_branches: self.side_branches.clone(),
+        });
+        if mutated_existing_mainline {
+            ops.push(TranscriptDeltaOp::BranchHandlesReplace {
+                branch_handles: self.branch_handles.clone(),
+            });
+        }
+
+        Ok(BranchLandBatchOutcome {
+            items,
+            mutated_existing_mainline,
+            mainline_epoch: current_epoch,
             ops,
         })
     }
@@ -762,6 +1599,7 @@ impl SessionState {
 
         self.side_branches[branch_idx].status = SideBranchStatus::Detached;
         self.side_branches[branch_idx].detached_at_epoch = Some(epoch);
+        self.side_branches[branch_idx].turn_status = Some(BranchTurnStatus::Idle);
         self.side_branches[branch_idx].updated_at = Some(now.to_string());
 
         let mut detached_entry_ids = Vec::new();
@@ -839,19 +1677,47 @@ impl SessionState {
                         && branch_id.map_or(true, |cur| b.branch_id != cur)
                 })
                 .map(|b| {
-                    let preview = b
+                    let message_count = self
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            !entry_is_detached(e)
+                                && entry_branch_id(e) == Some(b.branch_id.as_str())
+                        })
+                        .count() as u32;
+
+                    let preview_entry = b
                         .summary_entry_id
                         .as_deref()
-                        .and_then(|sid| self.entries.iter().find(|e| entry_id_of(e) == sid))
-                        .map(|e| {
-                            let raw = entry_searchable_text(e);
-                            let trimmed = raw.trim();
-                            if trimmed.chars().count() > 200 {
-                                format!("{}…", trimmed.chars().take(200).collect::<String>())
-                            } else {
-                                trimmed.to_string()
-                            }
+                        .and_then(|sid| {
+                            self.entries
+                                .iter()
+                                .find(|e| entry_id_of(e) == sid && !entry_is_detached(e))
+                        })
+                        .or_else(|| {
+                            self.entries.iter().rev().find(|e| {
+                                matches!(
+                                    e,
+                                    TranscriptEntry::AssistantMessage {
+                                        branch_id: Some(bid),
+                                        detached: false,
+                                        text,
+                                        ..
+                                    } if bid == &b.branch_id && !text.trim().is_empty()
+                                )
+                            })
                         });
+
+                    let preview = preview_entry.map(|e| {
+                        let raw = entry_searchable_text(e);
+                        let trimmed = raw.trim();
+                        if trimmed.chars().count() > 240 {
+                            truncate_clean_boundary(trimmed, 240)
+                        } else {
+                            trimmed.to_string()
+                        }
+                    });
+
                     SideBranchSummaryIndex {
                         branch_id: b.branch_id.clone(),
                         agent_profile_id: b.agent_profile_id.clone(),
@@ -859,6 +1725,8 @@ impl SessionState {
                         anchor_entry_id: b.anchor_entry_id.clone(),
                         summary_entry_id: b.summary_entry_id.clone(),
                         summary_preview: preview,
+                        turn_status: b.turn_status.or(Some(BranchTurnStatus::Idle)),
+                        message_count: Some(message_count),
                     }
                 })
                 .collect()
