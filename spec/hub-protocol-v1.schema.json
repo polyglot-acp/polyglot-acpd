@@ -237,6 +237,18 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchPeekResult" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "session.branch.send" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchSendRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.update" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchUpdateRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.restore" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchRestoreRequest" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "prompt.send" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/PromptSendRequest" } } }
     },
@@ -383,6 +395,9 @@
         "session.branch.prune",
         "session.branch.peek",
         "session.branch.peek.result",
+        "session.branch.send",
+        "session.branch.update",
+        "session.branch.restore",
         "session.shell",
         "shell.highlight",
         "shell.complete",
@@ -1273,6 +1288,11 @@
         "worktreePath": { "type": ["string", "null"] },
         "summaryEntryId": { "type": ["string", "null"] },
         "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 },
+        "pinned": { "type": "boolean" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": ["string", "null"], "format": "date-time" }
       }
@@ -1920,7 +1940,9 @@
         "branchId": { "type": "string", "minLength": 1 },
         "summaryText": { "type": ["string", "null"] },
         "directInsertMaxChars": { "type": ["integer", "null"], "minimum": 1 },
-        "disposeUpstream": { "type": "boolean" }
+        "disposeUpstream": { "type": "boolean" },
+        "switchAdopted": { "type": "boolean" },
+        "replaceSummaryEntryId": { "type": ["string", "null"] }
       }
     },
     "SessionBranchLandResult": {
@@ -1932,7 +1954,8 @@
         "branchId": { "type": "string" },
         "summaryEntryId": { "type": "string" },
         "directInserted": { "type": "boolean" },
-        "disposedUpstream": { "type": "boolean" }
+        "disposedUpstream": { "type": "boolean" },
+        "replacedExisting": { "type": "boolean" }
       }
     },
     "SessionBranchPruneRequest": {
@@ -1966,7 +1989,8 @@
         "sessionId": { "type": "string", "minLength": 1 },
         "branchId": { "type": ["string", "null"] },
         "sinceEntryId": { "type": ["string", "null"] },
-        "includeSiblingSummaries": { "type": "boolean" }
+        "includeSiblingSummaries": { "type": "boolean" },
+        "readBranchId": { "type": ["string", "null"] }
       }
     },
     "SessionBranchPeekResult": {
@@ -1983,7 +2007,52 @@
         "siblingSummaries": {
           "type": "array",
           "items": { "$ref": "#/$defs/SideBranchSummaryIndex" }
+        },
+        "peerEntries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TranscriptEntry" }
         }
+      }
+    },
+    "SessionBranchSendRequest": {
+      "type": "object",
+      "required": ["sessionId", "branchId", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string", "minLength": 1 },
+        "bypassPermissions": { "type": "boolean" },
+        "mcpServers": { "type": "array", "items": { "type": "object" } },
+        "systemPrompt": {},
+        "envOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "SessionBranchUpdateRequest": {
+      "type": "object",
+      "required": ["sessionId", "branchId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": "string", "minLength": 1 },
+        "title": { "type": ["string", "null"] },
+        "pinned": { "type": ["boolean", "null"] },
+        "tags": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "SessionBranchRestoreRequest": {
+      "type": "object",
+      "required": ["sessionId", "branchId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": "string", "minLength": 1 }
       }
     },
     "SessionSubscribeRequest": {

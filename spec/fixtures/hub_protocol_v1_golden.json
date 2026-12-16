@@ -555,6 +555,43 @@
           }
         ]
       }
+    },
+    "session_branch_send": {
+      "version": 1,
+      "id": "golden-branch-send-1",
+      "type": "session.branch.send",
+      "timestamp": "2026-12-16T12:02:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-codex-1",
+        "prompt": "Explore backpressure edge case in depth"
+      }
+    },
+    "session_branch_update": {
+      "version": 1,
+      "id": "golden-branch-update-1",
+      "type": "session.branch.update",
+      "timestamp": "2026-12-16T12:02:01Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-codex-1",
+        "title": "Perf deep dive",
+        "pinned": true,
+        "tags": ["perf", "reviewed"]
+      }
+    },
+    "session_branch_restore": {
+      "version": 1,
+      "id": "golden-branch-restore-1",
+      "type": "session.branch.restore",
+      "timestamp": "2026-12-16T12:02:02Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-agy-1"
+      }
     }
   }
 }

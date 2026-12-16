@@ -19,7 +19,8 @@ use crate::hub::{
     BranchTargetSpec, SessionBranchBroadcastRequest, SessionBranchBroadcastResult,
     SessionBranchDisposeRequest, SessionBranchDisposedEvent, SessionBranchForkRequest,
     SessionBranchLandRequest, SessionBranchLandResult, SessionBranchPeekRequest,
-    SessionBranchPeekResult, SessionBranchPruneRequest, SessionMainlineResetRequest,
+    SessionBranchPeekResult, SessionBranchPruneRequest, SessionBranchRestoreRequest,
+    SessionBranchSendRequest, SessionBranchUpdateRequest, SessionMainlineResetRequest,
     SessionMainlineResetResult, SessionMainlineUndoResetRequest, SideBranchRecord,
     TranscriptDeltaOp,
 };
@@ -530,6 +531,8 @@ impl AcpdEngine {
                 &req.branch_id,
                 req.summary_text,
                 req.direct_insert_max_chars,
+                req.switch_adopted,
+                req.replace_summary_entry_id,
                 &now,
             ) else {
                 self.emit_error(
@@ -569,6 +572,7 @@ impl AcpdEngine {
             summary_entry_id: outcome.summary_entry_id,
             direct_inserted: outcome.direct_inserted,
             disposed_upstream,
+            replaced_existing: outcome.replaced_existing,
         };
         self.emit_typed("session.branch.land.result", Some(corr_id), &res);
         self.emit(self.build_incremental_inventory_envelope().await);
@@ -641,16 +645,261 @@ impl AcpdEngine {
                 req.branch_id.as_deref(),
                 req.since_entry_id.as_deref(),
                 req.include_sibling_summaries,
+                req.read_branch_id.as_deref(),
             );
             SessionBranchPeekResult {
                 session_id: req.session_id,
                 mainline_epoch: data.mainline_epoch,
                 mainline_delta: data.mainline_delta,
                 sibling_summaries: data.sibling_summaries,
+                peer_entries: data.peer_entries,
             }
         };
 
         self.emit_typed("session.branch.peek.result", Some(corr_id), &result);
+    }
+
+    /// Sends an interactive multi-turn follow-up prompt inside an existing side branch
+    /// (`session.branch.send`, ADR 0007 M3). Reuses the branch's live ACP session when open,
+    /// or reconnects cleanly with branch handoff history when cold.
+    pub(super) async fn handle_session_branch_send(
+        &self,
+        corr_id: String,
+        req: SessionBranchSendRequest,
+    ) {
+        let now = now_rfc3339();
+        let (
+            branch,
+            header,
+            existing_live,
+            cwd,
+            handoff_summary,
+            mcp_servers,
+            system_prompt,
+            env_overrides,
+        ) = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let Some((branch, ops)) =
+                sess.state
+                    .apply_branch_user_prompt(&req.branch_id, req.prompt.clone(), &now)
+            else {
+                self.emit_error(
+                    corr_id,
+                    "not_found",
+                    format!(
+                        "active side branch \"{}\" not found in session \"{}\"",
+                        req.branch_id, req.session_id
+                    ),
+                );
+                return;
+            };
+            self.push_ops_and_maybe_flush(sess, ops);
+
+            let live_pair = sess.live_branches.get(&req.branch_id).and_then(|live| {
+                if live.client.peer().is_closed() {
+                    return None;
+                }
+                let acp_sid = sess
+                    .state
+                    .branch_handles
+                    .iter()
+                    .rev()
+                    .find(|h| {
+                        h.branch_id == req.branch_id && h.status == BranchHandleStatus::Active
+                    })
+                    .map(|h| h.acp_session_id.clone())?;
+                Some((live.client.clone(), acp_sid))
+            });
+
+            // If cold, build context from active mainline up to anchor + prior entries in this branch.
+            let cold_context = if live_pair.is_none() {
+                let mut combined = Vec::new();
+                for e in &sess.state.entries {
+                    if entry_is_detached(e) {
+                        continue;
+                    }
+                    let is_main = entry_branch_id(e).is_none();
+                    let is_this_branch = entry_branch_id(e) == Some(req.branch_id.as_str());
+                    if is_main || is_this_branch {
+                        combined.push(e.clone());
+                    }
+                }
+                if !combined.is_empty() {
+                    combined.pop(); // exclude the prompt just appended
+                }
+                build_handoff_summary(&combined, false)
+            } else {
+                None
+            };
+
+            let cwd = branch
+                .worktree_path
+                .clone()
+                .unwrap_or_else(|| sess.state.header.workspace_path.clone());
+            let mcp = if req.mcp_servers.is_empty() {
+                sess.mcp_servers.clone()
+            } else {
+                req.mcp_servers.clone()
+            };
+            let sys_prompt = req
+                .system_prompt
+                .clone()
+                .or_else(|| sess.system_prompt.clone());
+            let mut env = sess.env_overrides.clone();
+            env.extend(req.env_overrides.clone());
+            (
+                branch,
+                sess.state.header.clone(),
+                live_pair,
+                cwd,
+                cold_context,
+                mcp,
+                sys_prompt,
+                env,
+            )
+        };
+
+        self.emit_ack(
+            corr_id,
+            Some("branch_turn_started".to_string()),
+            Some(header),
+        );
+
+        let engine = self.clone();
+        let session_id = req.session_id;
+        let branch_id = req.branch_id;
+        let prompt = req.prompt;
+        let bypass = req.bypass_permissions;
+
+        tokio::spawn(async move {
+            if let Some((client, acp_sid)) = existing_live {
+                let blocks = vec![ContentBlock::Text { text: prompt }];
+                if let Err(err) = client.prompt(&acp_sid, blocks).await {
+                    warn!("side branch {branch_id} follow-up prompt failed: {err}");
+                    engine
+                        .append_branch_error_note(
+                            &session_id,
+                            &branch_id,
+                            &branch.agent_profile_id,
+                            format!("Branch follow-up error: {err}"),
+                        )
+                        .await;
+                }
+                let now_done = now_rfc3339();
+                let mut map = engine.inner.sessions.lock().await;
+                if let Some(sess) = map.get_mut(&session_id) {
+                    let ops = sess.state.finalize_branch_streaming(&branch_id, &now_done);
+                    if !ops.is_empty() {
+                        engine.push_ops_and_maybe_flush(sess, ops);
+                    }
+                }
+            } else {
+                let target = BranchTargetSpec {
+                    agent_profile_id: branch.agent_profile_id.clone(),
+                    title: branch.title.clone(),
+                    worktree_path: branch.worktree_path.clone(),
+                    bypass_permissions: bypass,
+                };
+                engine
+                    .run_side_branch_turn(SideBranchRunParams {
+                        session_id,
+                        branch,
+                        target,
+                        cwd,
+                        prompt,
+                        handoff_summary,
+                        mcp_servers,
+                        system_prompt,
+                        env_overrides,
+                        auto_land: false,
+                        direct_insert_max_chars: None,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    /// Updates curated Turn Graph metadata (title, pinned, tags) on a side branch (`session.branch.update`).
+    pub(super) async fn handle_session_branch_update(
+        &self,
+        corr_id: String,
+        req: SessionBranchUpdateRequest,
+    ) {
+        let now = now_rfc3339();
+        let header = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let Some(ops) = sess.state.update_side_branch(
+                &req.branch_id,
+                req.title,
+                req.pinned,
+                req.tags,
+                &now,
+            ) else {
+                self.emit_error(
+                    corr_id,
+                    "not_found",
+                    format!(
+                        "side branch \"{}\" not found in session \"{}\"",
+                        req.branch_id, req.session_id
+                    ),
+                );
+                return;
+            };
+            self.push_ops_and_maybe_flush(sess, ops);
+            sess.state.header.clone()
+        };
+        self.emit_ack(corr_id, Some("branch_updated".to_string()), Some(header));
+    }
+
+    /// Restores a previously pruned (`detached`) side branch (`session.branch.restore`, Undo prune).
+    pub(super) async fn handle_session_branch_restore(
+        &self,
+        corr_id: String,
+        req: SessionBranchRestoreRequest,
+    ) {
+        let now = now_rfc3339();
+        let header = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let Some(ops) = sess.state.restore_side_branch(&req.branch_id, &now) else {
+                self.emit_error(
+                    corr_id,
+                    "not_found",
+                    format!(
+                        "detached side branch \"{}\" not found in session \"{}\"",
+                        req.branch_id, req.session_id
+                    ),
+                );
+                return;
+            };
+            self.push_ops_and_maybe_flush(sess, ops);
+            sess.state.header.clone()
+        };
+        self.emit_ack(corr_id, Some("branch_restored".to_string()), Some(header));
+        self.emit(self.build_incremental_inventory_envelope().await);
     }
 
     /// Secondary lifecycle primitive for terminal side-branch disposal (ADR 0007):
@@ -990,6 +1239,8 @@ impl AcpdEngine {
                         &branch_id,
                         None,
                         direct_insert_max_chars,
+                        false,
+                        None,
                         &now_land,
                     ) {
                         self.push_ops_and_maybe_flush(sess, outcome.ops);
