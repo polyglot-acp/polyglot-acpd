@@ -226,11 +226,12 @@ impl SessionState {
         sender_device_name: Option<String>,
     ) -> Vec<TranscriptDeltaOp> {
         let mut ops = self.finalize_streaming_tail(now);
+        let prompt_text: String = text.into();
         let id = self.next_entry_id("user");
         let entry = TranscriptEntry::UserPrompt {
             id,
             timestamp: now.to_string(),
-            text: text.into(),
+            text: prompt_text.clone(),
             attachments,
             invoked_skill_label,
             compat_notice,
@@ -247,6 +248,12 @@ impl SessionState {
         self.header.updated_at = Some(now.to_string());
 
         ops.push(TranscriptDeltaOp::EntryAppend { entry });
+        if self.header.custom_title.is_none() && is_placeholder_title(&self.header.title) {
+            if let Some(fallback) = derive_prompt_fallback_title(&prompt_text) {
+                self.header.title = fallback.clone();
+                ops.push(TranscriptDeltaOp::TitleUpdate { title: fallback });
+            }
+        }
         ops.push(TranscriptDeltaOp::StatusUpdate {
             status: self.header.status,
             activity_state: self.header.activity_state,
@@ -366,10 +373,21 @@ impl SessionState {
                         .iter()
                         .filter(|e| matches!(e, TranscriptEntry::UserPrompt { .. }))
                         .count();
+                    let first_prompt_fallback = self.entries.iter().find_map(|e| match e {
+                        TranscriptEntry::UserPrompt { text, .. } => {
+                            derive_prompt_fallback_title(text)
+                        }
+                        _ => None,
+                    });
+                    let is_fallback_title = first_prompt_fallback
+                        .as_deref()
+                        .is_some_and(|fb| fb == self.header.title);
                     let can_accept_auto_title = self.header.custom_title.is_none()
                         && !is_multi_provider
                         && !is_polluted_handoff_title(t)
-                        && (is_placeholder_title(&self.header.title) || user_prompt_count <= 1);
+                        && (is_placeholder_title(&self.header.title)
+                            || is_fallback_title
+                            || user_prompt_count <= 1);
                     if can_accept_auto_title && self.header.title != t {
                         self.header.title = t.to_string();
                         ops.push(TranscriptDeltaOp::TitleUpdate {
@@ -1025,12 +1043,35 @@ fn apply_terminal_meta_to_content(
 }
 
 pub(crate) fn is_placeholder_title(title: &str) -> bool {
-    let lower = title.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || matches!(
-            lower.as_str(),
-            "new session" | "new conversation" | "untitled" | "session"
-        )
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "new session"
+            | "new desktop session"
+            | "new conversation"
+            | "untitled"
+            | "untitled session"
+            | "session"
+            | "新建会话"
+    )
+}
+
+pub(crate) fn derive_prompt_fallback_title(text: &str) -> Option<String> {
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if is_polluted_handoff_title(first_line) || is_placeholder_title(first_line) {
+        return None;
+    }
+    let mut chars = first_line.chars();
+    let prefix: String = chars.by_ref().take(72).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
+    }
 }
 
 fn is_polluted_handoff_title(title: &str) -> bool {
@@ -1735,5 +1776,74 @@ mod tests {
             assert_eq!(ac.name, ec["name"].as_str().unwrap());
             assert_eq!(ac.group.as_deref(), ec["group"].as_str());
         }
+    }
+
+    #[test]
+    fn placeholder_title_derives_first_prompt_and_upgrades_on_session_info_update() {
+        let now = "2026-12-16T08:00:00Z";
+        assert!(is_placeholder_title("Untitled session"));
+        assert!(is_placeholder_title("New Desktop Session"));
+        assert!(is_placeholder_title("新建会话"));
+
+        let mut state = SessionState::new(
+            "sess-title-flow",
+            None,
+            None,
+            "/workspace/demo",
+            "agy",
+            "Untitled session",
+            now,
+        );
+
+        let ops = state.apply_user_prompt(
+            "Investigate relay title sync\nmore details",
+            now,
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(state.header.title, "Investigate relay title sync");
+        assert!(state.header.custom_title.is_none());
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            TranscriptDeltaOp::TitleUpdate { title } if title == "Investigate relay title sync"
+        )));
+
+        // Even if a second prompt is sent before the delayed AI title arrives,
+        // the fallback title still upgrades cleanly while custom_title is None.
+        state.apply_user_prompt(
+            "Also check placeholder parity",
+            now,
+            false,
+            None,
+            None,
+            None,
+        );
+        let title_ops = state.apply_update(
+            &ParsedSessionUpdate::SessionInfoUpdate {
+                title: Some("Fix Remote Title Sync".to_string()),
+                thread_status: None,
+                goal: None,
+            },
+            now,
+        );
+        assert_eq!(state.header.title, "Fix Remote Title Sync");
+        assert!(title_ops.iter().any(|op| matches!(
+            op,
+            TranscriptDeltaOp::TitleUpdate { title } if title == "Fix Remote Title Sync"
+        )));
+
+        // Once upgraded (non-fallback) and >1 prompt, subsequent random updates do not overwrite.
+        let ignored = state.apply_update(
+            &ParsedSessionUpdate::SessionInfoUpdate {
+                title: Some("Unrelated Later Title".to_string()),
+                thread_status: None,
+                goal: None,
+            },
+            now,
+        );
+        assert!(ignored.is_empty());
+        assert_eq!(state.header.title, "Fix Remote Title Sync");
     }
 }
