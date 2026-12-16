@@ -20,7 +20,10 @@ use crate::hub::{
     TranscriptEntry,
 };
 
-pub use self::branch::{MainlineResetOutcome, MainlineResetUndoSnapshot, MainlineUndoOutcome};
+pub use self::branch::{
+    BranchLandOutcome, BranchPeekData, BranchPruneOutcome, MainlineResetOutcome,
+    MainlineResetUndoSnapshot, MainlineUndoOutcome,
+};
 
 /// Normalized in-memory state of a single Polyglot session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

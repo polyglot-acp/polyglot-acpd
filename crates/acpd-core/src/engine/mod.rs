@@ -245,6 +245,8 @@ pub(super) struct LiveAgentHandle {
 pub(super) struct ManagedSession {
     pub(super) state: SessionState,
     pub(super) live: Option<LiveAgentHandle>,
+    /// Dedicated per-side-branch live ACP handles keyed by `branch_id` (ADR 0007 M2).
+    pub(super) live_branches: HashMap<String, LiveAgentHandle>,
     pub(super) coalescer: DeltaCoalescer,
     pub(super) delta_ring: DeltaRingBuffer,
     pub(super) idempotency: IdempotencyWindow,
@@ -294,6 +296,7 @@ impl ManagedSession {
         Self {
             state,
             live: None,
+            live_branches: HashMap::new(),
             coalescer: DeltaCoalescer::new(coalesce_window_ms),
             delta_ring: DeltaRingBuffer::default(),
             idempotency: IdempotencyWindow::default(),
@@ -551,6 +554,21 @@ impl AcpdEngine {
             }
             InboundCommand::SessionBranchDispose(req) => {
                 self.handle_session_branch_dispose(corr_id, req).await
+            }
+            InboundCommand::SessionBranchBroadcast(req) => {
+                self.handle_session_branch_broadcast(corr_id, req).await
+            }
+            InboundCommand::SessionBranchFork(req) => {
+                self.handle_session_branch_fork(corr_id, req).await
+            }
+            InboundCommand::SessionBranchLand(req) => {
+                self.handle_session_branch_land(corr_id, req).await
+            }
+            InboundCommand::SessionBranchPrune(req) => {
+                self.handle_session_branch_prune(corr_id, req).await
+            }
+            InboundCommand::SessionBranchPeek(req) => {
+                self.handle_session_branch_peek(corr_id, req).await
             }
             InboundCommand::SessionEntryAppend(req) => {
                 self.handle_session_entry_append(corr_id, req).await

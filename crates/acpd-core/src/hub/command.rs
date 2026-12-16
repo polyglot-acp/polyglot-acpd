@@ -8,7 +8,9 @@ use super::{
     ProjectRemoveRequest, ProjectUpdateRequest, PromptCancelRequest, PromptQueueControlRequest,
     PromptSendRequest, ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest,
     ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest,
-    SendToSessionRequest, SessionBranchDisposeRequest, SessionConfigSetRequest,
+    SendToSessionRequest, SessionBranchBroadcastRequest, SessionBranchDisposeRequest,
+    SessionBranchForkRequest, SessionBranchLandRequest, SessionBranchPeekRequest,
+    SessionBranchPruneRequest, SessionConfigSetRequest,
     SessionCreateRequest, SessionDiffsReadRequest, SessionDisconnectRequest,
     SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest,
     SessionHydrateRequest, SessionIdRequest, SessionMainlineResetRequest,
@@ -48,6 +50,11 @@ pub enum InboundCommand {
     SessionMainlineReset(SessionMainlineResetRequest),
     SessionMainlineUndoReset(SessionMainlineUndoResetRequest),
     SessionBranchDispose(SessionBranchDisposeRequest),
+    SessionBranchBroadcast(SessionBranchBroadcastRequest),
+    SessionBranchFork(SessionBranchForkRequest),
+    SessionBranchLand(SessionBranchLandRequest),
+    SessionBranchPrune(SessionBranchPruneRequest),
+    SessionBranchPeek(SessionBranchPeekRequest),
     SessionEntryAppend(SessionEntryAppendRequest),
     SessionDiffsRead(SessionDiffsReadRequest),
     SessionSubscribe(SessionSubscribeRequest),
@@ -123,6 +130,21 @@ impl InboundCommand {
                 .map_err(decode),
             "session.branch.dispose" => serde_json::from_value(payload)
                 .map(Self::SessionBranchDispose)
+                .map_err(decode),
+            "session.branch.broadcast" => serde_json::from_value(payload)
+                .map(Self::SessionBranchBroadcast)
+                .map_err(decode),
+            "session.branch.fork" => serde_json::from_value(payload)
+                .map(Self::SessionBranchFork)
+                .map_err(decode),
+            "session.branch.land" => serde_json::from_value(payload)
+                .map(Self::SessionBranchLand)
+                .map_err(decode),
+            "session.branch.prune" => serde_json::from_value(payload)
+                .map(Self::SessionBranchPrune)
+                .map_err(decode),
+            "session.branch.peek" => serde_json::from_value(payload)
+                .map(Self::SessionBranchPeek)
                 .map_err(decode),
             "session.entry.append" => serde_json::from_value(payload)
                 .map(Self::SessionEntryAppend)

@@ -205,6 +205,38 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchDisposedEvent" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "session.branch.broadcast" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchBroadcastRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.broadcast.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchBroadcastResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.fork" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchForkRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.land" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchLandRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.land.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchLandResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.prune" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchPruneRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.peek" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchPeekRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.peek.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchPeekResult" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "prompt.send" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/PromptSendRequest" } } }
     },
@@ -343,6 +375,14 @@
         "session.mainline.undo_reset",
         "session.branch.dispose",
         "session.branch.disposed",
+        "session.branch.broadcast",
+        "session.branch.broadcast.result",
+        "session.branch.fork",
+        "session.branch.land",
+        "session.branch.land.result",
+        "session.branch.prune",
+        "session.branch.peek",
+        "session.branch.peek.result",
         "session.shell",
         "shell.highlight",
         "shell.complete",
@@ -1799,6 +1839,151 @@
         "reason": { "$ref": "#/$defs/BranchDisposalReason" },
         "closedUpstream": { "type": "boolean" },
         "deleteOutcome": { "$ref": "#/$defs/BranchDisposalOutcome" }
+      }
+    },
+    "BranchTargetSpec": {
+      "type": "object",
+      "required": ["agentProfileId"],
+      "additionalProperties": false,
+      "properties": {
+        "agentProfileId": { "type": "string", "minLength": 1 },
+        "title": { "type": ["string", "null"] },
+        "worktreePath": { "type": ["string", "null"] },
+        "bypassPermissions": { "type": "boolean" }
+      }
+    },
+    "SessionBranchBroadcastRequest": {
+      "type": "object",
+      "required": ["sessionId", "prompt", "targets"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "prompt": { "type": "string" },
+        "anchorEntryId": { "type": ["string", "null"] },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/BranchTargetSpec" }
+        },
+        "autoLand": { "type": "boolean" },
+        "fanoutDepth": { "type": "integer", "minimum": 0 },
+        "directInsertMaxChars": { "type": ["integer", "null"], "minimum": 1 },
+        "mcpServers": { "type": "array", "items": { "type": "object" } },
+        "systemPrompt": {},
+        "envOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "SessionBranchBroadcastResult": {
+      "type": "object",
+      "required": ["sessionId", "anchorEntryId", "mainlineEpoch", "branches"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "anchorEntryId": { "type": "string" },
+        "mainlineEpoch": { "type": "integer", "minimum": 0 },
+        "branches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SideBranchRecord" }
+        }
+      }
+    },
+    "SessionBranchForkRequest": {
+      "type": "object",
+      "required": ["sessionId", "anchorEntryId", "agentProfileId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "anchorEntryId": { "type": "string", "minLength": 1 },
+        "agentProfileId": { "type": "string", "minLength": 1 },
+        "prompt": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "worktreePath": { "type": ["string", "null"] },
+        "bypassPermissions": { "type": "boolean" },
+        "fanoutDepth": { "type": "integer", "minimum": 0 },
+        "mcpServers": { "type": "array", "items": { "type": "object" } },
+        "systemPrompt": {},
+        "envOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "SessionBranchLandRequest": {
+      "type": "object",
+      "required": ["sessionId", "branchId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": "string", "minLength": 1 },
+        "summaryText": { "type": ["string", "null"] },
+        "directInsertMaxChars": { "type": ["integer", "null"], "minimum": 1 },
+        "disposeUpstream": { "type": "boolean" }
+      }
+    },
+    "SessionBranchLandResult": {
+      "type": "object",
+      "required": ["sessionId", "branchId", "summaryEntryId", "directInserted", "disposedUpstream"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "branchId": { "type": "string" },
+        "summaryEntryId": { "type": "string" },
+        "directInserted": { "type": "boolean" },
+        "disposedUpstream": { "type": "boolean" }
+      }
+    },
+    "SessionBranchPruneRequest": {
+      "type": "object",
+      "required": ["sessionId", "branchId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": "string", "minLength": 1 },
+        "reason": { "$ref": "#/$defs/BranchDisposalReason" }
+      }
+    },
+    "SideBranchSummaryIndex": {
+      "type": "object",
+      "required": ["branchId", "agentProfileId", "status", "anchorEntryId"],
+      "additionalProperties": false,
+      "properties": {
+        "branchId": { "type": "string" },
+        "agentProfileId": { "type": "string" },
+        "status": { "$ref": "#/$defs/SideBranchStatus" },
+        "anchorEntryId": { "type": "string" },
+        "summaryEntryId": { "type": ["string", "null"] },
+        "summaryPreview": { "type": ["string", "null"] }
+      }
+    },
+    "SessionBranchPeekRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": ["string", "null"] },
+        "sinceEntryId": { "type": ["string", "null"] },
+        "includeSiblingSummaries": { "type": "boolean" }
+      }
+    },
+    "SessionBranchPeekResult": {
+      "type": "object",
+      "required": ["sessionId", "mainlineEpoch", "mainlineDelta", "siblingSummaries"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "mainlineEpoch": { "type": "integer", "minimum": 0 },
+        "mainlineDelta": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TranscriptEntry" }
+        },
+        "siblingSummaries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SideBranchSummaryIndex" }
+        }
       }
     },
     "SessionSubscribeRequest": {
