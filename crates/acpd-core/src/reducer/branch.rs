@@ -449,8 +449,9 @@ impl SessionState {
             .collect();
 
         let threshold = resolve_direct_insert_max_chars(direct_insert_max_chars);
-        let (landed_text, direct_inserted) = if let Some(explicit) =
-            summary_text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        let (landed_text, direct_inserted) = if let Some(explicit) = summary_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
         {
             (explicit, false)
         } else {

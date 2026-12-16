@@ -452,7 +452,8 @@ async fn branch_terminal_disposal_calls_delete_when_advertised_and_closes_only_o
 }
 
 #[tokio::test]
-async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_supports_land_prune_peek() {
+async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_supports_land_prune_peek(
+) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     struct BroadcastFakeFactory {
@@ -534,9 +535,7 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
                                         "agentCapabilities": { "sessionCapabilities": caps }
                                     }
                                 });
-                                let _ = server_w
-                                    .write_all(format!("{reply}\n").as_bytes())
-                                    .await;
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
                                 let _ = server_w.flush().await;
                             }
                             "session/new" => {
@@ -545,16 +544,18 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
                                     "id": id,
                                     "result": { "sessionId": sid }
                                 });
-                                let _ = server_w
-                                    .write_all(format!("{reply}\n").as_bytes())
-                                    .await;
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
                                 let _ = server_w.flush().await;
                             }
                             "session/prompt" => {
                                 // Probe read-only guard: `codex` asks for an `edit` (must cancel),
                                 // `agy` asks for a `read` (must auto-approve).
                                 if provider_id == "codex" || provider_id == "agy" {
-                                    let kind = if provider_id == "codex" { "edit" } else { "read" };
+                                    let kind = if provider_id == "codex" {
+                                        "edit"
+                                    } else {
+                                        "read"
+                                    };
                                     let pid = json!(9001);
                                     pending_perm_id = Some(pid.clone());
                                     let req = json!({
@@ -574,14 +575,13 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
                                             ]
                                         }
                                     });
-                                    let _ = server_w
-                                        .write_all(format!("{req}\n").as_bytes())
-                                        .await;
+                                    let _ = server_w.write_all(format!("{req}\n").as_bytes()).await;
                                     let _ = server_w.flush().await;
                                     // Read back the permission response before finishing turn.
                                     line.clear();
                                     if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
-                                        if let Ok(resp) = serde_json::from_str::<Value>(line.trim()) {
+                                        if let Ok(resp) = serde_json::from_str::<Value>(line.trim())
+                                        {
                                             if let Some(res) = resp.get("result") {
                                                 perm_log
                                                     .lock()
@@ -607,9 +607,7 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
                                         }
                                     }
                                 });
-                                let _ = server_w
-                                    .write_all(format!("{chunk}\n").as_bytes())
-                                    .await;
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
                                 let _ = server_w.flush().await;
 
                                 let done = json!({
@@ -617,9 +615,7 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
                                     "id": id,
                                     "result": { "stopReason": "end_turn" }
                                 });
-                                let _ = server_w
-                                    .write_all(format!("{done}\n").as_bytes())
-                                    .await;
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
                                 let _ = server_w.flush().await;
                             }
                             _ => {
@@ -629,9 +625,8 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
                                         "id": req_id,
                                         "result": {}
                                     });
-                                    let _ = server_w
-                                        .write_all(format!("{reply}\n").as_bytes())
-                                        .await;
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
                                     let _ = server_w.flush().await;
                                 }
                             }
@@ -666,7 +661,9 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
         coalesce_window_ms: 1,
         ..EngineConfig::default()
     };
-    let engine = AcpdEngine::with_transport_factory(cfg, factory).await.unwrap();
+    let engine = AcpdEngine::with_transport_factory(cfg, factory)
+        .await
+        .unwrap();
     let mut rx = engine.inner.outbound_tx.subscribe();
 
     engine
@@ -818,7 +815,9 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
 
     // Verify codex received session/delete on terminal land.
     let disposed = disp_log.lock().await.clone();
-    assert!(disposed.iter().any(|(p, m)| p == "codex" && m == "session/delete"));
+    assert!(disposed
+        .iter()
+        .any(|(p, m)| p == "codex" && m == "session/delete"));
 
     // Prune agy branch -> detached + closed_only.
     engine
@@ -853,8 +852,13 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
             && e.correlation_id.as_deref() == Some("peek1")
     })
     .await;
-    assert_eq!(peek_res.payload["mainlineDelta"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        peek_res.payload["mainlineDelta"].as_array().unwrap().len(),
+        1
+    );
     let siblings = peek_res.payload["siblingSummaries"].as_array().unwrap();
-    assert!(siblings.iter().any(|s| s["branchId"] == codex_branch && s["status"] == "landed"));
+    assert!(siblings
+        .iter()
+        .any(|s| s["branchId"] == codex_branch && s["status"] == "landed"));
     assert!(!siblings.iter().any(|s| s["branchId"] == agy_branch));
 }

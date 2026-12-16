@@ -279,9 +279,9 @@ impl AcpdEngine {
                 }
                 explicit_anchor.to_string()
             } else {
-                let prompt_ops = sess
-                    .state
-                    .apply_user_prompt(req.prompt.clone(), &now, false, None, None, None);
+                let prompt_ops =
+                    sess.state
+                        .apply_user_prompt(req.prompt.clone(), &now, false, None, None, None);
                 let created_id = sess
                     .state
                     .entries
@@ -1086,7 +1086,8 @@ impl AcpdEngine {
                     }
                     PeerEvent::IncomingRequest(incoming) => {
                         if incoming.method == "session/request_permission" {
-                            let decision = decide_side_branch_permission(incoming.params, read_only);
+                            let decision =
+                                decide_side_branch_permission(incoming.params, read_only);
                             let _ = incoming.responder.reply_result(decision).await;
                         } else {
                             // Never let parallel side branches hijack mainline interactive questions.
