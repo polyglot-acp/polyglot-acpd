@@ -258,6 +258,9 @@ pub(super) struct ManagedSession {
     pub(super) cancelled_branches: HashSet<String>,
     /// Last active mainline entry ID already delivered to the currently live mainline ACP handle.
     pub(super) live_synced_up_to_entry_id: Option<String>,
+    /// Mainline entry IDs (e.g. broadcast prompts or landed branch summaries) appended while a
+    /// mainline turn was already in flight and therefore unseen by the live/resumed mainline session.
+    pub(super) unseen_mainline_entry_ids: Vec<String>,
     pub(super) coalescer: DeltaCoalescer,
     pub(super) delta_ring: DeltaRingBuffer,
     pub(super) idempotency: IdempotencyWindow,
@@ -312,6 +315,7 @@ impl ManagedSession {
             pending_branch_disposals: HashMap::new(),
             cancelled_branches: HashSet::new(),
             live_synced_up_to_entry_id: None,
+            unseen_mainline_entry_ids: Vec::new(),
             coalescer: DeltaCoalescer::new(coalesce_window_ms),
             delta_ring: DeltaRingBuffer::default(),
             idempotency: IdempotencyWindow::default(),
@@ -682,6 +686,7 @@ impl AcpdEngine {
                 sess.pending_branch_disposals.clear();
                 sess.cancelled_branches.clear();
                 sess.live_synced_up_to_entry_id = None;
+                sess.unseen_mainline_entry_ids.clear();
             }
         }
         for mut live in to_close {

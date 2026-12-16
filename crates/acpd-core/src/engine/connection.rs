@@ -66,26 +66,37 @@ impl AcpdEngine {
                 if !live.client.peer().is_closed() {
                     // Hot connection fast-path: inject any unconsumed mainline entries added
                     // outside this live turn (e.g. broadcast user prompts or landed branch
-                    // replies) into `pending_handoff_context` so a hot mainline agent is never
-                    // blind to landed side branches (ADR 0007 P0-01).
+                    // replies — including branches that landed mid-turn while mainline was busy)
+                    // into `pending_handoff_context` so a hot mainline agent is never blind
+                    // to landed side branches (ADR 0007 P0-01).
                     if sess.pending_handoff_context.is_none() && !prior_mainline.is_empty() {
-                        let delta_slice: &[TranscriptEntry] =
-                            match sess.live_synced_up_to_entry_id.as_deref() {
-                                Some(synced_id) => {
-                                    if let Some(pos) = prior_mainline
-                                        .iter()
-                                        .position(|e| crate::reducer::entry_id_of(e) == synced_id)
-                                    {
-                                        &prior_mainline[pos + 1..]
-                                    } else {
-                                        &prior_mainline[..]
-                                    }
-                                }
-                                None => &prior_mainline[..],
-                            };
-                        if !delta_slice.is_empty() {
-                            sess.pending_handoff_context = build_handoff_summary(delta_slice, true);
+                        let tail_start = match sess.live_synced_up_to_entry_id.as_deref() {
+                            Some(synced_id) => prior_mainline
+                                .iter()
+                                .position(|e| crate::reducer::entry_id_of(e) == synced_id)
+                                .map(|pos| pos + 1)
+                                .unwrap_or(0),
+                            None => 0,
+                        };
+                        let unseen_set: std::collections::HashSet<&str> = sess
+                            .unseen_mainline_entry_ids
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let delta_entries: Vec<TranscriptEntry> = prior_mainline
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, e)| {
+                                *idx >= tail_start
+                                    || unseen_set.contains(crate::reducer::entry_id_of(e))
+                            })
+                            .map(|(_, e)| e.clone())
+                            .collect();
+                        if !delta_entries.is_empty() {
+                            sess.pending_handoff_context =
+                                build_handoff_summary(&delta_entries, true);
                         }
+                        sess.unseen_mainline_entry_ids.clear();
                     }
                     return Ok((live.client.clone(), acp_sid.clone()));
                 }
@@ -107,29 +118,30 @@ impl AcpdEngine {
                     }
                 })
             });
+            let unseen_set: std::collections::HashSet<&str> = sess
+                .unseen_mainline_entry_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
             let delta_summary = aff.as_ref().and_then(|record| {
-                let slice: &[TranscriptEntry] = match record.synced_up_to_entry_id.as_deref() {
-                    Some(synced_id) => {
-                        if let Some(pos) = prior_mainline
-                            .iter()
-                            .position(|e| crate::reducer::entry_id_of(e) == synced_id)
-                        {
-                            &prior_mainline[pos + 1..]
-                        } else {
-                            &prior_mainline[..]
-                        }
-                    }
-                    None => {
-                        let synced = record.synced_entry_count as usize;
-                        if synced < prior_mainline.len() {
-                            &prior_mainline[synced..]
-                        } else {
-                            &[]
-                        }
-                    }
+                let tail_start = match record.synced_up_to_entry_id.as_deref() {
+                    Some(synced_id) => prior_mainline
+                        .iter()
+                        .position(|e| crate::reducer::entry_id_of(e) == synced_id)
+                        .map(|pos| pos + 1)
+                        .unwrap_or(0),
+                    None => (record.synced_entry_count as usize).min(prior_mainline.len()),
                 };
-                if !slice.is_empty() {
-                    build_handoff_summary(slice, true)
+                let delta_entries: Vec<TranscriptEntry> = prior_mainline
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, e)| {
+                        *idx >= tail_start || unseen_set.contains(crate::reducer::entry_id_of(e))
+                    })
+                    .map(|(_, e)| e.clone())
+                    .collect();
+                if !delta_entries.is_empty() {
+                    build_handoff_summary(&delta_entries, true)
                 } else {
                     None
                 }
@@ -313,6 +325,7 @@ impl AcpdEngine {
                     }
                 }
                 sess.hydrated_fallback_summary = None;
+                sess.unseen_mainline_entry_ids.clear();
                 sess.live = Some(LiveAgentHandle {
                     client: client.clone(),
                     init_result,

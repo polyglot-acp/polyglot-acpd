@@ -1280,15 +1280,18 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
         json!({ "name": "polyglot_plan", "type": "http", "url": "http://127.0.0.1:4100/plan/s1" }),
         json!({ "name": "polyglot_browser", "type": "http", "url": "http://127.0.0.1:4101/mcp" }),
         json!({ "name": "polyglot_computer_use", "type": "http", "url": "http://127.0.0.1:4102/mcp" }),
+        json!({ "name": "acme_docs", "type": "http", "url": "https://api.example.com/mcp" }),
         json!({ "name": "polyglot_app", "type": "http", "url": "http://127.0.0.1:4200/mcp/sessions/s1?k=v" }),
     ];
 
-    // Read-only branch with HTTP MCP allowed: ONLY branch-scoped `polyglot_app` survives.
+    // Read-only branch with HTTP MCP allowed: third-party `/mcp` stays untouched while `polyglot_app` is rewritten.
     let ro_allowed = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_1", true, true);
-    assert_eq!(ro_allowed.len(), 1);
-    assert_eq!(ro_allowed[0]["name"], "polyglot_app");
+    assert_eq!(ro_allowed.len(), 2);
+    assert_eq!(ro_allowed[0]["name"], "acme_docs");
+    assert_eq!(ro_allowed[0]["url"], "https://api.example.com/mcp");
+    assert_eq!(ro_allowed[1]["name"], "polyglot_app");
     assert_eq!(
-        ro_allowed[0]["url"],
+        ro_allowed[1]["url"],
         "http://127.0.0.1:4200/mcp/sessions/s1/branches/br_ro_1?k=v"
     );
 
@@ -1296,10 +1299,17 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
     let no_http = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_2", true, false);
     assert!(no_http.is_empty());
 
-    // Worktree writable branch: still strips `polyglot_plan`, keeps `polyglot_browser`, `polyglot_computer_use`, and rewritten `polyglot_app`.
+    // Worktree writable branch: still strips `polyglot_plan`, keeps `polyglot_browser`, `polyglot_computer_use`, `acme_docs`, and rewritten `polyglot_app`.
     let rw_allowed = prepare_side_branch_mcp_servers(servers, "br_wt_1", false, true);
-    assert_eq!(rw_allowed.len(), 3);
+    assert_eq!(rw_allowed.len(), 4);
     assert!(!rw_allowed.iter().any(|s| s["name"] == "polyglot_plan"));
+    assert_eq!(
+        rw_allowed
+            .iter()
+            .find(|s| s["name"] == "acme_docs")
+            .unwrap()["url"],
+        "https://api.example.com/mcp"
+    );
 
     // Permission allowlist: `polyglot_branch_return` & `polyglot_branch_peek` allowed in read-only
     // even when ACP provider reports `kind: "other"` or empty `kind`.
@@ -2705,4 +2715,323 @@ async fn p1_06_p1_08_dispose_targets_latest_active_handle_and_undo_invalidates_p
         sess.provider_affinities.values().all(|a| a.invalidated),
         "undo_reset must invalidate post-reset provider affinities"
     );
+}
+
+#[tokio::test]
+async fn verifier_fixes_mid_turn_branch_land_handoff_and_whitespace_anchor_dedup() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct MidTurnFactory {
+        recorded_prompts: Arc<Mutex<Vec<(String, String)>>>,
+        main_gate: Arc<tokio::sync::Notify>,
+        main_started_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    impl AgentTransportFactory for MidTurnFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _workspace_path: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let pid = manifest.id.clone();
+            let prompts = self.recorded_prompts.clone();
+            let gate = self.main_gate.clone();
+            let started_tx = self.main_started_tx.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    let sid = format!("acp-{pid}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+                    let mut turn = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        match method {
+                            "initialize" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentInfo": { "name": pid, "version": "1.0.0" },
+                                        "agentCapabilities": {
+                                            "sessionCapabilities": { "close": {} }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/new" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/prompt" => {
+                                turn += 1;
+                                let text = params["prompt"][0]["text"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                prompts.lock().await.push((pid.clone(), text.clone()));
+                                if pid == "agy" && turn == 1 {
+                                    if let Some(tx) = started_tx.lock().await.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    gate.notified().await;
+                                }
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("{pid} reply #{turn}") }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            _ => {
+                                if let Some(rid) = id {
+                                    let reply =
+                                        json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+    let main_gate = Arc::new(tokio::sync::Notify::new());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let factory = Arc::new(MidTurnFactory {
+        recorded_prompts: recorded_prompts.clone(),
+        main_gate: main_gate.clone(),
+        main_started_tx: Arc::new(Mutex::new(Some(started_tx))),
+    });
+    let cfg = EngineConfig {
+        manifests: vec![fake_manifest("agy"), fake_manifest("deepseek")],
+        coalesce_window_ms: 1,
+        ..EngineConfig::default()
+    };
+    let engine = AcpdEngine::with_transport_factory(cfg, factory)
+        .await
+        .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "h1",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-mid",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "Mid Turn Land Test",
+                "entries": [
+                    { "type": "user_prompt", "id": "u0", "timestamp": "2026-12-16T00:00:00Z", "text": "Initial anchor" },
+                    { "type": "assistant_message", "id": "bmsg1", "timestamp": "2026-12-16T00:00:01Z", "text": "Mid-turn branch insight", "isStreaming": false, "agentId": "deepseek", "branchId": "br_mid" }
+                ],
+                "sideBranches": [
+                    {
+                        "branchId": "br_mid",
+                        "anchorEntryId": "u0",
+                        "agentProfileId": "deepseek",
+                        "status": "active",
+                        "mainlineEpoch": 0,
+                        "createdAt": "2026-12-16T00:00:00Z"
+                    }
+                ]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("h1")).await;
+
+    // 1. Start hot mainline Turn 1 and pause it mid-flight.
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-mid", "prompt": "Mainline turn 1" }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .expect("mainline turn 1 started")
+        .expect("oneshot ok");
+
+    // 2. While mainline Turn 1 is actively running, land `br_mid` onto `main`!
+    engine
+        .handle_envelope(Envelope::new(
+            "land-mid",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-mid",
+                "branchId": "br_mid",
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land-mid")
+    })
+    .await;
+
+    // 3. Let mainline Turn 1 complete -> `live_synced_up_to_entry_id` advances, yet `br_mid`'s
+    //    landed entry must still be queued in `unseen_mainline_entry_ids` for Turn 2!
+    main_gate.notify_one();
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    // 4. Send hot mainline Turn 2 -> MUST receive "Mid-turn branch insight" via handoff delta!
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-mid", "prompt": "Mainline turn 2" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    // 5. Send hot mainline Turn 3 -> MUST NOT double-inject "Mid-turn branch insight"!
+    engine
+        .handle_envelope(Envelope::new(
+            "p3",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": "s-mid", "prompt": "Mainline turn 3" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
+
+    {
+        let prompts = recorded_prompts.lock().await;
+        let t2 = prompts
+            .iter()
+            .find(|(p, t)| p == "agy" && t.contains("Mainline turn 2"))
+            .expect("turn 2 prompt");
+        assert!(
+            t2.1.contains("Mid-turn branch insight"),
+            "hot mainline turn 2 must receive branch landed during turn 1, got:\n{}",
+            t2.1
+        );
+        let t3 = prompts
+            .iter()
+            .find(|(p, t)| p == "agy" && t.contains("Mainline turn 3"))
+            .expect("turn 3 prompt");
+        assert!(
+            !t3.1.contains("Mid-turn branch insight"),
+            "hot mainline turn 3 must not double-inject already-delivered branch, got:\n{}",
+            t3.1
+        );
+    }
+
+    // 6. Finding #3: whitespace-only `anchorEntryId` must NOT echo the newly appended broadcast
+    //    prompt inside `<polyglot_handoff_context>`!
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-ws",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-mid",
+                "prompt": "Unique whitespace anchor prompt",
+                "anchorEntryId": "   ",
+                "targets": [{ "agentProfileId": "deepseek" }]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc-ws")
+    })
+    .await;
+    for _ in 0..80 {
+        if recorded_prompts
+            .lock()
+            .await
+            .iter()
+            .any(|(p, _)| p == "deepseek")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let ds_prompt = recorded_prompts
+        .lock()
+        .await
+        .iter()
+        .find(|(p, _)| p == "deepseek")
+        .expect("deepseek branch prompt")
+        .1
+        .clone();
+    assert_eq!(
+        ds_prompt.matches("Unique whitespace anchor prompt").count(),
+        1,
+        "whitespace-only anchorEntryId must not echo newly created prompt in handoff:\n{ds_prompt}"
+    );
+
+    engine.shutdown().await;
 }

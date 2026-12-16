@@ -24,7 +24,7 @@ use crate::hub::{
     SessionBranchLandRequest, SessionBranchLandResult, SessionBranchPeekRequest,
     SessionBranchPeekResult, SessionBranchPruneRequest, SessionBranchRestoreRequest,
     SessionBranchSendRequest, SessionBranchUpdateRequest, SessionMainlineResetRequest,
-    SessionMainlineResetResult, SessionMainlineUndoResetRequest, SideBranchRecord,
+    SessionMainlineResetResult, SessionMainlineUndoResetRequest, SessionStatus, SideBranchRecord,
     SideBranchStatus, TranscriptDeltaOp,
 };
 use crate::now_rfc3339;
@@ -83,6 +83,7 @@ impl AcpdEngine {
             // Disconnect any active live upstream session and any detached branch handles.
             let old_live = sess.live.take();
             sess.live_synced_up_to_entry_id = None;
+            sess.unseen_mainline_entry_ids.clear();
             let detached_set: HashSet<&str> = outcome
                 .detached_branch_ids
                 .iter()
@@ -180,6 +181,7 @@ impl AcpdEngine {
             // so the next mainline turn cleanly replays the restored canonical transcript.
             let old_live = sess.live.take();
             sess.live_synced_up_to_entry_id = None;
+            sess.unseen_mainline_entry_ids.clear();
             sess.state.acp_session_id = None;
             sess.state.header.is_connected = false;
             sess.pending_handoff_context = None;
@@ -326,11 +328,12 @@ impl AcpdEngine {
             };
 
             let mut ops = Vec::new();
-            let anchor_id = if let Some(explicit_anchor) = req
+            let explicit_anchor = req
                 .anchor_entry_id
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let anchor_id = if let Some(explicit_anchor) = explicit_anchor {
                 let exists = sess.state.entries.iter().any(|e| {
                     entry_id_of(e) == explicit_anchor
                         && !entry_is_detached(e)
@@ -351,6 +354,14 @@ impl AcpdEngine {
                     attachment_summaries,
                     &now,
                 );
+                if matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                ) {
+                    sess.unseen_mainline_entry_ids.push(created_id.clone());
+                }
                 ops.extend(prompt_ops);
                 created_id
             };
@@ -363,7 +374,7 @@ impl AcpdEngine {
                 .iter()
                 .position(|e| entry_id_of(e) == anchor_id)
                 .unwrap_or(sess.state.entries.len());
-            let prior_entries = if req.anchor_entry_id.is_some() {
+            let prior_entries = if explicit_anchor.is_some() {
                 &sess.state.entries[..=anchor_pos.min(sess.state.entries.len().saturating_sub(1))]
             } else {
                 &sess.state.entries[..anchor_pos]
@@ -682,6 +693,7 @@ impl AcpdEngine {
             let old_live = if landed.mutated_existing_mainline {
                 let taken = sess.live.take();
                 sess.live_synced_up_to_entry_id = None;
+                sess.unseen_mainline_entry_ids.clear();
                 sess.state.acp_session_id = None;
                 sess.state.header.is_connected = false;
                 sess.pending_handoff_context = None;
@@ -693,6 +705,15 @@ impl AcpdEngine {
                 landed.ops.push(sess.affinities_replace_op());
                 taken
             } else {
+                if matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                ) {
+                    sess.unseen_mainline_entry_ids
+                        .push(landed.summary_entry_id.clone());
+                }
                 None
             };
 
@@ -804,6 +825,7 @@ impl AcpdEngine {
             let old_live = if landed.mutated_existing_mainline {
                 let taken = sess.live.take();
                 sess.live_synced_up_to_entry_id = None;
+                sess.unseen_mainline_entry_ids.clear();
                 sess.state.acp_session_id = None;
                 sess.state.header.is_connected = false;
                 sess.pending_handoff_context = None;
@@ -815,6 +837,17 @@ impl AcpdEngine {
                 landed.ops.push(sess.affinities_replace_op());
                 taken
             } else {
+                if matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                ) {
+                    for item in &landed.items {
+                        sess.unseen_mainline_entry_ids
+                            .push(item.summary_entry_id.clone());
+                    }
+                }
                 None
             };
 
@@ -1918,6 +1951,15 @@ impl AcpdEngine {
                         Some(BranchLandedBy::Auto),
                         &now_land,
                     ) {
+                        if matches!(
+                            sess.state.header.status,
+                            SessionStatus::Running
+                                | SessionStatus::Connecting
+                                | SessionStatus::NeedsPermission
+                        ) {
+                            sess.unseen_mainline_entry_ids
+                                .push(outcome.summary_entry_id.clone());
+                        }
                         self.push_ops_and_maybe_flush(sess, outcome.ops);
                         Some(outcome.agent_profile_id)
                     } else {
@@ -2273,9 +2315,11 @@ pub(crate) fn prepare_side_branch_mcp_servers(
             continue;
         }
 
-        // Rewrite `polyglot_app` (or any Polyglot session MCP URL) to append `/branches/<branchId>`.
-        let is_polyglot_app =
-            name_lower == "polyglot_app" || (!url_str.is_empty() && url_lower.contains("/mcp"));
+        // Rewrite `polyglot_app` (or explicit Polyglot `/mcp/sessions/` routes) to append
+        // `/branches/<branchId>`, without ever modifying unrelated third-party `/mcp` URLs.
+        let is_polyglot_app = name_lower == "polyglot_app"
+            || name_lower == "polyglot-app"
+            || url_lower.contains("/mcp/sessions/");
         if is_polyglot_app && !url_str.is_empty() {
             let rewritten = append_branch_scope_to_url(&url_str, branch_id);
             if let Some(obj) = srv.as_object_mut() {
