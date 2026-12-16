@@ -21,8 +21,10 @@ use crate::hub::{
 };
 
 pub use self::branch::{
-    BranchLandOutcome, BranchPeekData, BranchPruneOutcome, MainlineResetOutcome,
-    MainlineResetUndoSnapshot, MainlineUndoOutcome,
+    resolve_direct_insert_max_chars, BranchLandBatchItemOutcome, BranchLandBatchOutcome,
+    BranchLandError, BranchLandOutcome, BranchPeekData, BranchPruneOutcome, MainlineResetOutcome,
+    MainlineResetUndoSnapshot, MainlineUndoOutcome, DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS,
+    DEFAULT_BRANCH_INLINE_MAX_CHARS,
 };
 
 /// Normalized in-memory state of a single Polyglot session.
@@ -197,7 +199,7 @@ impl SessionState {
             detached_at_epoch: None,
         };
         self.entries.push(entry.clone());
-        self.header.entry_count = self.entries.len() as u64;
+        self.refresh_branch_header_fields();
         self.header.status = SessionStatus::Running;
         self.header.activity_state = AgentActivityState::Thinking;
         self.header.updated_at = Some(now.to_string());
@@ -241,14 +243,17 @@ impl SessionState {
             }
         }
         self.entries.push(entry.clone());
-        self.header.entry_count = self.entries.len() as u64;
+        self.refresh_branch_header_fields();
         vec![TranscriptDeltaOp::EntryAppend { entry }]
     }
 
-    /// Collects all file diffs recorded in tool calls within this session.
+    /// Collects all file diffs recorded in active mainline tool calls within this session.
     pub fn collect_diffs(&self, path_filter: Option<&str>) -> Vec<SessionDiffRecord> {
         let mut out = Vec::new();
         for entry in &self.entries {
+            if entry_is_detached(entry) || entry_branch_id(entry).is_some() {
+                continue;
+            }
             if let TranscriptEntry::ToolCall {
                 id,
                 tool_call_id,
@@ -285,7 +290,7 @@ impl SessionState {
     /// Synchronizes internal entry ID counter after hydrating historical entries from external storage.
     pub fn sync_entry_counter_from_hydrated(&mut self) {
         self.entry_counter = self.entries.len() as u64;
-        self.header.entry_count = self.entries.len() as u64;
+        self.refresh_branch_header_fields();
     }
 }
 

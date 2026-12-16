@@ -42,20 +42,55 @@ impl AcpdEngine {
             let sess = map
                 .get_mut(session_id)
                 .ok_or_else(|| AcpdError::NotFound(format!("session \"{session_id}\"")))?;
+            // Build active canonical mainline history strictly excluding detached entries,
+            // side-branch entries, and the current turn's just-appended UserPrompt so the
+            // active prompt never echoes itself (even when a side branch streams concurrently).
+            let mut prior_mainline: Vec<TranscriptEntry> = sess
+                .state
+                .entries
+                .iter()
+                .filter(|e| {
+                    !crate::reducer::entry_is_detached(e)
+                        && crate::reducer::entry_branch_id(e).is_none()
+                })
+                .cloned()
+                .collect();
+            if matches!(
+                prior_mainline.last(),
+                Some(TranscriptEntry::UserPrompt { .. })
+            ) {
+                prior_mainline.pop();
+            }
+
             if let (Some(live), Some(acp_sid)) = (&sess.live, &sess.state.acp_session_id) {
                 if !live.client.peer().is_closed() {
+                    // Hot connection fast-path: inject any unconsumed mainline entries added
+                    // outside this live turn (e.g. broadcast user prompts or landed branch
+                    // replies) into `pending_handoff_context` so a hot mainline agent is never
+                    // blind to landed side branches (ADR 0007 P0-01).
+                    if sess.pending_handoff_context.is_none() && !prior_mainline.is_empty() {
+                        let delta_slice: &[TranscriptEntry] =
+                            match sess.live_synced_up_to_entry_id.as_deref() {
+                                Some(synced_id) => {
+                                    if let Some(pos) = prior_mainline
+                                        .iter()
+                                        .position(|e| crate::reducer::entry_id_of(e) == synced_id)
+                                    {
+                                        &prior_mainline[pos + 1..]
+                                    } else {
+                                        &prior_mainline[..]
+                                    }
+                                }
+                                None => &prior_mainline[..],
+                            };
+                        if !delta_slice.is_empty() {
+                            sess.pending_handoff_context = build_handoff_summary(delta_slice, true);
+                        }
+                    }
                     return Ok((live.client.clone(), acp_sid.clone()));
                 }
             }
             sess.state.header.status = SessionStatus::Connecting;
-            // Exclude the current turn's just-appended UserPrompt when building
-            // full or delta handoff summaries so the active prompt never echoes itself.
-            let prior_entries = match sess.state.entries.last() {
-                Some(TranscriptEntry::UserPrompt { .. }) => {
-                    &sess.state.entries[..sess.state.entries.len().saturating_sub(1)]
-                }
-                _ => &sess.state.entries[..],
-            };
             let agent_id = sess.state.header.agent_id.clone();
             let current_epoch = sess.state.mainline_epoch;
             let aff = sess
@@ -63,7 +98,7 @@ impl AcpdEngine {
                 .get(&agent_id)
                 .filter(|a| !a.invalidated && a.mainline_epoch == current_epoch)
                 .cloned();
-            let full_summary = build_handoff_summary(prior_entries, false).or_else(|| {
+            let full_summary = build_handoff_summary(&prior_mainline, false).or_else(|| {
                 sess.hydrated_fallback_summary.clone().map(|raw| {
                     if raw.contains("<polyglot_handoff_context>") {
                         raw
@@ -73,9 +108,28 @@ impl AcpdEngine {
                 })
             });
             let delta_summary = aff.as_ref().and_then(|record| {
-                let synced = record.synced_entry_count as usize;
-                if synced < prior_entries.len() {
-                    build_handoff_summary(&prior_entries[synced..], true)
+                let slice: &[TranscriptEntry] = match record.synced_up_to_entry_id.as_deref() {
+                    Some(synced_id) => {
+                        if let Some(pos) = prior_mainline
+                            .iter()
+                            .position(|e| crate::reducer::entry_id_of(e) == synced_id)
+                        {
+                            &prior_mainline[pos + 1..]
+                        } else {
+                            &prior_mainline[..]
+                        }
+                    }
+                    None => {
+                        let synced = record.synced_entry_count as usize;
+                        if synced < prior_mainline.len() {
+                            &prior_mainline[synced..]
+                        } else {
+                            &[]
+                        }
+                    }
+                };
+                if !slice.is_empty() {
+                    build_handoff_summary(slice, true)
                 } else {
                     None
                 }
@@ -212,7 +266,7 @@ impl AcpdEngine {
                     .apply_session_new(&session_result, &now_rfc3339());
                 if !acp_sid.is_empty() {
                     let current_epoch = sess.state.mainline_epoch;
-                    let synced = sess
+                    let prev_aff = sess
                         .provider_affinities
                         .get(&agent_id)
                         .filter(|a| {
@@ -220,8 +274,16 @@ impl AcpdEngine {
                                 && !a.invalidated
                                 && a.mainline_epoch == current_epoch
                         })
-                        .map(|a| a.synced_entry_count)
-                        .unwrap_or(0);
+                        .cloned();
+                    let synced = prev_aff.as_ref().map(|a| a.synced_entry_count).unwrap_or(0);
+                    let synced_id = prev_aff
+                        .as_ref()
+                        .and_then(|a| a.synced_up_to_entry_id.clone());
+                    sess.live_synced_up_to_entry_id = if used_native_resume {
+                        synced_id.clone()
+                    } else {
+                        None
+                    };
                     sess.provider_affinities.insert(
                         agent_id.clone(),
                         ProviderAffinityRecord {
@@ -229,7 +291,7 @@ impl AcpdEngine {
                             synced_entry_count: synced,
                             branch_id: None,
                             mainline_epoch: current_epoch,
-                            synced_up_to_entry_id: None,
+                            synced_up_to_entry_id: synced_id,
                             invalidated: false,
                         },
                     );
@@ -544,6 +606,7 @@ impl AcpdEngine {
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
                             let was_live = sess.live.take().is_some();
+                            sess.live_synced_up_to_entry_id = None;
                             sess.foreground_yield_tx = None;
                             sess.detached_bg_wait_gen = None;
                             sess.state.header.is_connected = false;

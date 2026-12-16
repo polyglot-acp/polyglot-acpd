@@ -159,6 +159,7 @@ mod tests {
                         detached: false,
                         detached_at_epoch: None,
                         summary_of_branch_id: None,
+                        landed_by: None,
                     },
                 },
                 TranscriptDeltaOp::TextAppend {

@@ -5,7 +5,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{default_true, is_false, is_zero_u64, TranscriptEntry};
+use crate::acp::ContentBlock;
+
+use super::{
+    default_true, is_false, is_zero_u32, is_zero_u64, PromptAttachmentInput, TranscriptEntry,
+};
 
 /// Lifecycle status of an attached side branch anchored to a mainline entry (ADR 0007).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +19,35 @@ pub enum SideBranchStatus {
     Active,
     Landed,
     Detached,
+}
+
+/// Return / landing policy governing how a side branch returns to `main` (ADR 0007).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchReturnPolicy {
+    Direct,
+    #[default]
+    Manual,
+    AgentDecided,
+}
+
+/// Attribution describing who landed a side branch onto `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchLandedBy {
+    User,
+    Agent,
+    Auto,
+}
+
+/// Live execution status of a side branch turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchTurnStatus {
+    #[default]
+    Idle,
+    Running,
+    Error,
 }
 
 /// Attached side branch anchored to a mainline entry (ADR 0007).
@@ -40,6 +73,16 @@ pub struct SideBranchRecord {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_policy: Option<BranchReturnPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_by: Option<BranchLandedBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<BranchTurnStatus>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub suppressed_questions_count: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_unlanded_updates: bool,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -178,6 +221,8 @@ pub struct BranchTargetSpec {
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bypass_permissions: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_overrides: BTreeMap<String, String>,
 }
 
 /// `session.branch.broadcast` request payload (ADR 0007 M2).
@@ -191,6 +236,14 @@ pub struct SessionBranchBroadcastRequest {
     pub targets: Vec<BranchTargetSpec>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_land: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_policy: Option<BranchReturnPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<ContentBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptAttachmentInput>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub fanout_depth: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +254,17 @@ pub struct SessionBranchBroadcastRequest {
     pub system_prompt: Option<Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_overrides: BTreeMap<String, String>,
+}
+
+impl SessionBranchBroadcastRequest {
+    /// Resolves effective [`BranchReturnPolicy`] from explicit `return_policy` or legacy `auto_land`.
+    pub fn resolved_return_policy(&self) -> BranchReturnPolicy {
+        self.return_policy.unwrap_or(if self.auto_land {
+            BranchReturnPolicy::Direct
+        } else {
+            BranchReturnPolicy::Manual
+        })
+    }
 }
 
 /// `session.branch.broadcast.result` response payload (ADR 0007 M2).
@@ -228,6 +292,12 @@ pub struct SessionBranchForkRequest {
     pub worktree_path: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bypass_permissions: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_land: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_policy: Option<BranchReturnPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_overrides: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub fanout_depth: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -254,6 +324,8 @@ pub struct SessionBranchLandRequest {
     pub switch_adopted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_summary_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_by: Option<BranchLandedBy>,
 }
 
 /// `session.branch.land.result` response payload (ADR 0007 M2/M3).
@@ -266,7 +338,60 @@ pub struct SessionBranchLandResult {
     pub direct_inserted: bool,
     pub disposed_upstream: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub disposal_deferred: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub replaced_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mainline_epoch: Option<u64>,
+}
+
+/// `session.branch.land_batch` multi-branch atomic land request payload (ADR 0007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchLandBatchRequest {
+    pub session_id: String,
+    pub branch_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub switch_adopted: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub summary_texts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_insert_max_chars: Option<usize>,
+    #[serde(default = "default_true")]
+    pub dispose_upstream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_by: Option<BranchLandedBy>,
+}
+
+/// Per-branch outcome inside `session.branch.land_batch.result`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchLandBatchItem {
+    pub branch_id: String,
+    pub summary_entry_id: String,
+    pub direct_inserted: bool,
+    pub disposed_upstream: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disposal_deferred: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replaced_existing: bool,
+}
+
+/// `session.branch.land_batch.result` response payload (ADR 0007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchLandBatchResult {
+    pub session_id: String,
+    pub mainline_epoch: u64,
+    pub items: Vec<SessionBranchLandBatchItem>,
+}
+
+/// `session.branch.cancel` request payload canceling an in-flight side branch turn (ADR 0007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchCancelRequest {
+    pub session_id: String,
+    pub branch_id: String,
 }
 
 /// `session.branch.prune` request payload (ADR 0007 M2).
@@ -291,6 +416,10 @@ pub struct SideBranchSummaryIndex {
     pub summary_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_status: Option<BranchTurnStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<u32>,
 }
 
 /// `session.branch.peek` pull-on-demand mainline delta & sibling index request (ADR 0007 M2).

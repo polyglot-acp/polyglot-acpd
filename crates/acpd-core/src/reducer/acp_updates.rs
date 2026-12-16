@@ -7,7 +7,8 @@ use crate::acp::{
 use crate::hub::{AgentActivityState, SessionStatus, TranscriptDeltaOp, TranscriptEntry};
 
 use super::{
-    derive_prompt_fallback_title, is_placeholder_title, is_polluted_handoff_title, SessionState,
+    derive_prompt_fallback_title, entry_branch_id, entry_is_detached, is_placeholder_title,
+    is_polluted_handoff_title, SessionState,
 };
 
 impl SessionState {
@@ -163,7 +164,7 @@ impl SessionState {
                     text: existing,
                     completed_at,
                     ..
-                }) = self.entries.last_mut()
+                }) = self.last_active_mainline_entry_mut()
                 {
                     if completed_at.is_none() {
                         existing.push_str(text);
@@ -193,7 +194,7 @@ impl SessionState {
                     detached_at_epoch: None,
                 };
                 self.entries.push(entry.clone());
-                self.header.entry_count = self.entries.len() as u64;
+                self.refresh_branch_header_fields();
                 self.header.activity_state = AgentActivityState::Thinking;
                 ops.push(TranscriptDeltaOp::EntryAppend { entry });
                 ops
@@ -211,7 +212,7 @@ impl SessionState {
                     is_streaming,
                     message_id: existing_msg_id,
                     ..
-                }) = self.entries.last_mut()
+                }) = self.last_active_mainline_entry_mut()
                 {
                     let same_msg = match (existing_msg_id.as_deref(), message_id.as_deref()) {
                         (Some(a), Some(b)) => a == b,
@@ -249,9 +250,10 @@ impl SessionState {
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: None,
+                    landed_by: None,
                 };
                 self.entries.push(entry.clone());
-                self.header.entry_count = self.entries.len() as u64;
+                self.refresh_branch_header_fields();
                 self.header.activity_state = AgentActivityState::Talking;
                 ops.push(TranscriptDeltaOp::EntryAppend { entry });
                 ops
@@ -334,7 +336,7 @@ impl SessionState {
                     detached_at_epoch: None,
                 };
                 self.entries.push(entry.clone());
-                self.header.entry_count = self.entries.len() as u64;
+                self.refresh_branch_header_fields();
                 self.header.activity_state = AgentActivityState::Working;
                 ops.push(TranscriptDeltaOp::EntryAppend { entry });
                 ops
@@ -440,7 +442,7 @@ impl SessionState {
                     detached_at_epoch: None,
                 };
                 self.entries.push(entry.clone());
-                self.header.entry_count = self.entries.len() as u64;
+                self.refresh_branch_header_fields();
                 ops.push(TranscriptDeltaOp::EntryAppend { entry });
                 ops
             }
@@ -508,7 +510,7 @@ impl SessionState {
                     turn_usage,
                     turn_duration_ms,
                     ..
-                }) = self.entries.last_mut()
+                }) = self.last_active_mainline_entry_mut()
                 {
                     if usage.is_some() {
                         *turn_usage = usage.clone();
@@ -565,7 +567,7 @@ impl SessionState {
             turn_usage,
             turn_duration_ms: dur,
             ..
-        }) = self.entries.last_mut()
+        }) = self.last_active_mainline_entry_mut()
         {
             if result.usage.is_some() {
                 *turn_usage = result.usage.clone();
@@ -600,10 +602,10 @@ impl SessionState {
         ops
     }
 
-    /// Marks any open streaming thought or assistant message at the tail of `entries` complete.
+    /// Marks any open streaming thought or assistant message at the tail of active mainline complete.
     pub fn finalize_streaming_tail(&mut self, now: &str) -> Vec<TranscriptDeltaOp> {
         let mut ops = Vec::new();
-        match self.entries.last_mut() {
+        match self.last_active_mainline_entry_mut() {
             Some(TranscriptEntry::Thought {
                 id, completed_at, ..
             }) if completed_at.is_none() => {
@@ -638,11 +640,10 @@ impl SessionState {
     }
 
     /// Closes every lingering streaming thought / assistant message and settles
-    /// any unresolved `pending` / `in_progress` tool calls to `tool_terminal_status`.
+    /// any unresolved `pending` / `in_progress` tool calls on mainline to `tool_terminal_status`.
     ///
-    /// Called on turn completion, cancellation, error, and unexpected agent disconnect
-    /// so async background commands whose ACP provider omits a final `tool_call_update`
-    /// never remain permanently stuck in `in_progress` across snapshots.
+    /// Side-branch entries (`branch_id.is_some()`) are strictly isolated and untouched so
+    /// parallel branches continue streaming cleanly across mainline turn boundaries.
     pub fn finalize_all_open_entries(
         &mut self,
         now: &str,
@@ -652,8 +653,9 @@ impl SessionState {
         self.finalize_open_entries_excluding(now, tool_terminal_status, &empty)
     }
 
-    /// Closes open streaming thoughts/messages and settles unresolved foreground
-    /// `pending`/`in_progress` tool calls while excluding detached `background_tool_ids`.
+    /// Closes open mainline streaming thoughts/messages and settles unresolved foreground
+    /// mainline `pending`/`in_progress` tool calls while excluding detached `background_tool_ids`
+    /// and leaving all side-branch entries untouched.
     pub fn finalize_open_entries_excluding(
         &mut self,
         now: &str,
@@ -662,6 +664,9 @@ impl SessionState {
     ) -> Vec<TranscriptDeltaOp> {
         let mut ops = Vec::new();
         for entry in &mut self.entries {
+            if entry_is_detached(entry) || entry_branch_id(entry).is_some() {
+                continue;
+            }
             match entry {
                 TranscriptEntry::Thought {
                     id, completed_at, ..
@@ -721,12 +726,21 @@ impl SessionState {
         ops
     }
 
+    fn last_active_mainline_entry_mut(&mut self) -> Option<&mut TranscriptEntry> {
+        self.entries
+            .iter_mut()
+            .rev()
+            .find(|e| !entry_is_detached(e) && entry_branch_id(e).is_none())
+    }
+
     fn find_tool_call_mut(&mut self, tool_call_id: &str) -> Option<&mut TranscriptEntry> {
         self.entries.iter_mut().rev().find(|entry| {
             matches!(
                 entry,
                 TranscriptEntry::ToolCall {
                     tool_call_id: id,
+                    branch_id: None,
+                    detached: false,
                     ..
                 } if id == tool_call_id
             )
@@ -769,7 +783,7 @@ impl SessionState {
     }
 }
 
-fn apply_terminal_meta_to_content(
+pub(super) fn apply_terminal_meta_to_content(
     content: &mut Vec<ToolCallContent>,
     terminal_id: &str,
     output_delta: Option<&str>,
