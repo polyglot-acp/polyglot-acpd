@@ -752,7 +752,6 @@ impl AcpdEngine {
         }
     }
 
-
     pub(super) async fn handle_session_entry_append(
         &self,
         corr_id: String,

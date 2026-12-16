@@ -82,7 +82,10 @@ async fn mainline_reset_cascades_detached_invalidates_upstream_affinity_and_supp
                                     .as_str()
                                     .unwrap_or("")
                                     .to_string();
-                                rpc_log.lock().await.push(format!("prompt_body:{prompt_text}"));
+                                rpc_log
+                                    .lock()
+                                    .await
+                                    .push(format!("prompt_body:{prompt_text}"));
                                 let resp = json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
@@ -203,7 +206,10 @@ async fn mainline_reset_cascades_detached_invalidates_upstream_affinity_and_supp
     let detached_branches: Vec<String> =
         serde_json::from_value(reset_res.payload["detachedBranchIds"].clone()).unwrap();
     assert_eq!(detached_branches, vec!["br-beta".to_string()]);
-    assert!(!reset_res.payload["invalidatedHandleKeys"].as_array().unwrap().is_empty());
+    assert!(!reset_res.payload["invalidatedHandleKeys"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     // 2. Default search hides detached entries; includeDetached: true finds them
     engine
@@ -274,8 +280,7 @@ async fn mainline_reset_cascades_detached_invalidates_upstream_affinity_and_supp
             json!({ "sessionId": "s-reset" }),
         ))
         .await;
-    let undo_ack =
-        next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("u_reset")).await;
+    let undo_ack = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("u_reset")).await;
     assert_eq!(undo_ack.payload["ok"], true);
     assert_eq!(undo_ack.payload["session"]["mainlineEpoch"], 2);
     assert_eq!(undo_ack.payload["session"]["activeBranchCount"], 1);
@@ -426,8 +431,7 @@ async fn branch_terminal_disposal_calls_delete_when_advertised_and_closes_only_o
             ))
             .await;
         let disposed = next_matching(&mut rx, |e| {
-            e.message_type == "session.branch.disposed"
-                && e.correlation_id.as_deref() == Some("d")
+            e.message_type == "session.branch.disposed" && e.correlation_id.as_deref() == Some("d")
         })
         .await;
         let seen = calls.lock().await.clone();

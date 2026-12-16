@@ -43,10 +43,9 @@ impl AcpdEngine {
             for (agent_id, aff) in &mut sess.provider_affinities {
                 if !aff.invalidated && aff.mainline_epoch < outcome.mainline_epoch {
                     aff.invalidated = true;
-                    outcome.invalidated_handle_keys.push(format!(
-                        "main:{agent_id}:{}",
-                        aff.mainline_epoch
-                    ));
+                    outcome
+                        .invalidated_handle_keys
+                        .push(format!("main:{agent_id}:{}", aff.mainline_epoch));
                 }
             }
             // Disconnect any active live upstream session since its server-side history
@@ -119,7 +118,10 @@ impl AcpdEngine {
                 self.emit_error(
                     corr_id,
                     "conflict",
-                    format!("no mainline reset available to undo for \"{}\"", req.session_id),
+                    format!(
+                        "no mainline reset available to undo for \"{}\"",
+                        req.session_id
+                    ),
                 );
                 return;
             };

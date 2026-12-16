@@ -359,11 +359,7 @@ pub fn entry_branch_id(entry: &TranscriptEntry) -> Option<&str> {
     }
 }
 
-pub fn set_entry_detached(
-    entry: &mut TranscriptEntry,
-    is_detached: bool,
-    at_epoch: Option<u64>,
-) {
+pub fn set_entry_detached(entry: &mut TranscriptEntry, is_detached: bool, at_epoch: Option<u64>) {
     match entry {
         TranscriptEntry::UserPrompt {
             detached,

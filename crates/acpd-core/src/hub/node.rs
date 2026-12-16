@@ -412,7 +412,6 @@ pub struct ProviderQueryRequest {
     pub env_overrides: BTreeMap<String, String>,
 }
 
-
 /// `approval.requested` event payload broadcast by an owning Node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

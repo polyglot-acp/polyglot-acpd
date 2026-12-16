@@ -59,7 +59,9 @@ impl SessionState {
         now: &str,
     ) -> Option<MainlineResetOutcome> {
         let anchor_pos = self.entries.iter().position(|e| {
-            entry_id_of(e) == anchor_entry_id && !entry_is_detached(e) && entry_branch_id(e).is_none()
+            entry_id_of(e) == anchor_entry_id
+                && !entry_is_detached(e)
+                && entry_branch_id(e).is_none()
         })?;
 
         let previous_epoch = self.mainline_epoch;

@@ -157,7 +157,6 @@ impl AgentTransportFactory for MockAcpFactory {
     }
 }
 
-
 fn fake_manifest(id: &str) -> ProviderManifest {
     let kind = match id {
         "codex" => "codex",
@@ -196,7 +195,6 @@ where
     .await
     .expect("timed out awaiting matching envelope")
 }
-
 
 #[tokio::test]
 async fn full_stateless_engine_session_prompt_approval_hydrate_and_switch() {
@@ -1608,4 +1606,3 @@ fn cross_turn_quote_attachment_preserves_comment_and_turn_range() {
         Some("Please unify these two steps")
     );
 }
-

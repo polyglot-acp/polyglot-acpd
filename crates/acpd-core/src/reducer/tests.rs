@@ -6,8 +6,8 @@ use crate::acp::{ParsedSessionUpdate, SessionNewResult, SessionPromptResult, Too
 
 use super::*;
 use crate::acp::{
-    parse_session_update, ContentBlock, GrokAskUserQuestionParams, InitializeResult,
-    JsonRpcFrame, SessionUpdateNotification,
+    parse_session_update, ContentBlock, GrokAskUserQuestionParams, InitializeResult, JsonRpcFrame,
+    SessionUpdateNotification,
 };
 
 fn fixtures_dir() -> PathBuf {
