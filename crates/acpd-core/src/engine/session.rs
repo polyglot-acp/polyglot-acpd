@@ -15,7 +15,9 @@ use crate::hub::{
     SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
-use crate::reducer::{entry_id_of, entry_is_detached, entry_searchable_text, SessionState};
+use crate::reducer::{
+    entry_branch_id, entry_id_of, entry_is_detached, entry_searchable_text, SessionState,
+};
 use crate::sync::ReplayDecision;
 
 use super::inventory::{
@@ -1143,6 +1145,14 @@ pub(super) fn build_session_snapshot(
 }
 
 pub(super) fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool) -> Option<String> {
+    build_handoff_summary_for_branch(entries, is_delta, None)
+}
+
+pub(super) fn build_handoff_summary_for_branch(
+    entries: &[TranscriptEntry],
+    is_delta: bool,
+    allowed_branch_id: Option<&str>,
+) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
@@ -1155,6 +1165,11 @@ pub(super) fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool)
     for entry in entries {
         if entry_is_detached(entry) {
             continue;
+        }
+        if let Some(bid) = entry_branch_id(entry) {
+            if allowed_branch_id != Some(bid) {
+                continue;
+            }
         }
         match entry {
             TranscriptEntry::UserPrompt { text, .. } => {

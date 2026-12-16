@@ -28,7 +28,7 @@ use crate::now_rfc3339;
 use crate::reducer::{entry_branch_id, entry_id_of, entry_is_detached};
 use crate::transport::PeerEvent;
 
-use super::session::build_handoff_summary;
+use super::session::{build_handoff_summary, build_handoff_summary_for_branch};
 use super::{AcpdEngine, LiveAgentHandle};
 
 /// Maximum fan-out depth allowed by ADR 0007 (`main` -> depth 1 side branch only).
@@ -280,15 +280,9 @@ impl AcpdEngine {
                 }
                 explicit_anchor.to_string()
             } else {
-                let prompt_ops =
-                    sess.state
-                        .apply_user_prompt(req.prompt.clone(), &now, false, None, None, None);
-                let created_id = sess
+                let (created_id, prompt_ops) = sess
                     .state
-                    .entries
-                    .last()
-                    .map(|e| entry_id_of(e).to_string())
-                    .unwrap_or_else(|| format!("anchor_{}", Uuid::new_v4().simple()));
+                    .append_broadcast_anchor_prompt(req.prompt.clone(), &now);
                 ops.extend(prompt_ops);
                 created_id
             };
@@ -735,7 +729,7 @@ impl AcpdEngine {
                 if !combined.is_empty() {
                     combined.pop(); // exclude the prompt just appended
                 }
-                build_handoff_summary(&combined, false)
+                build_handoff_summary_for_branch(&combined, false, Some(&req.branch_id))
             } else {
                 None
             };

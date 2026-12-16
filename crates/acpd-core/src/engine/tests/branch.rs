@@ -1228,4 +1228,25 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
         .find(|b| b.branch_id == codex_br)
         .unwrap();
     assert_eq!(codex_rec.status, SideBranchStatus::Active);
+    // Broadcast and side-branch turns must never leave mainline stuck in Running.
+    assert_eq!(sess.state.header.status, crate::hub::SessionStatus::Idle);
+
+    // Mainline handoff summary must exclude un-landed side-branch entries (codex_br),
+    // while keeping landed mainline entries and isolating sibling branches.
+    let main_handoff = crate::engine::session::build_handoff_summary(&sess.state.entries, false)
+        .unwrap_or_default();
+    assert!(
+        !main_handoff.contains("codex reply"),
+        "mainline handoff must not include un-landed side-branch entries: {main_handoff}"
+    );
+    let codex_handoff = crate::engine::session::build_handoff_summary_for_branch(
+        &sess.state.entries,
+        false,
+        Some(&codex_br),
+    )
+    .unwrap_or_default();
+    assert!(
+        codex_handoff.contains("codex"),
+        "branch-scoped handoff should include target branch entries: {codex_handoff}"
+    );
 }
