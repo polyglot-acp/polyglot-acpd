@@ -163,6 +163,21 @@ impl InitializeResult {
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
     }
 
+    /// Returns `true` when the agent advertises `sessionCapabilities.close`.
+    pub fn supports_close_session(&self) -> bool {
+        self.has_session_capability("close")
+    }
+
+    /// Returns `true` when the agent advertises `sessionCapabilities.delete`.
+    pub fn supports_delete_session(&self) -> bool {
+        self.has_session_capability("delete")
+    }
+
+    /// Returns `true` when the agent advertises `sessionCapabilities.fork`.
+    pub fn supports_fork_session(&self) -> bool {
+        self.has_session_capability("fork")
+    }
+
     pub fn supports_logout(&self) -> bool {
         self.agent_capabilities
             .get("auth")

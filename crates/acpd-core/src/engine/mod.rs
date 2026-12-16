@@ -10,6 +10,7 @@
 //! events to its own store (local Desktop SQLite, pure-Go SQLite, or PostgreSQL).
 
 mod approval;
+mod branch;
 mod connection;
 mod inventory;
 mod prompt;
@@ -541,6 +542,15 @@ impl AcpdEngine {
             }
             InboundCommand::SessionGoalControl(req) => {
                 self.handle_session_goal_control(corr_id, req).await
+            }
+            InboundCommand::SessionMainlineReset(req) => {
+                self.handle_session_mainline_reset(corr_id, req).await
+            }
+            InboundCommand::SessionMainlineUndoReset(req) => {
+                self.handle_session_mainline_undo_reset(corr_id, req).await
+            }
+            InboundCommand::SessionBranchDispose(req) => {
+                self.handle_session_branch_dispose(corr_id, req).await
             }
             InboundCommand::SessionEntryAppend(req) => {
                 self.handle_session_entry_append(corr_id, req).await

@@ -160,6 +160,7 @@
         "load": { "type": ["object", "boolean"] },
         "resume": { "type": ["object", "boolean"] },
         "close": { "type": ["object", "boolean"] },
+        "delete": { "type": ["object", "boolean"] },
         "fork": { "type": ["object", "boolean"] },
         "additionalDirectories": { "type": ["object", "boolean"] },
         "systemPrompt": { "type": ["object", "boolean"] },

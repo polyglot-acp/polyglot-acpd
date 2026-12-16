@@ -148,6 +148,50 @@ fn estimate_op_bytes(op: &TranscriptDeltaOp) -> usize {
                 .map(|t| 64 + t.id.len() + t.title.len())
                 .sum::<usize>()
         }
+        TranscriptDeltaOp::MainlineReset {
+            anchor_entry_id,
+            detached_entry_ids,
+            detached_branch_ids,
+            ..
+        } => {
+            64 + anchor_entry_id.len()
+                + detached_entry_ids
+                    .iter()
+                    .map(|s| 24 + s.len())
+                    .sum::<usize>()
+                + detached_branch_ids
+                    .iter()
+                    .map(|s| 24 + s.len())
+                    .sum::<usize>()
+        }
+        TranscriptDeltaOp::MainlineUndoReset {
+            restored_entry_ids,
+            restored_branch_ids,
+            ..
+        } => {
+            64 + restored_entry_ids
+                .iter()
+                .map(|s| 24 + s.len())
+                .sum::<usize>()
+                + restored_branch_ids
+                    .iter()
+                    .map(|s| 24 + s.len())
+                    .sum::<usize>()
+        }
+        TranscriptDeltaOp::SideBranchesReplace { side_branches } => {
+            32 + side_branches
+                .iter()
+                .map(|b| {
+                    96 + b.branch_id.len() + b.anchor_entry_id.len() + b.agent_profile_id.len()
+                })
+                .sum::<usize>()
+        }
+        TranscriptDeltaOp::BranchHandlesReplace { branch_handles } => {
+            32 + branch_handles
+                .iter()
+                .map(|h| 96 + h.branch_id.len() + h.agent_profile_id.len() + h.acp_session_id.len())
+                .sum::<usize>()
+        }
     }
 }
 
