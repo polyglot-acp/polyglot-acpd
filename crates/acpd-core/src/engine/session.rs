@@ -15,7 +15,7 @@ use crate::hub::{
     SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
-use crate::reducer::{entry_id_of, entry_searchable_text, SessionState};
+use crate::reducer::{entry_id_of, entry_is_detached, entry_searchable_text, SessionState};
 use crate::sync::ReplayDecision;
 
 use super::inventory::{
@@ -201,6 +201,10 @@ impl AcpdEngine {
             state.header.updated_at = Some(updated);
         }
         state.entries = req.entries;
+        state.mainline_epoch = req.mainline_epoch;
+        state.side_branches = req.side_branches;
+        state.branch_handles = req.branch_handles;
+        state.refresh_branch_header_fields();
         state.plan = req.plan;
         state.config_options = req.config_options;
         state.refresh_header_config_fields();
@@ -602,6 +606,9 @@ impl AcpdEngine {
                             .unwrap_or_else(|| req.target_agent_id.clone()),
                         to_model_label: req.target_model_label,
                         summary_note: req.summary_note,
+                        branch_id: None,
+                        detached: false,
+                        detached_at_epoch: None,
                     };
                     let mut ops = sess.state.append_or_upsert_entry(updated_entry, true, &now);
                     ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
@@ -633,6 +640,9 @@ impl AcpdEngine {
                         .unwrap_or_else(|| req.target_agent_id.clone()),
                     to_model_label: req.target_model_label,
                     summary_note: req.summary_note,
+                    branch_id: None,
+                    detached: false,
+                    detached_at_epoch: None,
                 };
                 let mut ops = sess
                     .state
@@ -742,6 +752,7 @@ impl AcpdEngine {
         }
     }
 
+
     pub(super) async fn handle_session_entry_append(
         &self,
         corr_id: String,
@@ -813,6 +824,9 @@ impl AcpdEngine {
             let map = self.inner.sessions.lock().await;
             'outer: for (sid, sess) in map.iter() {
                 for entry in &sess.state.entries {
+                    if !req.include_detached && entry_is_detached(entry) {
+                        continue;
+                    }
                     let body = entry_searchable_text(entry);
                     if let Some(pos) = body.to_lowercase().find(&query_lower) {
                         let start = body
@@ -1116,6 +1130,9 @@ pub(super) fn build_session_snapshot(
         pending_approvals,
         acp_session_id: sess.state.acp_session_id.clone(),
         provider_affinities: sess.provider_affinities.clone(),
+        mainline_epoch: sess.state.mainline_epoch,
+        side_branches: sess.state.side_branches.clone(),
+        branch_handles: sess.state.branch_handles.clone(),
         queued_prompts: sess.queue_records(),
         is_queue_paused: sess.is_queue_paused,
         queue_pause_reason: sess.queue_pause_reason.clone(),
@@ -1137,6 +1154,9 @@ pub(super) fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool)
     let mut touched_files: Vec<String> = Vec::new();
 
     for entry in entries {
+        if entry_is_detached(entry) {
+            continue;
+        }
         match entry {
             TranscriptEntry::UserPrompt { text, .. } => {
                 let trimmed = text.trim();

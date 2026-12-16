@@ -358,6 +358,74 @@
         "transferId": "xfer_golden_001",
         "reason": "user_removed_attachment"
       }
+    },
+    "session_mainline_reset": {
+      "version": 1,
+      "id": "golden-reset-1",
+      "type": "session.mainline.reset",
+      "timestamp": "2026-12-16T12:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-2",
+        "reason": "user_reset"
+      }
+    },
+    "session_mainline_reset_result": {
+      "version": 1,
+      "id": "golden-reset-result-1",
+      "type": "session.mainline.reset.result",
+      "timestamp": "2026-12-16T12:00:01Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-reset-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-2",
+        "previousEpoch": 0,
+        "mainlineEpoch": 1,
+        "detachedEntryIds": ["entry-3", "entry-branch-1"],
+        "detachedBranchIds": ["br-1"],
+        "invalidatedHandleKeys": ["main:codex:0"]
+      }
+    },
+    "session_mainline_undo_reset": {
+      "version": 1,
+      "id": "golden-undo-reset-1",
+      "type": "session.mainline.undo_reset",
+      "timestamp": "2026-12-16T12:00:02Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1"
+      }
+    },
+    "session_branch_dispose": {
+      "version": 1,
+      "id": "golden-branch-dispose-1",
+      "type": "session.branch.dispose",
+      "timestamp": "2026-12-16T12:00:03Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-1",
+        "agentProfileId": "codex",
+        "reason": "landed"
+      }
+    },
+    "session_branch_disposed": {
+      "version": 1,
+      "id": "golden-branch-disposed-1",
+      "type": "session.branch.disposed",
+      "timestamp": "2026-12-16T12:00:04Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-1",
+        "agentProfileId": "codex",
+        "acpSessionId": "upstream-codex-example0001",
+        "reason": "landed",
+        "closedUpstream": true,
+        "deleteOutcome": "deleted"
+      }
     }
   }
 }

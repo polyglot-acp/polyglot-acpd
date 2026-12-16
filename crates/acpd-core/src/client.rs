@@ -203,6 +203,42 @@ impl AcpClient {
         Ok(())
     }
 
+    /// Deletes a session from agent-side history (`session/delete`, stabilized ACP v1).
+    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+        let _ = self
+            .peer
+            .send_request("session/delete", Some(json!({ "sessionId": session_id })))
+            .await?;
+        Ok(())
+    }
+
+    /// Executes capability-driven terminal disposal (`session/close` followed by `session/delete`
+    /// when advertised) so Polyglot can take over sole long-term storage custody (ADR 0007).
+    pub async fn dispose_session(
+        &self,
+        session_id: &str,
+        supports_close: bool,
+        supports_delete: bool,
+    ) -> (bool, crate::hub::BranchDisposalOutcome) {
+        let closed = if supports_close {
+            self.close_session(session_id).await.is_ok()
+        } else {
+            false
+        };
+        if !supports_delete {
+            let outcome = if closed {
+                crate::hub::BranchDisposalOutcome::ClosedOnly
+            } else {
+                crate::hub::BranchDisposalOutcome::SkippedUnsupported
+            };
+            return (closed, outcome);
+        }
+        match self.delete_session(session_id).await {
+            Ok(()) => (closed, crate::hub::BranchDisposalOutcome::Deleted),
+            Err(_) => (closed, crate::hub::BranchDisposalOutcome::Failed),
+        }
+    }
+
     /// Sends a prompt turn (`session/prompt`).
     pub async fn prompt(
         &self,

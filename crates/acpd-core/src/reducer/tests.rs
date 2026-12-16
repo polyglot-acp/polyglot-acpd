@@ -1,0 +1,701 @@
+use std::path::PathBuf;
+
+use serde_json::Value;
+
+use crate::acp::{ParsedSessionUpdate, SessionNewResult, SessionPromptResult, ToolCallStatus};
+
+use super::*;
+use crate::acp::{
+    parse_session_update, ContentBlock, GrokAskUserQuestionParams, InitializeResult,
+    JsonRpcFrame, SessionUpdateNotification,
+};
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("spec")
+        .join("fixtures")
+}
+
+#[test]
+fn golden_conformance_agy_session_fixture() {
+    let ndjson = std::fs::read_to_string(fixtures_dir().join("agy_session.ndjson"))
+        .expect("read agy_session.ndjson");
+    let expected: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("agy_session.expected.json"))
+            .expect("read agy_session.expected.json"),
+    )
+    .expect("parse expected json");
+
+    let frames: Vec<JsonRpcFrame> = ndjson
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid frame"))
+        .collect();
+
+    // Frame 0: initialize result.
+    let init: InitializeResult =
+        serde_json::from_value(frames[0].result.clone().unwrap()).expect("init");
+    assert_eq!(
+        init.protocol_version,
+        expected["initialize"]["protocolVersion"]
+    );
+    assert_eq!(
+        init.agent_info.as_ref().map(|i| i.name.as_str()),
+        expected["initialize"]["agentName"].as_str()
+    );
+    assert_eq!(
+        init.resolved_version(),
+        expected["initialize"]["agentVersion"].as_str()
+    );
+    assert_eq!(
+        init.supports_load_session(),
+        expected["initialize"]["loadSession"]
+    );
+    assert_eq!(
+        init.supports_logout(),
+        expected["initialize"]["supportsLogout"]
+    );
+    let prompt_caps = init.prompt_capabilities();
+    assert_eq!(
+        prompt_caps.image,
+        expected["initialize"]["promptCapabilities"]["image"]
+    );
+    assert_eq!(
+        prompt_caps.audio,
+        expected["initialize"]["promptCapabilities"]["audio"]
+    );
+    assert_eq!(
+        prompt_caps.embedded_context,
+        expected["initialize"]["promptCapabilities"]["embeddedContext"]
+    );
+    for cap_key in ["list", "load", "resume", "close", "fork"] {
+        assert_eq!(
+            init.has_session_capability(cap_key),
+            expected["initialize"]["sessionCapabilities"][cap_key]
+        );
+    }
+    let auth_ids: Vec<&str> = init.auth_methods.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(auth_ids, vec!["oauth-personal", "gemini-api-key"]);
+
+    // Frame 1: session/new result.
+    let sess_new: SessionNewResult =
+        serde_json::from_value(frames[1].result.clone().unwrap()).expect("session/new");
+    let now = "2026-12-11T00:00:00Z";
+    let mut state = SessionState::new(
+        "local-sess-1",
+        Some("node-1".to_string()),
+        None,
+        "/workspace/polyglot",
+        "agy",
+        "New Session",
+        now,
+    );
+    state.apply_session_new(&sess_new, now);
+
+    // Frames 2..=13: session/update notifications.
+    for frame in &frames[2..=13] {
+        let notif: SessionUpdateNotification =
+            serde_json::from_value(frame.params.clone().unwrap()).expect("notif");
+        let parsed = parse_session_update(&notif.update);
+        state.apply_update(&parsed, now);
+    }
+
+    // Frames 14..=15: session/prompt results.
+    for frame in &frames[14..=15] {
+        let prompt_res: SessionPromptResult =
+            serde_json::from_value(frame.result.clone().unwrap()).expect("prompt result");
+        state.apply_turn_result(&prompt_res, now, None);
+    }
+
+    let exp_sess = &expected["session"];
+    assert_eq!(
+        state.acp_session_id.as_deref(),
+        exp_sess["acpSessionId"].as_str()
+    );
+    assert_eq!(state.header.title, exp_sess["title"].as_str().unwrap());
+    assert_eq!(
+        state.header.active_tier_label.as_deref(),
+        exp_sess["activeTierLabel"].as_str()
+    );
+    assert_eq!(
+        state.header.current_model_id.as_deref(),
+        exp_sess["currentModelId"].as_str()
+    );
+    assert_eq!(
+        state.header.current_model_label.as_deref(),
+        exp_sess["currentModelLabel"].as_str()
+    );
+    assert_eq!(
+        state.header.current_thought_level_label.as_deref(),
+        exp_sess["currentThoughtLevel"].as_str()
+    );
+    assert_eq!(
+        state.header.current_mode_id.as_deref(),
+        exp_sess["currentModeId"].as_str()
+    );
+
+    let cmd_names: Vec<&str> = state
+        .available_commands
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(cmd_names, vec!["goal", "compact", "plan"]);
+
+    assert_eq!(state.usage.context_used, exp_sess["usage"]["contextUsed"]);
+    assert_eq!(state.usage.context_size, exp_sess["usage"]["contextSize"]);
+    let turn_u = state.usage.last_turn_usage.as_ref().expect("turn usage");
+    assert_eq!(turn_u.input_tokens, Some(17843));
+    assert_eq!(turn_u.output_tokens, Some(117));
+    assert_eq!(turn_u.cached_read_tokens, Some(13021));
+    assert_eq!(turn_u.cached_write_tokens, Some(0));
+    assert_eq!(turn_u.thought_tokens, Some(79));
+    assert_eq!(turn_u.total_tokens, Some(30981));
+
+    assert_eq!(state.plan.len(), 2);
+    assert_eq!(state.plan[0].content, "Inspect README.md");
+    assert_eq!(state.plan[0].status, "completed");
+    assert_eq!(state.plan[0].priority.as_deref(), Some("high"));
+    assert_eq!(state.plan[1].content, "Reply with heading");
+    assert_eq!(state.plan[1].status, "in_progress");
+
+    assert_eq!(state.entries.len(), 3);
+    match &state.entries[0] {
+        TranscriptEntry::Thought { text, .. } => {
+            assert_eq!(text, "Let me read README.md first.");
+        }
+        other => panic!("expected Thought, got {other:?}"),
+    }
+    match &state.entries[1] {
+        TranscriptEntry::ToolCall {
+            tool_call_id,
+            title,
+            kind,
+            status,
+            locations,
+            content,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "call_57770969653891953");
+            assert_eq!(title, "File /workspace/polyglot/README.md");
+            assert_eq!(kind.as_deref(), Some("read"));
+            assert_eq!(*status, ToolCallStatus::Completed);
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].path, "/workspace/polyglot/README.md");
+            match &content[0] {
+                ToolCallContent::Content {
+                    content: ContentBlock::Text { text },
+                } => assert_eq!(text, "1: # Polyglot"),
+                other => panic!("expected text content block, got {other:?}"),
+            }
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+    match &state.entries[2] {
+        TranscriptEntry::AssistantMessage {
+            text, is_streaming, ..
+        } => {
+            assert_eq!(text, "The heading is `# Polyglot`.");
+            assert!(!is_streaming);
+        }
+        other => panic!("expected AssistantMessage, got {other:?}"),
+    }
+
+    assert_eq!(state.unknown_updates_ignored, vec!["future_agent_update"]);
+    assert_eq!(
+        state.turn_stop_reasons,
+        vec![StopReason::EndTurn, StopReason::Cancelled]
+    );
+}
+
+#[test]
+fn golden_conformance_extensions_stream_fixture() {
+    let ndjson = std::fs::read_to_string(fixtures_dir().join("extensions_stream.ndjson"))
+        .expect("read extensions_stream.ndjson");
+    let expected: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures_dir().join("extensions_stream.expected.json"))
+            .expect("read extensions_stream.expected.json"),
+    )
+    .expect("parse expected json");
+    let exp_frames = expected["expectedFrames"].as_array().unwrap();
+
+    let frames: Vec<JsonRpcFrame> = ndjson
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid frame"))
+        .collect();
+    assert_eq!(frames.len(), exp_frames.len());
+
+    for (idx, (frame, exp)) in frames.iter().zip(exp_frames.iter()).enumerate() {
+        if frame.is_request() {
+            assert_eq!(frame.method.as_deref(), Some("_x.ai/ask_user_question"));
+            let ask: GrokAskUserQuestionParams =
+                serde_json::from_value(frame.params.clone().unwrap()).unwrap();
+            assert_eq!(exp["kind"], "grok_ask_user_question");
+            assert_eq!(ask.session_id.as_deref(), exp["sessionId"].as_str());
+            assert_eq!(ask.tool_call_id.as_deref(), exp["toolCallId"].as_str());
+            assert_eq!(
+                ask.questions.len() as u64,
+                exp["questionCount"].as_u64().unwrap()
+            );
+            continue;
+        }
+
+        let notif: SessionUpdateNotification =
+            serde_json::from_value(frame.params.clone().unwrap()).unwrap();
+        assert_eq!(
+            notif.session_id,
+            exp["sessionId"].as_str().unwrap(),
+            "frame {idx}"
+        );
+        let parsed = parse_session_update(&notif.update);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["updateKind"], exp["kind"], "frame {idx}");
+
+        match parsed {
+            ParsedSessionUpdate::GoalUpdate { goal } => {
+                let eg = &exp["goal"];
+                assert_eq!(
+                    serde_json::to_value(goal.status).unwrap(),
+                    eg["status"],
+                    "frame {idx}"
+                );
+                if let Some(obj) = eg["objective"].as_str() {
+                    assert_eq!(goal.objective.as_deref(), Some(obj));
+                }
+                if let Some(phase) = eg["phase"].as_str() {
+                    assert_eq!(goal.phase.as_deref(), Some(phase));
+                }
+                if let Some(tu) = eg["tokensUsed"].as_u64() {
+                    assert_eq!(goal.tokens_used, Some(tu));
+                }
+                if let Some(tb) = eg["tokenBudget"].as_u64() {
+                    assert_eq!(goal.token_budget, Some(tb));
+                }
+                if let Some(sec) = eg["timeUsedSeconds"].as_u64() {
+                    assert_eq!(goal.time_used_seconds, Some(sec));
+                }
+                if let Some(reason) = eg["reason"].as_str() {
+                    assert_eq!(goal.reason.as_deref(), Some(reason));
+                }
+            }
+            ParsedSessionUpdate::SubagentActivity {
+                subagent_id,
+                description,
+                is_active,
+                status,
+                tokens_used,
+            } => {
+                assert_eq!(subagent_id, exp["subagentId"].as_str().unwrap());
+                assert_eq!(is_active, exp["isActive"].as_bool().unwrap());
+                if let Some(d) = exp["description"].as_str() {
+                    assert_eq!(description.as_deref(), Some(d));
+                }
+                if let Some(st) = exp["status"].as_str() {
+                    assert_eq!(status.as_deref(), Some(st));
+                }
+                if let Some(tu) = exp["tokensUsed"].as_u64() {
+                    assert_eq!(tokens_used, Some(tu));
+                }
+            }
+            ParsedSessionUpdate::TurnCompleted {
+                prompt_id,
+                stop_reason,
+                elapsed_ms,
+                usage,
+            } => {
+                assert_eq!(prompt_id.as_deref(), exp["promptId"].as_str());
+                assert_eq!(
+                    serde_json::to_value(stop_reason).unwrap(),
+                    exp["stopReason"]
+                );
+                assert_eq!(elapsed_ms, exp["elapsedMs"].as_u64());
+                let u = usage.expect("usage");
+                assert_eq!(u.input_tokens, Some(327602));
+                assert_eq!(u.output_tokens, Some(2072));
+                assert_eq!(u.cached_read_tokens, Some(280832));
+                assert_eq!(u.cached_write_tokens, Some(128));
+                assert_eq!(u.thought_tokens, Some(1264));
+                assert_eq!(u.total_tokens, Some(329674));
+            }
+            ParsedSessionUpdate::AgentMessageChunk {
+                text,
+                message_id,
+                phase,
+            } => {
+                assert_eq!(text, exp["text"].as_str().unwrap());
+                assert_eq!(message_id.as_deref(), exp["messageId"].as_str());
+                assert_eq!(phase.as_deref(), exp["phase"].as_str());
+            }
+            ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                status,
+                terminal_meta_id,
+                terminal_output_delta,
+                terminal_exit_code,
+                ..
+            } => {
+                assert_eq!(tool_call_id, exp["toolCallId"].as_str().unwrap());
+                assert_eq!(
+                    serde_json::to_value(status.unwrap()).unwrap(),
+                    exp["status"]
+                );
+                assert_eq!(terminal_meta_id.as_deref(), exp["terminalMetaId"].as_str());
+                if let Some(d) = exp["terminalOutputDelta"].as_str() {
+                    assert_eq!(terminal_output_delta.as_deref(), Some(d));
+                }
+                if let Some(ec) = exp["terminalExitCode"].as_i64() {
+                    assert_eq!(terminal_exit_code, Some(ec as i32));
+                }
+            }
+            ParsedSessionUpdate::SessionInfoUpdate {
+                title,
+                thread_status,
+                goal,
+            } => {
+                assert_eq!(title.as_deref(), exp["title"].as_str());
+                assert_eq!(thread_status.as_deref(), exp["threadStatus"].as_str());
+                let g = goal.expect("goal");
+                assert_eq!(g.objective.as_deref(), exp["goal"]["objective"].as_str());
+                assert_eq!(g.tokens_used, exp["goal"]["tokensUsed"].as_u64());
+                assert_eq!(g.token_budget, exp["goal"]["tokenBudget"].as_u64());
+            }
+            other => panic!("unexpected frame {idx}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn parses_tool_call_status_aliases_and_infers_terminal_exit_status() {
+    let done_update = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc_alias_1",
+        "status": "done"
+    }));
+    assert!(matches!(
+        done_update,
+        ParsedSessionUpdate::ToolCallUpdate {
+            status: Some(ToolCallStatus::Completed),
+            ..
+        }
+    ));
+
+    let cancelled_update = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc_alias_2",
+        "status": "cancelled"
+    }));
+    assert!(matches!(
+        cancelled_update,
+        ParsedSessionUpdate::ToolCallUpdate {
+            status: Some(ToolCallStatus::Failed),
+            ..
+        }
+    ));
+
+    let term_exit_update = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "tc_term_1",
+        "_meta": { "terminal_exit": { "terminal_id": "term_1", "exit_code": 0 } }
+    }));
+    assert!(matches!(
+        term_exit_update,
+        ParsedSessionUpdate::ToolCallUpdate {
+            status: Some(ToolCallStatus::Completed),
+            terminal_exit_code: Some(0),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn apply_turn_result_settles_lingering_in_progress_tool_calls() {
+    let now = "2026-12-14T16:50:00Z";
+    let mut state = SessionState::new("s_bg", None, None, "/repo", "agy", "Test", now);
+    state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "bg_cmd_1".to_string(),
+            title: "hostname".to_string(),
+            kind: Some("execute".to_string()),
+            status: ToolCallStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
+            raw_output: None,
+            is_background_meta: false,
+        },
+        now,
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "All done!".to_string(),
+            message_id: None,
+            phase: None,
+        },
+        now,
+    );
+
+    let ops = state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            meta: None,
+        },
+        now,
+        Some(1200),
+    );
+
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::ToolCallPatch {
+            tool_call_id,
+            status: Some(ToolCallStatus::Completed),
+            ..
+        } if tool_call_id == "bg_cmd_1"
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::EntryFinalize {
+            is_streaming: false,
+            ..
+        }
+    )));
+    assert!(matches!(
+        &state.entries[0],
+        TranscriptEntry::ToolCall {
+            status: ToolCallStatus::Completed,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &state.entries[1],
+        TranscriptEntry::AssistantMessage {
+            is_streaming: false,
+            ..
+        }
+    ));
+
+    // Cancelled turn settles unresolved tool calls as Failed.
+    state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "bg_cmd_2".to_string(),
+            title: "sleep 60".to_string(),
+            kind: Some("execute".to_string()),
+            status: ToolCallStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
+            raw_output: None,
+            is_background_meta: false,
+        },
+        now,
+    );
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::Cancelled,
+            usage: None,
+            meta: None,
+        },
+        now,
+        Some(500),
+    );
+    assert!(matches!(
+        state.entries.last(),
+        Some(TranscriptEntry::ToolCall {
+            status: ToolCallStatus::Failed,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn apply_session_new_extracts_model_from_models_field_when_config_options_empty() {
+    let now = "2026-12-15T07:00:00Z";
+    let mut state = SessionState::new(
+        "sess-models-fallback",
+        None,
+        None,
+        "/repo",
+        "codex",
+        "Test",
+        now,
+    );
+    let res = SessionNewResult {
+        session_id: "acp-codex-1".to_string(),
+        models: Some(serde_json::json!({
+            "currentModelId": "gpt-5-codex",
+            "availableModels": [
+                { "modelId": "gpt-5-codex", "name": "6.2 Sol" }
+            ]
+        })),
+        modes: None,
+        config_options: vec![],
+        meta: None,
+    };
+    state.apply_session_new(&res, now);
+    assert_eq!(
+        state.header.current_model_id.as_deref(),
+        Some("gpt-5-codex")
+    );
+    assert_eq!(state.header.current_model_label.as_deref(), Some("6.2 Sol"));
+}
+
+#[test]
+fn golden_conformance_grouped_config_options_fixture() {
+    let dir = fixtures_dir();
+    let raw = std::fs::read_to_string(dir.join("grouped_config_options.ndjson"))
+        .expect("grouped_config_options.ndjson");
+    let expected: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("grouped_config_options.expected.json"))
+            .expect("grouped_config_options.expected.json"),
+    )
+    .expect("valid expected JSON");
+
+    let frames: Vec<JsonRpcFrame> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC frame"))
+        .collect();
+    assert_eq!(frames.len(), 3);
+
+    let sess_new: SessionNewResult =
+        serde_json::from_value(frames[1].result.clone().unwrap()).expect("session/new");
+    let now = "2026-12-16T00:00:00Z";
+    let mut state = SessionState::new(
+        "local-grouped-1",
+        None,
+        None,
+        "/workspace/demo",
+        "custom-grouped",
+        "Grouped Test",
+        now,
+    );
+    state.apply_session_new(&sess_new, now);
+
+    let exp_new = &expected["afterSessionNew"];
+    assert_eq!(
+        state.acp_session_id.as_deref(),
+        exp_new["acpSessionId"].as_str()
+    );
+    assert_eq!(
+        state.header.current_model_id.as_deref(),
+        exp_new["currentModelId"].as_str()
+    );
+    assert_eq!(
+        state.header.current_model_label.as_deref(),
+        exp_new["currentModelLabel"].as_str()
+    );
+    assert_eq!(
+        state.header.current_thought_level_label.as_deref(),
+        exp_new["currentThoughtLevel"].as_str()
+    );
+    let exp_opts = exp_new["configOptions"].as_array().unwrap();
+    assert_eq!(state.config_options.len(), exp_opts.len());
+    for (actual, exp) in state.config_options.iter().zip(exp_opts.iter()) {
+        assert_eq!(actual.id, exp["id"].as_str().unwrap());
+        let exp_choices = exp["options"].as_array().unwrap();
+        assert_eq!(actual.options.len(), exp_choices.len());
+        for (ac, ec) in actual.options.iter().zip(exp_choices.iter()) {
+            assert_eq!(ac.value, ec["value"].as_str().unwrap());
+            assert_eq!(ac.name, ec["name"].as_str().unwrap());
+            assert_eq!(ac.group.as_deref(), ec["group"].as_str());
+        }
+    }
+
+    let notif: SessionUpdateNotification =
+        serde_json::from_value(frames[2].params.clone().unwrap()).expect("notif");
+    let parsed = parse_session_update(&notif.update);
+    state.apply_update(&parsed, now);
+
+    let exp_upd = &expected["afterConfigUpdate"];
+    assert_eq!(
+        state.header.current_model_id.as_deref(),
+        exp_upd["currentModelId"].as_str()
+    );
+    assert_eq!(
+        state.header.current_model_label.as_deref(),
+        exp_upd["currentModelLabel"].as_str()
+    );
+    let model_opt = state
+        .config_options
+        .iter()
+        .find(|o| o.id == "model")
+        .expect("model config option");
+    let exp_model_choices = exp_upd["modelOptions"].as_array().unwrap();
+    assert_eq!(model_opt.options.len(), exp_model_choices.len());
+    for (ac, ec) in model_opt.options.iter().zip(exp_model_choices.iter()) {
+        assert_eq!(ac.value, ec["value"].as_str().unwrap());
+        assert_eq!(ac.name, ec["name"].as_str().unwrap());
+        assert_eq!(ac.group.as_deref(), ec["group"].as_str());
+    }
+}
+
+#[test]
+fn placeholder_title_derives_first_prompt_and_upgrades_on_session_info_update() {
+    let now = "2026-12-16T08:00:00Z";
+    assert!(is_placeholder_title("Untitled session"));
+    assert!(is_placeholder_title("New Desktop Session"));
+    assert!(is_placeholder_title("新建会话"));
+
+    let mut state = SessionState::new(
+        "sess-title-flow",
+        None,
+        None,
+        "/workspace/demo",
+        "agy",
+        "Untitled session",
+        now,
+    );
+
+    let ops = state.apply_user_prompt(
+        "Investigate relay title sync\nmore details",
+        now,
+        false,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(state.header.title, "Investigate relay title sync");
+    assert!(state.header.custom_title.is_none());
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::TitleUpdate { title } if title == "Investigate relay title sync"
+    )));
+
+    // Even if a second prompt is sent before the delayed AI title arrives,
+    // the fallback title still upgrades cleanly while custom_title is None.
+    state.apply_user_prompt(
+        "Also check placeholder parity",
+        now,
+        false,
+        None,
+        None,
+        None,
+    );
+    let title_ops = state.apply_update(
+        &ParsedSessionUpdate::SessionInfoUpdate {
+            title: Some("Fix Remote Title Sync".to_string()),
+            thread_status: None,
+            goal: None,
+        },
+        now,
+    );
+    assert_eq!(state.header.title, "Fix Remote Title Sync");
+    assert!(title_ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::TitleUpdate { title } if title == "Fix Remote Title Sync"
+    )));
+
+    // Once upgraded (non-fallback) and >1 prompt, subsequent random updates do not overwrite.
+    let ignored = state.apply_update(
+        &ParsedSessionUpdate::SessionInfoUpdate {
+            title: Some("Unrelated Later Title".to_string()),
+            thread_status: None,
+            goal: None,
+        },
+        now,
+    );
+    assert!(ignored.is_empty());
+    assert_eq!(state.header.title, "Fix Remote Title Sync");
+}

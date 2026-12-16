@@ -185,6 +185,26 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionGoalControlRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "session.mainline.reset" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionMainlineResetRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.mainline.reset.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionMainlineResetResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.mainline.undo_reset" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionMainlineUndoResetRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.dispose" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchDisposeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.branch.disposed" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBranchDisposedEvent" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "prompt.send" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/PromptSendRequest" } } }
     },
@@ -318,6 +338,11 @@
         "session.diffs.result",
         "session.config.set",
         "session.goal.control",
+        "session.mainline.reset",
+        "session.mainline.reset.result",
+        "session.mainline.undo_reset",
+        "session.branch.dispose",
+        "session.branch.disposed",
         "session.shell",
         "shell.highlight",
         "shell.complete",
@@ -1072,7 +1097,10 @@
         "isSteered": { "type": "boolean", "default": false },
         "sourceSessionId": { "type": ["string", "null"] },
         "sourceSessionTitle": { "type": ["string", "null"] },
-        "delegationDepth": { "type": ["integer", "null"], "minimum": 1 }
+        "delegationDepth": { "type": ["integer", "null"], "minimum": 1 },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
       }
     },
     "LocalShellEntry": {
@@ -1091,7 +1119,10 @@
         "isRunning": { "type": "boolean", "default": false },
         "sharedWithAgent": { "type": "boolean", "default": true },
         "contextDelivered": { "type": "boolean", "default": false },
-        "durationMs": { "type": ["integer", "null"], "minimum": 0 }
+        "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
       }
     },
     "ProviderHandoffEntry": {
@@ -1106,7 +1137,10 @@
         "toAgentId": { "type": "string" },
         "toAgentName": { "type": "string" },
         "toModelLabel": { "type": ["string", "null"] },
-        "summaryNote": { "type": ["string", "null"] }
+        "summaryNote": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
       }
     },
     "ThoughtEntry": {
@@ -1122,7 +1156,10 @@
         "completedAt": { "type": ["string", "null"], "format": "date-time" },
         "agentId": { "type": ["string", "null"] },
         "modelId": { "type": ["string", "null"] },
-        "modelLabel": { "type": ["string", "null"] }
+        "modelLabel": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
       }
     },
     "AssistantMessageEntry": {
@@ -1142,7 +1179,11 @@
         "turnUsage": {
           "oneOf": [{ "$ref": "#/$defs/TokenUsage" }, { "type": "null" }]
         },
-        "turnDurationMs": { "type": ["integer", "null"], "minimum": 0 }
+        "turnDurationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 },
+        "summaryOfBranchId": { "type": ["string", "null"] }
       }
     },
     "ToolCallEntry": {
@@ -1167,8 +1208,61 @@
         },
         "rawInput": {},
         "rawOutput": {},
-        "agentId": { "type": ["string", "null"] }
+        "agentId": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
       }
+    },
+    "SideBranchStatus": {
+      "type": "string",
+      "enum": ["active", "landed", "detached"]
+    },
+    "SideBranchRecord": {
+      "description": "Attached side branch anchored to a mainline entry (ADR 0007).",
+      "type": "object",
+      "required": ["branchId", "anchorEntryId", "agentProfileId", "status", "mainlineEpoch", "createdAt"],
+      "additionalProperties": false,
+      "properties": {
+        "branchId": { "type": "string", "minLength": 1 },
+        "anchorEntryId": { "type": "string", "minLength": 1 },
+        "agentProfileId": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/SideBranchStatus" },
+        "mainlineEpoch": { "type": "integer", "minimum": 0 },
+        "title": { "type": ["string", "null"] },
+        "worktreePath": { "type": ["string", "null"] },
+        "summaryEntryId": { "type": ["string", "null"] },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "BranchHandleStatus": {
+      "type": "string",
+      "enum": ["active", "invalidated", "disposed"]
+    },
+    "BranchHandleRecord": {
+      "description": "Epoch-scoped upstream ACP session handle bound to (sessionId, branchId, agentProfileId, mainlineEpoch).",
+      "type": "object",
+      "required": ["branchId", "agentProfileId", "mainlineEpoch", "acpSessionId", "syncedEntryCount", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "branchId": { "type": "string", "minLength": 1 },
+        "agentProfileId": { "type": "string", "minLength": 1 },
+        "mainlineEpoch": { "type": "integer", "minimum": 0 },
+        "acpSessionId": { "type": "string", "minLength": 1 },
+        "syncedEntryCount": { "type": "integer", "minimum": 0 },
+        "syncedUpToEntryId": { "type": ["string", "null"] },
+        "status": { "$ref": "#/$defs/BranchHandleStatus" }
+      }
+    },
+    "BranchDisposalReason": {
+      "type": "string",
+      "enum": ["landed", "pruned", "detached", "summary_complete"]
+    },
+    "BranchDisposalOutcome": {
+      "type": "string",
+      "enum": ["deleted", "closed_only", "skipped_unsupported", "failed"]
     },
     "ProviderSessionAffinity": {
       "type": "object",
@@ -1176,7 +1270,11 @@
       "additionalProperties": false,
       "properties": {
         "acpSessionId": { "type": "string" },
-        "syncedEntryCount": { "type": "integer", "minimum": 0 }
+        "syncedEntryCount": { "type": "integer", "minimum": 0 },
+        "branchId": { "type": ["string", "null"] },
+        "mainlineEpoch": { "type": "integer", "minimum": 0, "default": 0 },
+        "syncedUpToEntryId": { "type": ["string", "null"] },
+        "invalidated": { "type": "boolean", "default": false }
       }
     },
     "SessionHeader": {
@@ -1214,6 +1312,8 @@
         "currentModelLabel": { "type": ["string", "null"] },
         "currentModeId": { "type": ["string", "null"] },
         "currentThoughtLevelLabel": { "type": ["string", "null"] },
+        "mainlineEpoch": { "type": "integer", "minimum": 0, "default": 0 },
+        "activeBranchCount": { "type": "integer", "minimum": 0, "default": 0 },
         "createdAt": { "type": ["string", "null"], "format": "date-time" },
         "updatedAt": { "type": ["string", "null"], "format": "date-time" }
       }
@@ -1233,6 +1333,15 @@
         "providerSessions": {
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/ProviderSessionAffinity" }
+        },
+        "mainlineEpoch": { "type": "integer", "minimum": 0, "default": 0 },
+        "sideBranches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SideBranchRecord" }
+        },
+        "branchHandles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BranchHandleRecord" }
         },
         "entries": {
           "type": "array",
@@ -1505,6 +1614,67 @@
               "items": { "$ref": "#/$defs/BackgroundTaskRecord" }
             }
           }
+        },
+        {
+          "type": "object",
+          "required": ["op", "anchorEntryId", "previousEpoch", "mainlineEpoch", "detachedEntryIds", "detachedBranchIds"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "mainline_reset" },
+            "anchorEntryId": { "type": "string" },
+            "previousEpoch": { "type": "integer", "minimum": 0 },
+            "mainlineEpoch": { "type": "integer", "minimum": 1 },
+            "detachedEntryIds": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "detachedBranchIds": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "restoredEpoch", "mainlineEpoch", "restoredEntryIds", "restoredBranchIds"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "mainline_undo_reset" },
+            "restoredEpoch": { "type": "integer", "minimum": 0 },
+            "mainlineEpoch": { "type": "integer", "minimum": 0 },
+            "restoredEntryIds": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "restoredBranchIds": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "sideBranches"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "side_branches_replace" },
+            "sideBranches": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/SideBranchRecord" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "branchHandles"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "branch_handles_replace" },
+            "branchHandles": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/BranchHandleRecord" }
+            }
+          }
         }
       ]
     },
@@ -1565,6 +1735,72 @@
         "sessionId": { "type": "string", "minLength": 1 }
       }
     },
+    "SessionMainlineResetRequest": {
+      "type": "object",
+      "required": ["sessionId", "anchorEntryId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "anchorEntryId": { "type": "string", "minLength": 1 },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "SessionMainlineResetResult": {
+      "type": "object",
+      "required": ["sessionId", "anchorEntryId", "previousEpoch", "mainlineEpoch", "detachedEntryIds", "detachedBranchIds", "invalidatedHandleKeys"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "anchorEntryId": { "type": "string" },
+        "previousEpoch": { "type": "integer", "minimum": 0 },
+        "mainlineEpoch": { "type": "integer", "minimum": 1 },
+        "detachedEntryIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "detachedBranchIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "invalidatedHandleKeys": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "SessionMainlineUndoResetRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SessionBranchDisposeRequest": {
+      "type": "object",
+      "required": ["sessionId", "branchId", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": "string", "minLength": 1 },
+        "agentProfileId": { "type": ["string", "null"] },
+        "reason": { "$ref": "#/$defs/BranchDisposalReason" }
+      }
+    },
+    "SessionBranchDisposedEvent": {
+      "type": "object",
+      "required": ["sessionId", "branchId", "agentProfileId", "reason", "closedUpstream", "deleteOutcome"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string" },
+        "branchId": { "type": "string" },
+        "agentProfileId": { "type": "string" },
+        "acpSessionId": { "type": ["string", "null"] },
+        "reason": { "$ref": "#/$defs/BranchDisposalReason" },
+        "closedUpstream": { "type": "boolean" },
+        "deleteOutcome": { "$ref": "#/$defs/BranchDisposalOutcome" }
+      }
+    },
     "SessionSubscribeRequest": {
       "type": "object",
       "required": ["sessionId"],
@@ -1594,6 +1830,7 @@
       "properties": {
         "query": { "type": "string", "minLength": 1 },
         "projectId": { "type": "string" },
+        "includeDetached": { "type": "boolean", "default": false },
         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
       }
     },

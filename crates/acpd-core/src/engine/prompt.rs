@@ -915,11 +915,22 @@ impl AcpdEngine {
                             if let Some(aid) = sess.state.acp_session_id.clone() {
                                 let agent_id = sess.state.header.agent_id.clone();
                                 let entry_count = sess.state.entries.len() as u64;
+                                let last_entry_id = sess
+                                    .state
+                                    .entries
+                                    .iter()
+                                    .rev()
+                                    .find(|e| !crate::reducer::entry_is_detached(e))
+                                    .map(|e| crate::reducer::entry_id_of(e).to_string());
                                 sess.provider_affinities.insert(
                                     agent_id,
                                     ProviderAffinityRecord {
                                         acp_session_id: aid,
                                         synced_entry_count: entry_count,
+                                        branch_id: None,
+                                        mainline_epoch: sess.state.mainline_epoch,
+                                        synced_up_to_entry_id: last_entry_id,
+                                        invalidated: false,
                                     },
                                 );
                                 ops.push(sess.affinities_replace_op());

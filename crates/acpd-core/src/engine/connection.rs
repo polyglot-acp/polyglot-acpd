@@ -57,7 +57,12 @@ impl AcpdEngine {
                 _ => &sess.state.entries[..],
             };
             let agent_id = sess.state.header.agent_id.clone();
-            let aff = sess.provider_affinities.get(&agent_id).cloned();
+            let current_epoch = sess.state.mainline_epoch;
+            let aff = sess
+                .provider_affinities
+                .get(&agent_id)
+                .filter(|a| !a.invalidated && a.mainline_epoch == current_epoch)
+                .cloned();
             let full_summary = build_handoff_summary(prior_entries, false).or_else(|| {
                 sess.hydrated_fallback_summary.clone().map(|raw| {
                     if raw.contains("<polyglot_handoff_context>") {
@@ -206,10 +211,15 @@ impl AcpdEngine {
                     .state
                     .apply_session_new(&session_result, &now_rfc3339());
                 if !acp_sid.is_empty() {
+                    let current_epoch = sess.state.mainline_epoch;
                     let synced = sess
                         .provider_affinities
                         .get(&agent_id)
-                        .filter(|a| a.acp_session_id == acp_sid)
+                        .filter(|a| {
+                            a.acp_session_id == acp_sid
+                                && !a.invalidated
+                                && a.mainline_epoch == current_epoch
+                        })
                         .map(|a| a.synced_entry_count)
                         .unwrap_or(0);
                     sess.provider_affinities.insert(
@@ -217,6 +227,10 @@ impl AcpdEngine {
                         ProviderAffinityRecord {
                             acp_session_id: acp_sid.clone(),
                             synced_entry_count: synced,
+                            branch_id: None,
+                            mainline_epoch: current_epoch,
+                            synced_up_to_entry_id: None,
+                            invalidated: false,
                         },
                     );
                     ops.push(sess.affinities_replace_op());
