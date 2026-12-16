@@ -6,8 +6,8 @@ use crate::hub::{
 };
 
 use super::{
-    entry_branch_id, entry_id_of, entry_is_detached, entry_searchable_text, set_entry_detached,
-    SessionState,
+    derive_prompt_fallback_title, entry_branch_id, entry_id_of, entry_is_detached,
+    entry_searchable_text, is_placeholder_title, set_entry_detached, SessionState,
 };
 
 /// Default character threshold below which a single-turn side-branch reply
@@ -84,6 +84,47 @@ pub struct BranchPeekData {
 }
 
 impl SessionState {
+    /// Appends a mainline `UserPrompt` anchor for a side-branch broadcast without
+    /// locking the main session into `SessionStatus::Running` (side branches stream
+    /// independently and never block `main`).
+    pub fn append_broadcast_anchor_prompt(
+        &mut self,
+        text: impl Into<String>,
+        now: &str,
+    ) -> (String, Vec<TranscriptDeltaOp>) {
+        let mut ops = self.finalize_streaming_tail(now);
+        let prompt_text: String = text.into();
+        let id = self.next_entry_id("user");
+        let entry = TranscriptEntry::UserPrompt {
+            id: id.clone(),
+            timestamp: now.to_string(),
+            text: prompt_text.clone(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            is_steered: false,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            sender_device_name: None,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+        };
+        self.entries.push(entry.clone());
+        self.header.updated_at = Some(now.to_string());
+        self.refresh_branch_header_fields();
+
+        ops.push(TranscriptDeltaOp::EntryAppend { entry });
+        if self.header.custom_title.is_none() && is_placeholder_title(&self.header.title) {
+            if let Some(fallback) = derive_prompt_fallback_title(&prompt_text) {
+                self.header.title = fallback.clone();
+                ops.push(TranscriptDeltaOp::TitleUpdate { title: fallback });
+            }
+        }
+        (id, ops)
+    }
+
     /// Refreshes header counters (`entry_count`, `mainline_epoch`, `active_branch_count`)
     /// from the active non-detached entries and side branches.
     pub fn refresh_branch_header_fields(&mut self) {
