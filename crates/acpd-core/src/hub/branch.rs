@@ -36,6 +36,10 @@ pub struct SideBranchRecord {
     pub summary_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_at_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -246,9 +250,13 @@ pub struct SessionBranchLandRequest {
     pub direct_insert_max_chars: Option<usize>,
     #[serde(default = "default_true")]
     pub dispose_upstream: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub switch_adopted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_summary_entry_id: Option<String>,
 }
 
-/// `session.branch.land.result` response payload (ADR 0007 M2).
+/// `session.branch.land.result` response payload (ADR 0007 M2/M3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandResult {
@@ -257,6 +265,8 @@ pub struct SessionBranchLandResult {
     pub summary_entry_id: String,
     pub direct_inserted: bool,
     pub disposed_upstream: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replaced_existing: bool,
 }
 
 /// `session.branch.prune` request payload (ADR 0007 M2).
@@ -294,9 +304,11 @@ pub struct SessionBranchPeekRequest {
     pub since_entry_id: Option<String>,
     #[serde(default = "default_true")]
     pub include_sibling_summaries: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_branch_id: Option<String>,
 }
 
-/// `session.branch.peek.result` response payload (ADR 0007 M2).
+/// `session.branch.peek.result` response payload (ADR 0007 M2/M3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchPeekResult {
@@ -306,4 +318,45 @@ pub struct SessionBranchPeekResult {
     pub mainline_delta: Vec<TranscriptEntry>,
     #[serde(default)]
     pub sibling_summaries: Vec<SideBranchSummaryIndex>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_entries: Vec<TranscriptEntry>,
+}
+
+/// `session.branch.send` interactive multi-turn follow-up request payload (ADR 0007 M3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchSendRequest {
+    pub session_id: String,
+    pub branch_id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass_permissions: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+/// `session.branch.update` Turn Graph metadata CRUD payload (rename, pin, tags; ADR 0007 M3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchUpdateRequest {
+    pub session_id: String,
+    pub branch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+}
+
+/// `session.branch.restore` Undo-prune request payload (ADR 0007 M3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchRestoreRequest {
+    pub session_id: String,
+    pub branch_id: String,
 }

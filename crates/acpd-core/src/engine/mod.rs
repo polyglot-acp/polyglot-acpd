@@ -570,6 +570,15 @@ impl AcpdEngine {
             InboundCommand::SessionBranchPeek(req) => {
                 self.handle_session_branch_peek(corr_id, req).await
             }
+            InboundCommand::SessionBranchSend(req) => {
+                self.handle_session_branch_send(corr_id, req).await
+            }
+            InboundCommand::SessionBranchUpdate(req) => {
+                self.handle_session_branch_update(corr_id, req).await
+            }
+            InboundCommand::SessionBranchRestore(req) => {
+                self.handle_session_branch_restore(corr_id, req).await
+            }
             InboundCommand::SessionEntryAppend(req) => {
                 self.handle_session_entry_append(corr_id, req).await
             }

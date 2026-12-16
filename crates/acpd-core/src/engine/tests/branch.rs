@@ -862,3 +862,362 @@ async fn m2_broadcast_runs_three_providers_in_parallel_enforces_guards_and_suppo
         .any(|s| s["branchId"] == codex_branch && s["status"] == "landed"));
     assert!(!siblings.iter().any(|s| s["branchId"] == agy_branch));
 }
+
+#[tokio::test]
+async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_restore() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct MultiTurnBranchFactory;
+
+    impl AgentTransportFactory for MultiTurnBranchFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _workspace_path: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let pid = manifest.id.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    let sid = format!("acp-m3-{pid}");
+                    let mut turn_num = 0usize;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        match method {
+                            "initialize" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentInfo": { "name": pid, "version": "1.0.0" },
+                                        "agentCapabilities": { "sessionCapabilities": { "close": {} } }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/new" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/prompt" => {
+                                turn_num += 1;
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("{pid} turn #{turn_num}") }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            _ => {
+                                if let Some(rid) = id {
+                                    let reply = json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let cfg = EngineConfig {
+        manifests: vec![fake_manifest("codex"), fake_manifest("agy")],
+        coalesce_window_ms: 1,
+        ..EngineConfig::default()
+    };
+    let engine = AcpdEngine::with_transport_factory(cfg, Arc::new(MultiTurnBranchFactory))
+        .await
+        .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "c1",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "agentId": "codex",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "M3 Deep Branches"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("c1")).await;
+
+    // Broadcast to codex & agy.
+    engine
+        .handle_envelope(Envelope::new(
+            "b1",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "prompt": "Explore caching strategy",
+                "targets": [
+                    { "agentProfileId": "codex" },
+                    { "agentProfileId": "agy" }
+                ]
+            }),
+        ))
+        .await;
+    let b_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("b1")
+    })
+    .await;
+    let branches = b_res.payload["branches"].as_array().unwrap();
+    let codex_br = branches[0]["branchId"].as_str().unwrap().to_string();
+    let agy_br = branches[1]["branchId"].as_str().unwrap().to_string();
+
+    // Wait for both initial turns to finish.
+    for _ in 0..80 {
+        let done_count = {
+            let map = engine.inner.sessions.lock().await;
+            map.get("s-m3")
+                .unwrap()
+                .state
+                .entries
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        TranscriptEntry::AssistantMessage {
+                            branch_id: Some(_),
+                            is_streaming: false,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        if done_count >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 1. Multi-turn interactive follow-up inside codex branch.
+    engine
+        .handle_envelope(Envelope::new(
+            "s2",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "branchId": codex_br,
+                "prompt": "Go deeper on LRU eviction"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("s2")).await;
+    for _ in 0..80 {
+        let has_turn2 = {
+            let map = engine.inner.sessions.lock().await;
+            map.get("s-m3").unwrap().state.entries.iter().any(|e| {
+                matches!(
+                    e,
+                    TranscriptEntry::AssistantMessage {
+                        branch_id: Some(bid),
+                        text,
+                        is_streaming: false,
+                        ..
+                    } if bid == &codex_br && text.contains("turn #2")
+                )
+            })
+        };
+        if has_turn2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 2. Peer-awareness read: agy peeks codex's multi-turn transcript.
+    engine
+        .handle_envelope(Envelope::new(
+            "peek-peer",
+            "session.branch.peek",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "branchId": agy_br,
+                "readBranchId": codex_br
+            }),
+        ))
+        .await;
+    let peer_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.peek.result"
+            && e.correlation_id.as_deref() == Some("peek-peer")
+    })
+    .await;
+    let peer_entries = peer_res.payload["peerEntries"].as_array().unwrap();
+    assert!(
+        peer_entries.len() >= 3,
+        "expected initial reply + follow-up prompt + turn #2 reply in peerEntries, got {peer_entries:?}"
+    );
+
+    // 3. Land codex, then re-land with updated summary in place (replacedExisting == true).
+    engine
+        .handle_envelope(Envelope::new(
+            "land1",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "branchId": codex_br,
+                "summaryText": "Initial codex summary",
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let land1 = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land1")
+    })
+    .await;
+    let first_summary_id = land1.payload["summaryEntryId"].as_str().unwrap().to_string();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "reland",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "branchId": codex_br,
+                "summaryText": "Refined codex summary v2",
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let reland = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("reland")
+    })
+    .await;
+    assert_eq!(reland.payload["summaryEntryId"], first_summary_id);
+    assert_eq!(reland.payload["replacedExisting"], true);
+
+    // 4. Switch-adopted to agy -> replaces the mainline summary in place & returns codex to active.
+    engine
+        .handle_envelope(Envelope::new(
+            "switch-adopt",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "branchId": agy_br,
+                "summaryText": "Adopted agy instead",
+                "switchAdopted": true,
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let sw = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("switch-adopt")
+    })
+    .await;
+    assert_eq!(sw.payload["summaryEntryId"], first_summary_id);
+    assert_eq!(sw.payload["replacedExisting"], true);
+
+    // 5. Curate branch metadata (rename, pin, tags).
+    engine
+        .handle_envelope(Envelope::new(
+            "upd1",
+            "session.branch.update",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-m3",
+                "branchId": agy_br,
+                "title": "Caching winner",
+                "pinned": true,
+                "tags": ["perf", "adopted"]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("upd1")).await;
+
+    // 6. Prune codex branch, then restore (Undo prune).
+    engine
+        .handle_envelope(Envelope::new(
+            "pr1",
+            "session.branch.prune",
+            now_rfc3339(),
+            json!({ "sessionId": "s-m3", "branchId": codex_br }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("pr1")).await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "res1",
+            "session.branch.restore",
+            now_rfc3339(),
+            json!({ "sessionId": "s-m3", "branchId": codex_br }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("res1")).await;
+
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("s-m3").unwrap();
+    let agy_rec = sess
+        .state
+        .side_branches
+        .iter()
+        .find(|b| b.branch_id == agy_br)
+        .unwrap();
+    assert_eq!(agy_rec.title.as_deref(), Some("Caching winner"));
+    assert!(agy_rec.pinned);
+    assert_eq!(agy_rec.tags, vec!["perf".to_string(), "adopted".to_string()]);
+    assert_eq!(agy_rec.status, SideBranchStatus::Landed);
+
+    let codex_rec = sess
+        .state
+        .side_branches
+        .iter()
+        .find(|b| b.branch_id == codex_br)
+        .unwrap();
+    assert_eq!(codex_rec.status, SideBranchStatus::Active);
+}

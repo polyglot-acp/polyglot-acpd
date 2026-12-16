@@ -10,7 +10,8 @@ use super::{
     ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest,
     SendToSessionRequest, SessionBranchBroadcastRequest, SessionBranchDisposeRequest,
     SessionBranchForkRequest, SessionBranchLandRequest, SessionBranchPeekRequest,
-    SessionBranchPruneRequest, SessionConfigSetRequest, SessionCreateRequest,
+    SessionBranchPruneRequest, SessionBranchRestoreRequest, SessionBranchSendRequest,
+    SessionBranchUpdateRequest, SessionConfigSetRequest, SessionCreateRequest,
     SessionDiffsReadRequest, SessionDisconnectRequest, SessionEntryAppendRequest,
     SessionForkRequest, SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
     SessionMainlineResetRequest, SessionMainlineUndoResetRequest, SessionSearchRequest,
@@ -55,6 +56,9 @@ pub enum InboundCommand {
     SessionBranchLand(SessionBranchLandRequest),
     SessionBranchPrune(SessionBranchPruneRequest),
     SessionBranchPeek(SessionBranchPeekRequest),
+    SessionBranchSend(SessionBranchSendRequest),
+    SessionBranchUpdate(SessionBranchUpdateRequest),
+    SessionBranchRestore(SessionBranchRestoreRequest),
     SessionEntryAppend(SessionEntryAppendRequest),
     SessionDiffsRead(SessionDiffsReadRequest),
     SessionSubscribe(SessionSubscribeRequest),
@@ -145,6 +149,15 @@ impl InboundCommand {
                 .map_err(decode),
             "session.branch.peek" => serde_json::from_value(payload)
                 .map(Self::SessionBranchPeek)
+                .map_err(decode),
+            "session.branch.send" => serde_json::from_value(payload)
+                .map(Self::SessionBranchSend)
+                .map_err(decode),
+            "session.branch.update" => serde_json::from_value(payload)
+                .map(Self::SessionBranchUpdate)
+                .map_err(decode),
+            "session.branch.restore" => serde_json::from_value(payload)
+                .map(Self::SessionBranchRestore)
                 .map_err(decode),
             "session.entry.append" => serde_json::from_value(payload)
                 .map(Self::SessionEntryAppend)
