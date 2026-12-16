@@ -426,6 +426,135 @@
         "closedUpstream": true,
         "deleteOutcome": "deleted"
       }
+    },
+    "session_branch_broadcast": {
+      "version": 1,
+      "id": "golden-branch-broadcast-1",
+      "type": "session.branch.broadcast",
+      "timestamp": "2026-12-16T12:01:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "prompt": "Compare architecture trade-offs for acme/demo-app",
+        "targets": [
+          { "agentProfileId": "codex" },
+          { "agentProfileId": "agy" },
+          { "agentProfileId": "deepseek" }
+        ],
+        "autoLand": false,
+        "fanoutDepth": 0
+      }
+    },
+    "session_branch_broadcast_result": {
+      "version": 1,
+      "id": "golden-branch-broadcast-result-1",
+      "type": "session.branch.broadcast.result",
+      "timestamp": "2026-12-16T12:01:01Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-branch-broadcast-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-10",
+        "mainlineEpoch": 1,
+        "branches": [
+          {
+            "branchId": "br-codex-1",
+            "anchorEntryId": "entry-10",
+            "agentProfileId": "codex",
+            "status": "active",
+            "mainlineEpoch": 1,
+            "createdAt": "2026-12-16T12:01:01Z"
+          }
+        ]
+      }
+    },
+    "session_branch_fork": {
+      "version": 1,
+      "id": "golden-branch-fork-1",
+      "type": "session.branch.fork",
+      "timestamp": "2026-12-16T12:01:02Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-10",
+        "agentProfileId": "agy",
+        "prompt": "Review edge cases from this anchor"
+      }
+    },
+    "session_branch_land": {
+      "version": 1,
+      "id": "golden-branch-land-1",
+      "type": "session.branch.land",
+      "timestamp": "2026-12-16T12:01:03Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-codex-1",
+        "summaryText": "Validated zero-copy path; safe to adopt.",
+        "disposeUpstream": true
+      }
+    },
+    "session_branch_land_result": {
+      "version": 1,
+      "id": "golden-branch-land-result-1",
+      "type": "session.branch.land.result",
+      "timestamp": "2026-12-16T12:01:04Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-branch-land-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-codex-1",
+        "summaryEntryId": "entry-11",
+        "directInserted": false,
+        "disposedUpstream": true
+      }
+    },
+    "session_branch_prune": {
+      "version": 1,
+      "id": "golden-branch-prune-1",
+      "type": "session.branch.prune",
+      "timestamp": "2026-12-16T12:01:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-agy-1",
+        "reason": "pruned"
+      }
+    },
+    "session_branch_peek": {
+      "version": 1,
+      "id": "golden-branch-peek-1",
+      "type": "session.branch.peek",
+      "timestamp": "2026-12-16T12:01:06Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-codex-1",
+        "includeSiblingSummaries": true
+      }
+    },
+    "session_branch_peek_result": {
+      "version": 1,
+      "id": "golden-branch-peek-result-1",
+      "type": "session.branch.peek.result",
+      "timestamp": "2026-12-16T12:01:07Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-branch-peek-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "mainlineEpoch": 1,
+        "mainlineDelta": [],
+        "siblingSummaries": [
+          {
+            "branchId": "br-codex-1",
+            "agentProfileId": "codex",
+            "status": "landed",
+            "anchorEntryId": "entry-10",
+            "summaryEntryId": "entry-11",
+            "summaryPreview": "Validated zero-copy path; safe to adopt."
+          }
+        ]
+      }
     }
   }
 }
