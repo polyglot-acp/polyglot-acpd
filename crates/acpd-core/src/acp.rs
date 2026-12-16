@@ -1164,8 +1164,54 @@ pub struct ConfigOption {
     pub option_type: String,
     #[serde(default)]
     pub current_value: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_config_option_choices")]
     pub options: Vec<ConfigOptionChoice>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireConfigOptionEntry {
+    Group {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+        options: Vec<ConfigOptionChoice>,
+    },
+    Choice(ConfigOptionChoice),
+}
+
+fn deserialize_config_option_choices<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ConfigOptionChoice>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(entries) = Option::<Vec<WireConfigOptionEntry>>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    let mut flattened = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            WireConfigOptionEntry::Group {
+                name,
+                group,
+                options,
+            } => {
+                let group_label = name
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| group.filter(|s| !s.trim().is_empty()));
+                for mut choice in options {
+                    if choice.group.is_none() {
+                        choice.group = group_label.clone();
+                    }
+                    flattened.push(choice);
+                }
+            }
+            WireConfigOptionEntry::Choice(choice) => flattened.push(choice),
+        }
+    }
+    Ok(flattened)
 }
 
 fn default_config_type() -> String {
@@ -1626,5 +1672,116 @@ mod tests {
         assert_eq!(ask.questions.len(), 2);
         assert_eq!(GoalStatus::from_wire("infra_paused"), GoalStatus::Paused);
         assert_eq!(GoalStatus::from_wire("budget_limited"), GoalStatus::Limited);
+    }
+
+    #[test]
+    fn parses_grouped_and_flat_config_options_in_session_new() {
+        let payload = serde_json::json!({
+            "sessionId": "sess-grouped-001",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"provider-a\",\"model-pro\"]",
+                    "options": [
+                        {
+                            "group": "provider-a",
+                            "name": "Provider A",
+                            "options": [
+                                {
+                                    "value": "[\"provider-a\",\"model-flash\"]",
+                                    "name": "Model Flash"
+                                },
+                                {
+                                    "value": "[\"provider-a\",\"model-pro\"]",
+                                    "name": "Model Pro",
+                                    "description": "Higher reasoning quality"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "off", "name": "Off" },
+                        { "value": "high", "name": "High" }
+                    ]
+                },
+                {
+                    "id": "empty_null",
+                    "name": "Empty",
+                    "options": null
+                }
+            ]
+        });
+
+        let parsed: SessionNewResult =
+            serde_json::from_value(payload).expect("grouped configOptions should deserialize");
+        assert_eq!(parsed.config_options.len(), 3);
+
+        let model = &parsed.config_options[0];
+        assert_eq!(model.id, "model");
+        assert_eq!(model.options.len(), 2);
+        assert_eq!(model.options[0].value, "[\"provider-a\",\"model-flash\"]");
+        assert_eq!(model.options[0].group.as_deref(), Some("Provider A"));
+        assert_eq!(model.options[1].name, "Model Pro");
+        assert_eq!(
+            model.options[1].description.as_deref(),
+            Some("Higher reasoning quality")
+        );
+        assert_eq!(model.options[1].group.as_deref(), Some("Provider A"));
+
+        let reasoning = &parsed.config_options[1];
+        assert_eq!(reasoning.options.len(), 2);
+        assert_eq!(reasoning.options[0].group, None);
+        assert_eq!(reasoning.options[1].value, "high");
+
+        assert!(parsed.config_options[2].options.is_empty());
+    }
+
+    #[test]
+    fn parses_grouped_config_option_update_with_group_id_fallback() {
+        let update = serde_json::json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "m1",
+                    "options": [
+                        {
+                            "group": "provider-a",
+                            "options": [
+                                { "value": "m1", "name": "Model 1" },
+                                { "value": "m2", "name": "Model 2", "group": "Custom Group" }
+                            ]
+                        },
+                        { "value": "m3", "name": "Flat Model" }
+                    ]
+                }
+            ]
+        });
+
+        let parsed = parse_session_update(&update);
+        match parsed {
+            ParsedSessionUpdate::ConfigOptionUpdate { config_options } => {
+                assert_eq!(config_options.len(), 1);
+                let choices = &config_options[0].options;
+                assert_eq!(choices.len(), 3);
+                assert_eq!(choices[0].group.as_deref(), Some("provider-a"));
+                assert_eq!(choices[1].group.as_deref(), Some("Custom Group"));
+                assert_eq!(choices[2].group, None);
+            }
+            other => panic!("expected ConfigOptionUpdate, got {other:?}"),
+        }
     }
 }

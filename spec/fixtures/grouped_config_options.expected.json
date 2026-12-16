@@ -1,0 +1,39 @@
+{
+  "fixture": "grouped_config_options.ndjson",
+  "description": "Validates standard ACP SessionConfigSelectGroup grouped options, flat options, mixed groups, and null options across session/new and config_option_update.",
+  "afterSessionNew": {
+    "acpSessionId": "sess-grouped-001",
+    "currentModelId": "[\"provider-a\",\"model-pro\"]",
+    "currentModelLabel": "Model Pro",
+    "currentThoughtLevel": "high",
+    "configOptions": [
+      {
+        "id": "model",
+        "options": [
+          { "value": "[\"provider-a\",\"model-flash\"]", "name": "Model Flash", "group": "Provider A" },
+          { "value": "[\"provider-a\",\"model-pro\"]", "name": "Model Pro", "group": "Provider A" }
+        ]
+      },
+      {
+        "id": "reasoning_effort",
+        "options": [
+          { "value": "off", "name": "Off", "group": null },
+          { "value": "high", "name": "High", "group": null }
+        ]
+      },
+      {
+        "id": "optional_empty",
+        "options": []
+      }
+    ]
+  },
+  "afterConfigUpdate": {
+    "currentModelId": "[\"provider-a\",\"model-flash\"]",
+    "currentModelLabel": "Model Flash",
+    "modelOptions": [
+      { "value": "[\"provider-a\",\"model-flash\"]", "name": "Model Flash", "group": "provider-b" },
+      { "value": "[\"provider-b\",\"model-max\"]", "name": "Model Max", "group": "Custom Group" },
+      { "value": "flat-model", "name": "Flat Model", "group": null }
+    ]
+  }
+}

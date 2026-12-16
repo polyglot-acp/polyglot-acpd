@@ -24,6 +24,7 @@ This directory is the language-agnostic source of truth consumed by:
 4. [`fixtures/`](fixtures/) — Golden recorded ACP NDJSON streams and Hub Protocol v1 envelopes for cross-language contract tests (no codegen required):
    - [`agy_session.ndjson`](fixtures/agy_session.ndjson) + [`agy_session.expected.json`](fixtures/agy_session.expected.json)
    - [`extensions_stream.ndjson`](fixtures/extensions_stream.ndjson) + [`extensions_stream.expected.json`](fixtures/extensions_stream.expected.json)
+   - [`grouped_config_options.ndjson`](fixtures/grouped_config_options.ndjson) + [`grouped_config_options.expected.json`](fixtures/grouped_config_options.expected.json) — ACP `SessionConfigSelectGroup` grouped, flat, mixed, and `null` `configOptions` conformance fixture
    - [`hub_protocol_v1_golden.json`](fixtures/hub_protocol_v1_golden.json) — schema-validated Hub Protocol v1 request/event fixtures consumed by `polyglot-acpd`, `polyglot-server`, `polyglot-client`, and `polyglot-web` contract tests
 
 ## Cross-Repo Normative Invariants (All 4 Repos)
