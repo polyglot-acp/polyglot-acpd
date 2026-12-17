@@ -384,7 +384,10 @@ impl AcpClient {
             Ok(v) => v,
             Err(err) if err.is_method_not_found() => {
                 self.peer
-                    .send_request("_codex/session/goal_control", Some(params))
+                    .send_request(
+                        crate::providers::codex::LEGACY_GOAL_CONTROL_METHOD,
+                        Some(params),
+                    )
                     .await?
             }
             Err(err) => return Err(err),

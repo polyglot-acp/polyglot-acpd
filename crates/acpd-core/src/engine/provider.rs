@@ -499,7 +499,7 @@ impl AcpdEngine {
                     params: Some(params),
                 } = ev
                 {
-                    if method != "session/update" {
+                    if !crate::providers::is_session_update_notification(&method) {
                         continue;
                     }
                     if let Ok(notif) = serde_json::from_value::<SessionUpdateNotification>(params) {

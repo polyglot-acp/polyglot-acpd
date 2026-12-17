@@ -1,4 +1,7 @@
-//! Declarative provider manifest loader (`spec/providers/*.yaml`).
+//! Declarative provider manifest loader (`spec/providers/*.yaml`, `ADR 0003 §1`).
+//!
+//! - **Upstream callers:** `crate::engine` (`runtime`) startup/upsert, `acpd-ffi`, `acpd-daemon`.
+//! - **Downstream callees:** `crate::providers::acp::wire::ConfigOption`, `crate::hub::AgentProviderKind`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -10,35 +13,54 @@ use crate::acp::ConfigOption;
 use crate::error::{AcpdError, Result};
 use crate::hub::AgentProviderKind;
 
-/// Normalized configuration slots exposed across heterogeneous ACP agents.
+/// Normalized configuration slots exposed across heterogeneous ACP agents (`spec/providers/*.yaml`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentConfigSlot {
+    /// Active LLM model identifier selector.
     Model,
+    /// Reasoning effort / thinking depth selector.
     ThoughtLevel,
+    /// Latency vs. quality execution tier selector (e.g. Codex fast-mode).
     Speed,
+    /// Permission / approval execution mode selector.
     Mode,
+    /// Multi-agent or collaboration workflow mode selector.
     CollaborationMode,
 }
 
-/// Top-level declarative provider manifest loaded from `spec/providers/*.yaml`.
+/// Top-level declarative provider manifest loaded from `spec/providers/*.yaml` (`ADR 0003`).
+///
+/// Decouples external CLI spawn arguments, fallback binary paths, auth hints, and slot matchers
+/// from compiled Rust runtime code so new ACP agents can be onboarded declaratively.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderManifest {
+    /// Manifest schema version (currently fixed at `1`).
     pub schema_version: u32,
+    /// Stable provider identifier (e.g. `"agy"`, `"codex"`, `"grok"`, `"custom-deepseek"`).
     pub id: String,
+    /// Human-readable display name advertised in `node.inventory`.
     pub name: String,
+    /// Provider family selector used for vendor-specific quirk adapters under `providers/`.
     pub provider_kind: AgentProviderKind,
+    /// Whether this manifest ships as a first-party built-in provider profile.
     #[serde(default)]
     pub is_built_in: bool,
+    /// CLI executable, arguments, environment templates, and connection timeout hints.
     pub launch: LaunchConfig,
+    /// Platform-specific fallback binary directories searched if `command` is absent from `PATH`.
     #[serde(default)]
     pub fallback_search_paths: PlatformSearchPaths,
+    /// Static capability overrides and ACP `initialize` client `_meta` hints.
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
+    /// Rules mapping provider-specific ACP `configOptions` into normalized [`AgentConfigSlot`]s.
     #[serde(default)]
     pub config_slots: ConfigSlotsConfig,
+    /// Vendor extension RPC declarations (steering, goal control, quota strategy).
     #[serde(default)]
     pub extensions: ProviderExtensions,
+    /// Authentication discovery and stderr unauthenticated/OAuth regex rules.
     #[serde(default)]
     pub auth: ProviderAuthConfig,
 }

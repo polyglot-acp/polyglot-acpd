@@ -187,12 +187,8 @@ impl AcpdEngine {
         .await
         .map_err(|_| AcpdError::Timeout(format!("{} initialize timed out", manifest.name)))??;
 
-        let allow_http_mcp = init_result.supports_http_mcp()
-            || manifest.capabilities.force_http_mcp
-            || matches!(
-                manifest.provider_kind,
-                crate::hub::AgentProviderKind::Antigravity | crate::hub::AgentProviderKind::Codex
-            );
+        let allow_http_mcp =
+            crate::providers::supports_http_mcp_for_provider(&init_result, &manifest);
         let filtered_mcp_servers: Vec<Value> = mcp_servers
             .into_iter()
             .filter(|srv| {
@@ -477,12 +473,7 @@ impl AcpdEngine {
             while let Some(ev) = events.recv().await {
                 match ev {
                     PeerEvent::Notification { method, params } => {
-                        if matches!(
-                            method.as_str(),
-                            "session/update"
-                                | "_x.ai/session/update"
-                                | "_x.ai/session_notification"
-                        ) {
+                        if crate::providers::is_session_update_notification(&method) {
                             let Some(val) = params else { continue };
                             let Ok(notif) =
                                 serde_json::from_value::<SessionUpdateNotification>(val)
