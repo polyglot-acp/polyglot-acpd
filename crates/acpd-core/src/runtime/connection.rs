@@ -211,7 +211,7 @@ impl AcpdEngine {
         let session_result = 'resume: {
             if let Some(aff) = &affinity {
                 // Tier 1: session/resume
-                if init_result.has_session_capability("resume") {
+                if init_result.supports_resume_session() {
                     if let Ok(res) = client
                         .resume_session(
                             &aff.acp_session_id,

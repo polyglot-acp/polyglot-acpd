@@ -178,6 +178,11 @@ impl InitializeResult {
         self.has_session_capability("fork")
     }
 
+    /// Returns `true` when the agent advertises `sessionCapabilities.resume`.
+    pub fn supports_resume_session(&self) -> bool {
+        self.has_session_capability("resume")
+    }
+
     pub fn supports_logout(&self) -> bool {
         self.agent_capabilities
             .get("auth")

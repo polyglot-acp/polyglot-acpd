@@ -199,9 +199,17 @@ async fn tier1_native_steering_uses_underscore_method_and_prompt_required_fallba
     );
     drop(recorded);
 
-    // Release turn 1 cleanly
+    // Release turn 1 cleanly and await deterministic idle delta instead of sleeping.
     turn1_gate.notify_one();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["sessionId"] == "s-steer-1"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter()
+                    .any(|o| o["op"] == "status_update" && o["status"] == "idle")
+            })
+    })
+    .await;
 }
 
 #[tokio::test]

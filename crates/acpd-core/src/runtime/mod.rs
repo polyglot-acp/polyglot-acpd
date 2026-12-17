@@ -251,20 +251,29 @@ pub(super) struct PendingApprovalEntry {
 pub(super) type ForkTextSinks =
     Arc<std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>;
 
-/// Per-branch runtime telemetry and config metadata retained across follow-up turns (`#12`, `#13`).
+/// Per-branch runtime telemetry and config metadata retained across follow-up turns (`ADR 0007 v2 #12/#13`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct BranchRuntimeMeta {
+    /// Per-target ACP `configOptions` overrides (e.g. `model`, `thought_level`) reapplied on cold reconnect.
     pub(super) config_overrides: BTreeMap<String, String>,
+    /// Resolved upstream model ID stamped onto branch transcript entries.
     pub(super) model_id: Option<String>,
+    /// Human-readable model label stamped onto branch transcript entries.
     pub(super) model_label: Option<String>,
+    /// Most recent per-step token usage buffered before turn completion.
     pub(super) last_turn_usage: Option<TokenUsage>,
 }
 
+/// Live subprocess + typed ACP client handle bound to either mainline or a side branch (`ADR 0003`).
 pub(super) struct LiveAgentHandle {
+    /// Typed JSON-RPC client speaking ACP v1 to the provider process.
     pub(super) client: AcpClient,
+    /// Negotiated `initialize` capability response governing `resume`/`fork`/`close`/`delete`.
     #[allow(dead_code)]
     pub(super) init_result: InitializeResult,
+    /// Owned OS child process tree (`None` for in-memory test transports).
     pub(super) child: Option<ManagedChild>,
+    /// Routing table isolating Path A temporary `session/fork` summary chunks from parent transcript.
     pub(super) fork_sinks: ForkTextSinks,
 }
 
