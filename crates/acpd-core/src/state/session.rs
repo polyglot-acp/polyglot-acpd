@@ -1,69 +1,18 @@
-//! Deterministic ACP -> Normalized Session State & `TranscriptDeltaOp` reducer.
+//! Core [`SessionState`] lifecycle, mainline prompt appending, diff collection, and title
+//! derivation (`ADR 0003 §1`).
 //!
-//! Verified 1:1 against both golden conformance fixtures:
-//! - `spec/fixtures/agy_session.ndjson` -> `agy_session.expected.json`
-//! - `spec/fixtures/extensions_stream.ndjson` -> `extensions_stream.expected.json`
+//! Pure synchronous state transitions operating solely on [`SessionState`]; zero I/O or async.
+//!
+//! - **Upstream callers:** `crate::engine::{session,prompt,branch}` (`runtime`), `crate::state::tests`.
+//! - **Downstream callees:** `crate::hub` wire types and `crate::state` entry helpers.
 
-mod acp_updates;
-mod branch;
-#[cfg(test)]
-mod tests;
-
-use serde::{Deserialize, Serialize};
-
-use crate::acp::{
-    AvailableCommand, ConfigOption, GoalSnapshot, PlanEntry, StopReason, ToolCallContent,
-};
+use crate::acp::ToolCallContent;
 use crate::hub::{
-    AgentActivityState, BranchHandleRecord, PromptAttachmentSummary, SessionDiffRecord,
-    SessionHeader, SessionStatus, SessionUsage, SideBranchRecord, TranscriptDeltaOp,
-    TranscriptEntry,
+    AgentActivityState, PromptAttachmentSummary, SessionDiffRecord, SessionHeader, SessionStatus,
+    SessionUsage, TranscriptDeltaOp, TranscriptEntry,
 };
 
-pub use self::branch::{
-    resolve_direct_insert_max_chars, BranchLandBatchItemOutcome, BranchLandBatchOutcome,
-    BranchLandError, BranchLandOutcome, BranchPeekData, BranchPruneOutcome,
-    BranchSummarizationStats, MainlineResetError, MainlineResetOutcome, MainlineResetUndoSnapshot,
-    MainlineUndoOutcome, UnlandedBranchSnapshot, DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS,
-    DEFAULT_BRANCH_INLINE_MAX_CHARS,
-};
-
-/// Normalized in-memory state of a single Polyglot session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionState {
-    pub header: SessionHeader,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acp_session_id: Option<String>,
-    #[serde(default)]
-    pub entries: Vec<TranscriptEntry>,
-    #[serde(default)]
-    pub mainline_epoch: u64,
-    #[serde(default)]
-    pub side_branches: Vec<SideBranchRecord>,
-    #[serde(default)]
-    pub branch_handles: Vec<BranchHandleRecord>,
-    #[serde(default)]
-    pub plan: Vec<PlanEntry>,
-    #[serde(default)]
-    pub usage: SessionUsage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<GoalSnapshot>,
-    #[serde(default)]
-    pub config_options: Vec<ConfigOption>,
-    #[serde(default)]
-    pub available_commands: Vec<AvailableCommand>,
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub unknown_updates_ignored: Vec<String>,
-    #[serde(default)]
-    pub turn_stop_reasons: Vec<StopReason>,
-    #[serde(skip)]
-    pub last_reset_undo: Option<MainlineResetUndoSnapshot>,
-    #[serde(skip)]
-    entry_counter: u64,
-}
+use super::{entry_branch_id, entry_id_of, entry_is_detached, SessionState};
 
 impl SessionState {
     /// Creates a new idle session state.
@@ -131,11 +80,13 @@ impl SessionState {
         }
     }
 
+    /// Allocates the next monotonic entry ID scoped to this session.
     pub fn next_entry_id(&mut self, prefix: &str) -> String {
         self.entry_counter += 1;
         format!("{prefix}_{}", self.entry_counter)
     }
 
+    /// Advances and returns the next monotonic delta sequence number.
     pub fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
@@ -327,133 +278,9 @@ pub(crate) fn derive_prompt_fallback_title(text: &str) -> Option<String> {
     }
 }
 
-fn is_polluted_handoff_title(title: &str) -> bool {
+pub(crate) fn is_polluted_handoff_title(title: &str) -> bool {
     let lower = title.to_ascii_lowercase();
     lower.contains("<polyglot_")
         || lower.contains("previous conversation summary")
         || lower.contains("updates since your last turn")
-}
-
-/// Returns the canonical entry ID for any [`TranscriptEntry`] variant.
-pub fn entry_id_of(entry: &TranscriptEntry) -> &str {
-    match entry {
-        TranscriptEntry::UserPrompt { id, .. }
-        | TranscriptEntry::LocalShell { id, .. }
-        | TranscriptEntry::ProviderHandoff { id, .. }
-        | TranscriptEntry::Thought { id, .. }
-        | TranscriptEntry::AssistantMessage { id, .. }
-        | TranscriptEntry::ToolCall { id, .. } => id,
-    }
-}
-
-pub fn entry_is_detached(entry: &TranscriptEntry) -> bool {
-    match entry {
-        TranscriptEntry::UserPrompt { detached, .. }
-        | TranscriptEntry::LocalShell { detached, .. }
-        | TranscriptEntry::ProviderHandoff { detached, .. }
-        | TranscriptEntry::Thought { detached, .. }
-        | TranscriptEntry::AssistantMessage { detached, .. }
-        | TranscriptEntry::ToolCall { detached, .. } => *detached,
-    }
-}
-
-pub fn entry_branch_id(entry: &TranscriptEntry) -> Option<&str> {
-    match entry {
-        TranscriptEntry::UserPrompt { branch_id, .. }
-        | TranscriptEntry::LocalShell { branch_id, .. }
-        | TranscriptEntry::ProviderHandoff { branch_id, .. }
-        | TranscriptEntry::Thought { branch_id, .. }
-        | TranscriptEntry::AssistantMessage { branch_id, .. }
-        | TranscriptEntry::ToolCall { branch_id, .. } => branch_id.as_deref(),
-    }
-}
-
-pub fn set_entry_detached(entry: &mut TranscriptEntry, is_detached: bool, at_epoch: Option<u64>) {
-    match entry {
-        TranscriptEntry::UserPrompt {
-            detached,
-            detached_at_epoch,
-            ..
-        }
-        | TranscriptEntry::LocalShell {
-            detached,
-            detached_at_epoch,
-            ..
-        }
-        | TranscriptEntry::ProviderHandoff {
-            detached,
-            detached_at_epoch,
-            ..
-        }
-        | TranscriptEntry::Thought {
-            detached,
-            detached_at_epoch,
-            ..
-        }
-        | TranscriptEntry::AssistantMessage {
-            detached,
-            detached_at_epoch,
-            ..
-        }
-        | TranscriptEntry::ToolCall {
-            detached,
-            detached_at_epoch,
-            ..
-        } => {
-            *detached = is_detached;
-            *detached_at_epoch = at_epoch;
-        }
-    }
-}
-
-/// Extracts plain searchable text from a [`TranscriptEntry`] for in-memory session search.
-pub fn entry_searchable_text(entry: &TranscriptEntry) -> String {
-    match entry {
-        TranscriptEntry::UserPrompt { text, .. }
-        | TranscriptEntry::Thought { text, .. }
-        | TranscriptEntry::AssistantMessage { text, .. } => text.clone(),
-        TranscriptEntry::LocalShell {
-            command,
-            stdout,
-            stderr,
-            ..
-        } => format!("{command}\n{stdout}\n{stderr}"),
-        TranscriptEntry::ProviderHandoff {
-            to_agent_name,
-            summary_note,
-            ..
-        } => format!("{to_agent_name} {}", summary_note.as_deref().unwrap_or("")),
-        TranscriptEntry::ToolCall { title, content, .. } => {
-            let mut out = title.clone();
-            for item in content {
-                match item {
-                    ToolCallContent::Content { content } => {
-                        if let crate::acp::ContentBlock::Text { text } = content {
-                            out.push('\n');
-                            out.push_str(text);
-                        }
-                    }
-                    ToolCallContent::Diff { path, new_text, .. } => {
-                        out.push('\n');
-                        out.push_str(path);
-                        out.push('\n');
-                        out.push_str(new_text);
-                    }
-                    ToolCallContent::Terminal {
-                        command, output, ..
-                    } => {
-                        if let Some(c) = command {
-                            out.push('\n');
-                            out.push_str(c);
-                        }
-                        if let Some(o) = output {
-                            out.push('\n');
-                            out.push_str(o);
-                        }
-                    }
-                }
-            }
-            out
-        }
-    }
 }

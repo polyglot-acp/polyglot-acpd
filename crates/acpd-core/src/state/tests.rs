@@ -9,6 +9,7 @@ use crate::acp::{
     parse_session_update, ContentBlock, GrokAskUserQuestionParams, InitializeResult, JsonRpcFrame,
     SessionUpdateNotification,
 };
+use crate::hub::TranscriptDeltaOp;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
