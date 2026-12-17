@@ -349,6 +349,7 @@ impl SessionState {
             summary_of_branch_id: None,
             landed_by: None,
             merge_group_id: None,
+            landed_trace: Vec::new(),
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]

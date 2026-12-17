@@ -352,12 +352,20 @@ pub enum TranscriptEntry {
         detached: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
+        /// Side-branch ID whose reply or summary was landed into this canonical mainline entry (`ADR 0007`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_of_branch_id: Option<String>,
+        /// Actor (`User`, `Agent`, or `AutoDirect`) that committed this landed mainline entry (`ADR 0007`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         landed_by: Option<super::BranchLandedBy>,
+        /// Shared merge-group ID converging 2+ sibling branches landed from the same anchor (`ADR 0007 v2 #1`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merge_group_id: Option<String>,
+        /// Self-contained immutable snapshot of `Thought` and `ToolCall` entries executed in the
+        /// landed side branch (`ADR 0003 §2.3`). Ensures mainline rendering remains complete across
+        /// Cloud Worker teardown, branch pruning, and branch reopening.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        landed_trace: Vec<TranscriptEntry>,
     },
     ToolCall {
         id: String,

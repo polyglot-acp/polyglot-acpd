@@ -1,6 +1,6 @@
 # ADR 0003: Layered `acpd-core` Architecture, Host Policy Decoupling, Immutable Turn Snapshots, and Incremental Refactor Plan
 
-- **Status:** Proposed (PR 1 — Charter & Blueprint)
+- **Status:** Accepted (Implemented across PRs 1–6)
 - **Date:** 2026-12-17
 - **Repositories:** `polyglot-acpd` (primary), with downstream wire sync to `polyglot-server`, `polyglot-client`, `polyglot-web` in Phase 6
 - **Related:** [ADR 0001](./0001-node-file-transfer-protocol.md), [ADR 0002](./0002-semantic-events-steering-and-fifo-queue.md), `polyglot-server` ADR 0003 (Three-Track Cloud Execution), `polyglot-client` ADR 0007 (Linear Mainline & Side Branches)

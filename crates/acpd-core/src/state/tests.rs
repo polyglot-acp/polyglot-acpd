@@ -700,3 +700,145 @@ fn placeholder_title_derives_first_prompt_and_upgrades_on_session_info_update() 
     assert!(ignored.is_empty());
     assert_eq!(state.header.title, "Fix Remote Title Sync");
 }
+
+#[test]
+fn landed_trace_snapshot_is_self_contained_immutable_and_lands_tool_only_turns() {
+    use crate::acp::ToolCallStatus;
+    use crate::hub::BranchLandedBy;
+
+    let now = "2026-12-17T06:00:00Z";
+    let mut st = SessionState::new(
+        "s-trace",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Trace Snapshot Session",
+        now,
+    );
+    let (anchor_id, _) = st.append_broadcast_anchor_prompt("Inspect recent sessions", now);
+
+    // 1. Unstarted branch (zero assistant, zero thought, zero tool) MUST still fail with EmptyBranch.
+    st.create_side_branch(
+        "br_empty".to_string(),
+        anchor_id.clone(),
+        "agy".to_string(),
+        None,
+        None,
+        now,
+    );
+    assert!(st.branch_summarization_stats("br_empty", None).is_none());
+    assert_eq!(
+        st.try_land_side_branch("br_empty", None, None, false, None, None, None, now),
+        Err(BranchLandError::EmptyBranch("br_empty".to_string()))
+    );
+
+    // 2. Tool-only + thought-only branch (zero final prose) IS an executed logical Turn and MUST
+    //    land cleanly with its frozen `landed_trace` snapshot + model metadata from Thought (`ADR 0003 §2.3`).
+    st.create_side_branch(
+        "br_tool_only".to_string(),
+        anchor_id,
+        "agy".to_string(),
+        None,
+        None,
+        now,
+    );
+    st.apply_branch_thought_chunk_with_model(
+        "br_tool_only",
+        "agy",
+        Some("gemini-4-neon".to_string()),
+        Some("Gemini 4 Neon".to_string()),
+        "Checking session list via MCP.",
+        now,
+    );
+    st.apply_branch_tool_call(
+        "br_tool_only",
+        "agy",
+        "tc-list-1",
+        "MCP Tool polyglot_list_sessions",
+        &Some("execute".to_string()),
+        ToolCallStatus::Failed,
+        &[],
+        &[],
+        &Some(serde_json::json!({ "ToolName": "polyglot_list_sessions" })),
+        &Some(serde_json::json!({ "error": "permission denied" })),
+        now,
+    );
+    st.finalize_branch_streaming("br_tool_only", now);
+
+    let stats = st
+        .branch_summarization_stats("br_tool_only", None)
+        .expect("tool-only turn must be landable");
+    assert_eq!(stats.assistant_turns, 0);
+    assert!(!stats.needs_summarization);
+
+    let outcome = st
+        .try_land_side_branch(
+            "br_tool_only",
+            None,
+            None,
+            false,
+            None,
+            Some(BranchLandedBy::User),
+            None,
+            now,
+        )
+        .expect("tool-only turn lands cleanly");
+
+    match &outcome.summary_entry {
+        TranscriptEntry::AssistantMessage {
+            text,
+            model_id,
+            model_label,
+            summary_of_branch_id,
+            landed_trace,
+            ..
+        } => {
+            assert_eq!(text, "");
+            assert_eq!(model_id.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(model_label.as_deref(), Some("Gemini 4 Neon"));
+            assert_eq!(summary_of_branch_id.as_deref(), Some("br_tool_only"));
+            assert_eq!(landed_trace.len(), 2);
+            assert!(matches!(
+                &landed_trace[0],
+                TranscriptEntry::Thought {
+                    text,
+                    branch_id: None,
+                    detached: false,
+                    ..
+                } if text == "Checking session list via MCP."
+            ));
+            assert!(matches!(
+                &landed_trace[1],
+                TranscriptEntry::ToolCall {
+                    tool_call_id,
+                    branch_id: None,
+                    detached: false,
+                    ..
+                } if tool_call_id == "tc-list-1"
+            ));
+        }
+        other => panic!("expected landed AssistantMessage, got {other:?}"),
+    }
+
+    // 3. Immutability invariant: pruning the side branch later OR appending new turns MUST NOT
+    //    mutate or detach the frozen `landed_trace` on the mainline entry!
+    let _ = st.prune_side_branch("br_tool_only", "2026-12-17T06:05:00Z");
+    let mainline_landed = st
+        .entries
+        .iter()
+        .find(|e| entry_id_of(e) == outcome.summary_entry_id)
+        .expect("mainline landed entry still exists");
+    match mainline_landed {
+        TranscriptEntry::AssistantMessage {
+            detached,
+            landed_trace,
+            ..
+        } => {
+            assert!(!detached);
+            assert_eq!(landed_trace.len(), 2);
+            assert!(landed_trace.iter().all(|t| !entry_is_detached(t)));
+        }
+        other => panic!("expected AssistantMessage, got {other:?}"),
+    }
+}
