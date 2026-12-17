@@ -19,7 +19,7 @@ use crate::transport::PeerEvent;
 
 use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
 use super::session::build_handoff_summary;
-use super::{AcpdEngine, LiveAgentHandle, BYPASS_PERMISSIONS_MODE_ID};
+use super::{AcpdEngine, LiveAgentHandle};
 
 impl AcpdEngine {
     /// Ensures a live ACP subprocess + session exists for `session_id`, executing the 3-tier cold
@@ -93,8 +93,11 @@ impl AcpdEngine {
                             .map(|(_, e)| e.clone())
                             .collect();
                         if !delta_entries.is_empty() {
-                            sess.pending_handoff_context =
-                                build_handoff_summary(&delta_entries, true);
+                            sess.pending_handoff_context = build_handoff_summary(
+                                &delta_entries,
+                                true,
+                                &self.inner.config.host_policy,
+                            );
                         }
                         sess.unseen_mainline_entry_ids.clear();
                     }
@@ -109,15 +112,13 @@ impl AcpdEngine {
                 .get(&agent_id)
                 .filter(|a| !a.invalidated && a.mainline_epoch == current_epoch)
                 .cloned();
-            let full_summary = build_handoff_summary(&prior_mainline, false).or_else(|| {
-                sess.hydrated_fallback_summary.clone().map(|raw| {
-                    if raw.contains("<polyglot_handoff_context>") {
-                        raw
-                    } else {
-                        format!("<polyglot_handoff_context>\n{raw}\n</polyglot_handoff_context>")
-                    }
-                })
-            });
+            let policy = &self.inner.config.host_policy;
+            let full_summary =
+                build_handoff_summary(&prior_mainline, false, policy).or_else(|| {
+                    sess.hydrated_fallback_summary
+                        .clone()
+                        .map(|raw| policy.wrap_handoff_context(&raw))
+                });
             let unseen_set: std::collections::HashSet<&str> = sess
                 .unseen_mainline_entry_ids
                 .iter()
@@ -141,7 +142,7 @@ impl AcpdEngine {
                     .map(|(_, e)| e.clone())
                     .collect();
                 if !delta_entries.is_empty() {
-                    build_handoff_summary(&delta_entries, true)
+                    build_handoff_summary(&delta_entries, true, policy)
                 } else {
                     None
                 }
@@ -177,7 +178,8 @@ impl AcpdEngine {
         } else {
             Some(manifest.capabilities.client_initialize_meta.clone())
         };
-        let init_timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(5));
+        let init_timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
+            .max(self.inner.config.runtime.timeouts.min_connect_init);
         let init_result = tokio::time::timeout(
             init_timeout,
             client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
@@ -310,8 +312,13 @@ impl AcpdEngine {
                     ops.push(sess.affinities_replace_op());
                 }
                 if sess.bypass_permissions {
-                    sess.state.header.current_mode_id =
-                        Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                    sess.state.header.current_mode_id = Some(
+                        self.inner
+                            .config
+                            .host_policy
+                            .bypass_permissions_mode_id
+                            .clone(),
+                    );
                 }
                 self.push_ops_and_maybe_flush(sess, ops);
                 if sess.pending_handoff_context.is_none() {
@@ -396,7 +403,8 @@ impl AcpdEngine {
             let Some(desired) = desired_opt else {
                 continue;
             };
-            if slot == "mode" && desired == BYPASS_PERMISSIONS_MODE_ID {
+            if slot == "mode" && desired == self.inner.config.host_policy.bypass_permissions_mode_id
+            {
                 continue;
             }
             let resolved_id_and_current = {
@@ -581,8 +589,14 @@ impl AcpdEngine {
                             if let Some((expected_gen, expected_tick)) = schedule_bg_yield {
                                 let engine_yield = engine.clone();
                                 let sid_yield = session_id.clone();
+                                let yield_debounce = engine
+                                    .inner
+                                    .config
+                                    .runtime
+                                    .timeouts
+                                    .background_yield_debounce;
                                 tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    tokio::time::sleep(yield_debounce).await;
                                     let mut map = engine_yield.inner.sessions.lock().await;
                                     if let Some(sess) = map.get_mut(&sid_yield) {
                                         if sess.active_turn_gen == expected_gen

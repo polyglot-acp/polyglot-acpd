@@ -17,6 +17,7 @@ use crate::acp::{
     SessionNewResult, SessionUpdateNotification, ToolCallStatus,
 };
 use crate::client::AcpClient;
+use crate::config::HostPolicy;
 use crate::hub::{
     AgentProviderKind, BranchDisposalOutcome, BranchDisposalReason, BranchHandleRecord,
     BranchHandleStatus, BranchLandedBy, BranchReturnPolicy, BranchTargetSpec, BranchTurnStatus,
@@ -38,18 +39,6 @@ use crate::transport::PeerEvent;
 use super::prompt::build_blocks_from_attachments;
 use super::session::{build_handoff_summary, build_handoff_summary_for_branch};
 use super::{AcpdEngine, BranchRuntimeMeta, ForkTextSinks, LiveAgentHandle, ManagedSession};
-
-/// Maximum fan-out depth allowed by ADR 0007 (`main` -> depth 1 side branch only).
-const MAX_FANOUT_DEPTH: u64 = 1;
-
-/// Maximum concurrent side-branch targets per broadcast/fan-out (ADR 0007 v2 `#3`).
-const MAX_FANOUT_TARGETS: usize = 10;
-
-/// Natural-voice summarization instruction for Path A (`session/fork`) branch landings (`#12`).
-const FORK_SUMMARY_PROMPT: &str = "Summarize your exploration and final conclusion from this side branch in 1–2 concise, natural sentences in your own voice (matching the language of our conversation) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.";
-
-/// Maximum characters of side-branch transcript seeded into Path B ephemeral summarization.
-const EPHEMERAL_SUMMARY_MAX_TRANSCRIPT_CHARS: usize = 12_000;
 
 impl AcpdEngine {
     #[cfg(test)]
@@ -292,24 +281,27 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionBranchBroadcastRequest,
     ) {
-        if req.fanout_depth >= MAX_FANOUT_DEPTH {
+        let branch_limits = &self.inner.config.runtime.branch_limits;
+        let max_fanout_depth = branch_limits.max_fanout_depth;
+        let max_fanout_targets = branch_limits.max_fanout_targets;
+        if req.fanout_depth >= max_fanout_depth {
             self.emit_error(
                 corr_id,
                 "max_fanout_depth_exceeded",
                 format!(
                     "fan-out depth {} exceeds maximum allowed depth {}",
                     req.fanout_depth + 1,
-                    MAX_FANOUT_DEPTH
+                    max_fanout_depth
                 ),
             );
             return;
         }
-        if req.targets.is_empty() || req.targets.len() > MAX_FANOUT_TARGETS {
+        if req.targets.is_empty() || req.targets.len() > max_fanout_targets {
             self.emit_error(
                 corr_id,
                 "invalid_payload",
                 format!(
-                    "session.branch.broadcast requires between 1 and {MAX_FANOUT_TARGETS} targets (got {})",
+                    "session.branch.broadcast requires between 1 and {max_fanout_targets} targets (got {})",
                     req.targets.len()
                 ),
             );
@@ -363,7 +355,12 @@ impl AcpdEngine {
         let resolved_blocks: Vec<ContentBlock> = if !req.blocks.is_empty() {
             req.blocks.clone()
         } else if !req.attachments.is_empty() {
-            build_blocks_from_attachments(&req.prompt, &req.attachments)
+            build_blocks_from_attachments(
+                &req.prompt,
+                &req.attachments,
+                self.inner.config.runtime.limits.max_inline_image_bytes,
+                &self.inner.config.host_policy,
+            )
         } else {
             vec![ContentBlock::Text {
                 text: req.prompt.clone(),
@@ -444,7 +441,8 @@ impl AcpdEngine {
             } else {
                 &sess.state.entries[..anchor_pos]
             };
-            let handoff_summary = build_handoff_summary(prior_entries, false);
+            let handoff_summary =
+                build_handoff_summary(prior_entries, false, &self.inner.config.host_policy);
 
             // Identify if a same-provider native ACP `session/fork` candidate matches the exact
             // synced mainline prefix prior to this broadcast anchor.
@@ -623,14 +621,15 @@ impl AcpdEngine {
             return;
         }
 
-        if req.fanout_depth >= MAX_FANOUT_DEPTH {
+        let max_fanout_depth = self.inner.config.runtime.branch_limits.max_fanout_depth;
+        if req.fanout_depth >= max_fanout_depth {
             self.emit_error(
                 corr_id,
                 "max_fanout_depth_exceeded",
                 format!(
                     "fan-out depth {} exceeds maximum allowed depth {}",
                     req.fanout_depth + 1,
-                    MAX_FANOUT_DEPTH
+                    max_fanout_depth
                 ),
             );
             return;
@@ -772,7 +771,15 @@ impl AcpdEngine {
                     return;
                 };
                 if stats.needs_summarization && !req.skip_summarization {
-                    Some(build_branch_summary_context(sess, branch))
+                    Some(build_branch_summary_context(
+                        sess,
+                        branch,
+                        self.inner
+                            .config
+                            .runtime
+                            .branch_limits
+                            .ephemeral_summary_max_transcript_chars,
+                    ))
                 } else {
                     None
                 }
@@ -996,7 +1003,18 @@ impl AcpdEngine {
                         return;
                     };
                     if stats.needs_summarization && !req.skip_summarization {
-                        contexts.push((bid.clone(), build_branch_summary_context(sess, branch)));
+                        contexts.push((
+                            bid.clone(),
+                            build_branch_summary_context(
+                                sess,
+                                branch,
+                                self.inner
+                                    .config
+                                    .runtime
+                                    .branch_limits
+                                    .ephemeral_summary_max_transcript_chars,
+                            ),
+                        ));
                     }
                 }
             }
@@ -1462,7 +1480,12 @@ impl AcpdEngine {
                 ) {
                     combined.pop(); // exclude the follow-up prompt just appended
                 }
-                build_handoff_summary_for_branch(&combined, false, Some(&req.branch_id))
+                build_handoff_summary_for_branch(
+                    &combined,
+                    false,
+                    Some(&req.branch_id),
+                    &self.inner.config.host_policy,
+                )
             } else {
                 None
             };
@@ -1513,14 +1536,12 @@ impl AcpdEngine {
         let return_policy = branch.return_policy.unwrap_or(BranchReturnPolicy::Manual);
 
         tokio::spawn(async move {
+            let effective_prompt = engine
+                .inner
+                .config
+                .host_policy
+                .format_stale_mainline_prompt(stale_mainline_turns, &prompt);
             if let Some((client, acp_sid)) = existing_live {
-                let effective_prompt = if stale_mainline_turns > 0 {
-                    format!(
-                        "[Polyglot Branch Context: mainline +{stale_mainline_turns} turns since fork; call polyglot_branch_peek if needed]\n\n{prompt}"
-                    )
-                } else {
-                    prompt
-                };
                 let blocks = vec![ContentBlock::Text {
                     text: effective_prompt,
                 }];
@@ -1619,13 +1640,6 @@ impl AcpdEngine {
                     engine.emit(engine.build_incremental_inventory_envelope().await);
                 }
             } else {
-                let effective_prompt = if stale_mainline_turns > 0 {
-                    format!(
-                        "[Polyglot Branch Context: mainline +{stale_mainline_turns} turns since fork; call polyglot_branch_peek if needed]\n\n{prompt}"
-                    )
-                } else {
-                    prompt
-                };
                 let target = BranchTargetSpec {
                     agent_profile_id: branch.agent_profile_id.clone(),
                     title: branch.title.clone(),
@@ -1960,7 +1974,8 @@ impl AcpdEngine {
         } else {
             Some(manifest.capabilities.client_initialize_meta.clone())
         };
-        let init_timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(5));
+        let init_timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
+            .max(self.inner.config.runtime.timeouts.min_connect_init);
         let init_result = match tokio::time::timeout(
             init_timeout,
             client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
@@ -2009,16 +2024,26 @@ impl AcpdEngine {
                 manifest.provider_kind,
                 AgentProviderKind::Antigravity | AgentProviderKind::Codex
             );
-        let filtered_mcp_servers =
-            prepare_side_branch_mcp_servers(mcp_servers, &branch_id, read_only, allow_http_mcp);
+        let policy = &self.inner.config.host_policy;
+        let filtered_mcp_servers = prepare_side_branch_mcp_servers(
+            mcp_servers,
+            &branch_id,
+            read_only,
+            allow_http_mcp,
+            policy,
+        );
 
         let directive_policy = if auto_land {
             BranchReturnPolicy::Direct
         } else {
             return_policy
         };
-        let branch_directive =
-            build_branch_context_directive(&session_id, &branch_id, directive_policy, read_only);
+        let branch_directive = policy.build_branch_context_directive(
+            &session_id,
+            &branch_id,
+            directive_policy,
+            read_only,
+        );
         let supports_system_prompt = init_result.has_session_capability("systemPrompt");
         let effective_system_prompt = if supports_system_prompt {
             Some(merge_branch_system_prompt(system_prompt, &branch_directive))
@@ -2519,17 +2544,20 @@ impl AcpdEngine {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(10));
+        let summary_prompt = self.inner.config.host_policy.branch_summary_prompt.clone();
         let prompt_outcome = tokio::time::timeout(
             remaining,
             client.prompt(
                 &forked_sid,
                 vec![ContentBlock::Text {
-                    text: FORK_SUMMARY_PROMPT.to_string(),
+                    text: summary_prompt,
                 }],
             ),
         )
         .await;
 
+        let drain_grace = self.inner.config.runtime.timeouts.stream_drain_grace;
+        let disposal_timeout = self.inner.config.runtime.timeouts.upstream_disposal;
         let mut collected = String::new();
         let result = match prompt_outcome {
             Ok(Ok(_)) => {
@@ -2538,9 +2566,7 @@ impl AcpdEngine {
                     collected.push_str(&chunk);
                 }
                 if collected.trim().is_empty() {
-                    if let Ok(Some(chunk)) =
-                        tokio::time::timeout(Duration::from_millis(120), rx.recv()).await
-                    {
+                    if let Ok(Some(chunk)) = tokio::time::timeout(drain_grace, rx.recv()).await {
                         collected.push_str(&chunk);
                         while let Ok(more) = rx.try_recv() {
                             collected.push_str(&more);
@@ -2568,7 +2594,7 @@ impl AcpdEngine {
         // Immediately close + delete the temporary forked session so the original branch stays
         // completely unpolluted (`#12`).
         let _ = tokio::time::timeout(
-            Duration::from_secs(3),
+            disposal_timeout,
             client.dispose_session(&forked_sid, supports_close, supports_delete),
         )
         .await;
@@ -2691,11 +2717,13 @@ impl AcpdEngine {
             let sid = new_res.session_id.clone();
             ephemeral_sid = Some(sid.clone());
 
+            let disposal_timeout = self.inner.config.runtime.timeouts.upstream_disposal;
+            let drain_grace = self.inner.config.runtime.timeouts.stream_drain_grace;
             if let Some(model_val) = config_overrides.get("model") {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if !rem.is_zero() {
                     let _ = tokio::time::timeout(
-                        rem.min(Duration::from_secs(3)),
+                        rem.min(disposal_timeout),
                         client.set_config_option(&sid, "model", model_val),
                     )
                     .await;
@@ -2706,7 +2734,11 @@ impl AcpdEngine {
             if rem.is_zero() {
                 break 'run None;
             }
-            let prompt_text = build_ephemeral_summary_prompt(branch_turns_text);
+            let prompt_text = self
+                .inner
+                .config
+                .host_policy
+                .format_ephemeral_summary_prompt(branch_turns_text);
             match tokio::time::timeout(
                 rem,
                 client.prompt(&sid, vec![ContentBlock::Text { text: prompt_text }]),
@@ -2720,8 +2752,7 @@ impl AcpdEngine {
                         collected.push_str(&chunk);
                     }
                     if collected.trim().is_empty() {
-                        if let Ok(Some(chunk)) =
-                            tokio::time::timeout(Duration::from_millis(120), rx.recv()).await
+                        if let Ok(Some(chunk)) = tokio::time::timeout(drain_grace, rx.recv()).await
                         {
                             collected.push_str(&chunk);
                             while let Ok(more) = rx.try_recv() {
@@ -2748,7 +2779,7 @@ impl AcpdEngine {
 
         if let Some(sid) = ephemeral_sid.as_deref() {
             let _ = tokio::time::timeout(
-                Duration::from_secs(3),
+                self.inner.config.runtime.timeouts.upstream_disposal,
                 client.dispose_session(sid, supports_close, supports_delete),
             )
             .await;
@@ -3015,8 +3046,11 @@ impl AcpdEngine {
                             };
                             let _ = incoming.responder.reply_result(reply).await;
                         } else if incoming.method == "session/request_permission" {
-                            let decision =
-                                decide_side_branch_permission(incoming.params, read_only);
+                            let decision = decide_side_branch_permission(
+                                incoming.params,
+                                read_only,
+                                &engine.inner.config.host_policy,
+                            );
                             let _ = incoming.responder.reply_result(decision).await;
                         } else {
                             // Never let parallel side branches hijack mainline interactive questions;
@@ -3085,6 +3119,7 @@ enum ForkSummaryOutcome {
 fn build_branch_summary_context(
     sess: &ManagedSession,
     branch: &SideBranchRecord,
+    max_transcript_chars: usize,
 ) -> BranchSummaryContext {
     let branch_id = &branch.branch_id;
     let cwd = branch
@@ -3123,7 +3158,8 @@ fn build_branch_summary_context(
         None
     };
 
-    let branch_turns_text = build_branch_transcript_for_summary(&sess.state.entries, branch_id);
+    let branch_turns_text =
+        build_branch_transcript_for_summary(&sess.state.entries, branch_id, max_transcript_chars);
 
     BranchSummaryContext {
         agent_profile_id: branch.agent_profile_id.clone(),
@@ -3135,7 +3171,11 @@ fn build_branch_summary_context(
     }
 }
 
-fn build_branch_transcript_for_summary(entries: &[TranscriptEntry], branch_id: &str) -> String {
+fn build_branch_transcript_for_summary(
+    entries: &[TranscriptEntry],
+    branch_id: &str,
+    max_transcript_chars: usize,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     for entry in entries {
         if entry_is_detached(entry) || entry_branch_id(entry) != Some(branch_id) {
@@ -3153,19 +3193,13 @@ fn build_branch_transcript_for_summary(entries: &[TranscriptEntry], branch_id: &
     }
     let joined = parts.join("\n\n");
     let total_chars = joined.chars().count();
-    if total_chars <= EPHEMERAL_SUMMARY_MAX_TRANSCRIPT_CHARS {
+    if total_chars <= max_transcript_chars {
         joined
     } else {
-        let skip = total_chars - EPHEMERAL_SUMMARY_MAX_TRANSCRIPT_CHARS;
+        let skip = total_chars - max_transcript_chars;
         let tail: String = joined.chars().skip(skip).collect();
         format!("…{tail}")
     }
-}
-
-fn build_ephemeral_summary_prompt(branch_turns_text: &str) -> String {
-    format!(
-        "Below is the transcript of a side-branch exploration you completed. Summarize the key findings and final conclusion in 1–2 concise, natural sentences in your own voice (matching the language of the transcript) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.\n\n<branch_transcript>\n{branch_turns_text}\n</branch_transcript>"
-    )
 }
 
 fn extract_model_from_config_options(options: &[ConfigOption]) -> (Option<String>, Option<String>) {
@@ -3292,14 +3326,15 @@ struct SideBranchRunParams {
     direct_insert_max_chars: Option<usize>,
 }
 
-/// Sanitizes MCP servers for a side branch and rewrites `polyglot_app` to a branch-scoped URL
-/// (`.../branches/<branchId>`) so the host MCP server can verify caller branch identity and
-/// enforce `max_fanout_depth = 1` server-side (ADR 0007 P0-02 & P0-07).
+/// Sanitizes MCP servers for a side branch according to the injected [`HostPolicy`], stripping
+/// host-prohibited servers and rewriting host-scoped routes to append `/branches/<branchId>`
+/// (`ADR 0003 §2`, `ADR 0007 P0-02 & P0-07`).
 pub(crate) fn prepare_side_branch_mcp_servers(
     raw_servers: Vec<Value>,
     branch_id: &str,
     read_only: bool,
     allow_http_mcp: bool,
+    policy: &HostPolicy,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(raw_servers.len());
     for mut srv in raw_servers {
@@ -3323,34 +3358,17 @@ pub(crate) fn prepare_side_branch_mcp_servers(
             .to_string();
         let url_lower = url_str.to_ascii_lowercase();
 
-        // Never leak mainline `polyglot_plan` into any side branch (ADR 0007 §2.4).
-        if name_lower == "polyglot_plan"
-            || name_lower.contains("polyglot-plan")
-            || url_lower.contains("/plan/")
-            || url_lower.ends_with("/plan")
-        {
+        if policy.should_strip_branch_mcp(&name_lower, &url_lower) {
             continue;
         }
-        // Strip interactive browser & computer-use MCP servers from read-only side branches.
-        if read_only
-            && (name_lower == "polyglot_browser"
-                || name_lower == "polyglot_computer_use"
-                || name_lower.contains("browser")
-                || name_lower.contains("computer_use")
-                || name_lower.contains("computer-use"))
-        {
+        if read_only && policy.should_strip_readonly_branch_mcp(&name_lower) {
             continue;
         }
         if matches!(kind_lower.as_str(), "http" | "sse") && !allow_http_mcp {
             continue;
         }
 
-        // Rewrite `polyglot_app` (or explicit Polyglot `/mcp/sessions/` routes) to append
-        // `/branches/<branchId>`, without ever modifying unrelated third-party `/mcp` URLs.
-        let is_polyglot_app = name_lower == "polyglot_app"
-            || name_lower == "polyglot-app"
-            || url_lower.contains("/mcp/sessions/");
-        if is_polyglot_app && !url_str.is_empty() {
+        if policy.should_scope_mcp_to_branch(&name_lower, &url_lower) && !url_str.is_empty() {
             let rewritten = append_branch_scope_to_url(&url_str, branch_id);
             if let Some(obj) = srv.as_object_mut() {
                 obj.insert("url".to_string(), Value::String(rewritten));
@@ -3372,35 +3390,16 @@ pub(crate) fn append_branch_scope_to_url(url: &str, branch_id: &str) -> String {
     format!("{trimmed_base}/branches/{branch_id}{suffix}")
 }
 
-/// Builds concise `<polyglot_branch_context>` guidance injected into side-branch sessions so
-/// agents know their identity, read-only mode, and autonomous return/peek tools (ADR 0007 §2-§4).
+/// Builds concise host-configured branch context guidance (`ADR 0003 §2`, `ADR 0007 §2-§4`).
+#[cfg(test)]
 pub(crate) fn build_branch_context_directive(
     session_id: &str,
     branch_id: &str,
     return_policy: BranchReturnPolicy,
     read_only: bool,
+    policy: &HostPolicy,
 ) -> String {
-    let policy_wire = match return_policy {
-        BranchReturnPolicy::Direct => "direct",
-        BranchReturnPolicy::Manual => "manual",
-        BranchReturnPolicy::AgentDecided => "agent_decided",
-    };
-    let policy_note = match return_policy {
-        BranchReturnPolicy::Manual | BranchReturnPolicy::AgentDecided => {
-            "You are working in an isolated Polyglot side branch (`sessionId` and `branchId` above). The user can follow up interactively or merge manually, and you may call `polyglot_branch_peek` on demand for recent mainline updates or sibling perspectives, or call `polyglot_branch_return` autonomously when your conclusion is ready to land onto `main` (passing a concise 1–2 sentence `summary` in your own voice if summarizing multi-turn exploration, or omitting `summary` for direct verbatim return)."
-        }
-        BranchReturnPolicy::Direct => {
-            "Your single-turn reply will automatically return directly to `main`; do not call `polyglot_branch_return` redundantly. Work autonomously and list any open questions briefly at the end."
-        }
-    };
-    let mode_note = if read_only {
-        "Read-only workspace mode: do not attempt file edits or shell mutations."
-    } else {
-        "Isolated Git worktree mode: workspace writes are scoped to this branch's worktree."
-    };
-    format!(
-        "<polyglot_branch_context session_id=\"{session_id}\" branch_id=\"{branch_id}\" return_policy=\"{policy_wire}\" read_only=\"{read_only}\">\n{policy_note}\n{mode_note}\n</polyglot_branch_context>"
-    )
+    policy.build_branch_context_directive(session_id, branch_id, return_policy, read_only)
 }
 
 fn merge_branch_system_prompt(existing: Option<Value>, directive: &str) -> Value {
@@ -3453,7 +3452,7 @@ fn normalize_mcp_tool_name(raw: &str) -> String {
     tail.trim().to_string()
 }
 
-fn extract_permission_tool_names(tool_call: &Value) -> Vec<String> {
+fn extract_permission_tool_names(tool_call: &Value, policy: &HostPolicy) -> Vec<String> {
     let mut names = Vec::new();
     for key in ["toolName", "name", "title"] {
         if let Some(s) = tool_call.get(key).and_then(Value::as_str) {
@@ -3464,7 +3463,7 @@ fn extract_permission_tool_names(tool_call: &Value) -> Vec<String> {
             // Also check whitespace tokens in title (e.g. "Call polyglot_branch_return")
             for tok in s.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '`')) {
                 let norm_tok = normalize_mcp_tool_name(tok);
-                if norm_tok.starts_with("polyglot_") || norm_tok == "update_plan" {
+                if policy.is_known_policy_tool(&norm_tok) {
                     names.push(norm_tok);
                 }
             }
@@ -3513,65 +3512,45 @@ fn deny_side_branch_permission(req: &PermissionRequest) -> Value {
     }
 }
 
-/// Enforces ADR 0007 §2 execution guard on incoming side-branch permission requests:
-/// - Always blocks `polyglot_branch_fanout` (nested depth > 1) and `update_plan` / `polyglot_plan`
-///   (global plan hijack).
+/// Enforces `ADR 0007 §2` execution guard on incoming side-branch permission requests using the
+/// injected [`HostPolicy`]:
+/// - Always blocks tools in [`HostPolicy::always_forbidden_branch_tools`].
 /// - In read-only mode (`worktree_path == None` or `bypass_permissions == false`), explicitly
-///   allows safe read-only Polyglot MCP tools (`polyglot_branch_return`, `polyglot_branch_peek`,
-///   `polyglot_list_*`, `polyglot_read_session*`, `polyglot_search_sessions`) and read-only tool
-///   kinds (`read`, `search`, `fetch`, `think`), while rejecting mutating or unspecified kinds
-///   using `reject_once` (falling back to `cancelled` only if no reject option exists).
+///   denies [`HostPolicy::readonly_forbidden_mcp_tools`], allows
+///   [`HostPolicy::readonly_allowed_mcp_tools`] and read-only ACP tool kinds (`read`, `search`,
+///   `fetch`, `think`), and rejects everything else via `reject_once` (falling back to `cancelled`
+///   only if no reject option exists).
 /// - In worktree + bypass mode (`read_only == false`), auto-approves using the preferred allow
-///   option (except forbidden `polyglot_branch_fanout` / `update_plan`).
-pub(crate) fn decide_side_branch_permission(params: Option<Value>, read_only: bool) -> Value {
+///   option (except tools in `always_forbidden_branch_tools`).
+pub(crate) fn decide_side_branch_permission(
+    params: Option<Value>,
+    read_only: bool,
+    policy: &HostPolicy,
+) -> Value {
     let parsed = params.and_then(|v| serde_json::from_value::<PermissionRequest>(v).ok());
     let Some(req) = parsed else {
         return json!({ "outcome": { "outcome": "cancelled" } });
     };
 
-    let tool_names = extract_permission_tool_names(&req.tool_call);
-    let is_forbidden_always = tool_names.iter().any(|n| {
-        matches!(
-            n.as_str(),
-            "polyglot_branch_fanout" | "update_plan" | "polyglot_plan"
-        )
-    });
-    if is_forbidden_always {
+    let tool_names = extract_permission_tool_names(&req.tool_call, policy);
+    if tool_names
+        .iter()
+        .any(|n| policy.is_tool_always_forbidden(n))
+    {
         return deny_side_branch_permission(&req);
     }
 
     if read_only {
-        let is_forbidden_readonly_mcp = tool_names.iter().any(|n| {
-            matches!(
-                n.as_str(),
-                "polyglot_send_to_session"
-                    | "polyglot_create_session"
-                    | "polyglot_update_session"
-                    | "polyglot_delete_session"
-                    | "polyglot_add_project"
-                    | "polyglot_update_project"
-                    | "polyglot_remove_project"
-                    | "polyglot_create_worktree"
-            )
-        });
-        if is_forbidden_readonly_mcp {
+        if tool_names
+            .iter()
+            .any(|n| policy.is_tool_forbidden_in_readonly(n))
+        {
             return deny_side_branch_permission(&req);
         }
 
-        let is_safe_readonly_polyglot_mcp = tool_names.iter().any(|n| {
-            matches!(
-                n.as_str(),
-                "polyglot_branch_return"
-                    | "polyglot_branch_peek"
-                    | "polyglot_list_nodes"
-                    | "polyglot_list_projects"
-                    | "polyglot_list_worktrees"
-                    | "polyglot_list_sessions"
-                    | "polyglot_read_session"
-                    | "polyglot_search_sessions"
-                    | "polyglot_read_session_diffs"
-            )
-        });
+        let is_safe_readonly_mcp = tool_names
+            .iter()
+            .any(|n| policy.is_tool_allowed_in_readonly(n));
 
         let kind = req
             .tool_call
@@ -3581,7 +3560,7 @@ pub(crate) fn decide_side_branch_permission(params: Option<Value>, read_only: bo
             .trim()
             .to_ascii_lowercase();
         let is_safe_read = matches!(kind.as_str(), "read" | "search" | "fetch" | "think");
-        if !is_safe_read && !is_safe_readonly_polyglot_mcp {
+        if !is_safe_read && !is_safe_readonly_mcp {
             return deny_side_branch_permission(&req);
         }
     }

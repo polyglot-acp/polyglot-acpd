@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::acp::{ContentBlock, SessionPromptResult, StopReason};
 use crate::client::SteerOutcome;
+use crate::config::HostPolicy;
 use crate::error::AcpdError;
 use crate::hub::{
     AgentActivityState, ComposerAttachmentKind, Envelope, PromptAttachmentInput,
@@ -18,10 +19,7 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
 
-use super::{
-    new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, QueuedPrompt,
-    BYPASS_PERMISSIONS_MODE_ID, MAX_DELEGATION_DEPTH,
-};
+use super::{new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, QueuedPrompt};
 
 impl AcpdEngine {
     pub(super) async fn handle_prompt_send(&self, corr_id: String, req: PromptSendRequest) {
@@ -103,7 +101,12 @@ impl AcpdEngine {
         }
 
         let blocks = if req.blocks.is_empty() && !req.attachments.is_empty() {
-            build_blocks_from_attachments(&req.prompt, &req.attachments)
+            build_blocks_from_attachments(
+                &req.prompt,
+                &req.attachments,
+                self.inner.config.runtime.limits.max_inline_image_bytes,
+                &self.inner.config.host_policy,
+            )
         } else {
             req.blocks
         };
@@ -513,11 +516,12 @@ impl AcpdEngine {
     }
 
     pub(super) async fn handle_send_to_session(&self, corr_id: String, req: SendToSessionRequest) {
-        if req.delegation_chain.len() >= MAX_DELEGATION_DEPTH {
+        let max_depth = self.inner.config.runtime.limits.max_delegation_depth;
+        if req.delegation_chain.len() >= max_depth {
             self.emit_error(
                 corr_id,
                 "max_depth_exceeded",
-                format!("maximum delegation depth ({MAX_DELEGATION_DEPTH}) exceeded"),
+                format!("maximum delegation depth ({max_depth}) exceeded"),
             );
             return;
         }
@@ -1027,13 +1031,18 @@ impl AcpdEngine {
         acp_sid: &str,
         overrides: &BTreeMap<String, String>,
     ) {
+        let bypass_mode_id = self
+            .inner
+            .config
+            .host_policy
+            .bypass_permissions_mode_id
+            .as_str();
         for (config_id, value) in overrides {
-            if config_id == "mode" && value == BYPASS_PERMISSIONS_MODE_ID {
+            if config_id == "mode" && value == bypass_mode_id {
                 let mut map = self.inner.sessions.lock().await;
                 if let Some(sess) = map.get_mut(session_id) {
                     sess.bypass_permissions = true;
-                    sess.state.header.current_mode_id =
-                        Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                    sess.state.header.current_mode_id = Some(bypass_mode_id.to_string());
                 }
                 continue;
             }
@@ -1113,15 +1122,13 @@ impl AcpdEngine {
     }
 }
 
-/// Maximum staged image file size inlined into ACP `ContentBlock::Image`
-/// when `prompt.send` references a staged file path instead of inline base64.
-const MAX_INLINE_IMAGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
 /// Converts Hub Protocol v1 `ComposerAttachment` payloads on `prompt.send` into ACP
 /// [`ContentBlock`] items when the sender (such as `polyglot-web`) does not pre-build `blocks`.
 pub(super) fn build_blocks_from_attachments(
     prompt: &str,
     attachments: &[PromptAttachmentInput],
+    max_inline_image_bytes: u64,
+    policy: &HostPolicy,
 ) -> Vec<ContentBlock> {
     let mut blocks = Vec::new();
     let mut context_notes = Vec::new();
@@ -1184,7 +1191,7 @@ pub(super) fn build_blocks_from_attachments(
                         .unwrap_or_else(|| crate::transfer::infer_mime_type(raw_path).to_string());
                     let file_uri = crate::transfer::path_to_file_uri(raw_path);
                     if let Ok(meta) = std::fs::metadata(path) {
-                        if meta.is_file() && meta.len() <= MAX_INLINE_IMAGE_FILE_BYTES {
+                        if meta.is_file() && meta.len() <= max_inline_image_bytes {
                             if let Ok(bytes) = std::fs::read(path) {
                                 blocks.push(ContentBlock::Image {
                                     data: crate::transfer::base64_encode(&bytes),
@@ -1264,12 +1271,7 @@ pub(super) fn build_blocks_from_attachments(
                     if let Some(agent) = att.agent_id.as_deref().filter(|s| !s.is_empty()) {
                         attrs.push(format!("agent=\"{agent}\""));
                     }
-                    let open = if attrs.is_empty() {
-                        "<polyglot_quote>".to_string()
-                    } else {
-                        format!("<polyglot_quote {}>", attrs.join(" "))
-                    };
-                    let mut block = format!("{open}\n{quoted}\n</polyglot_quote>");
+                    let mut block = policy.format_quote_block(&attrs, quoted);
                     if let Some(comment) = att
                         .comment
                         .as_deref()

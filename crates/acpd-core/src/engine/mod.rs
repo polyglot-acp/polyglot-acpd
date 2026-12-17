@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::acp::{ContentBlock, InitializeResult, TokenUsage};
 use crate::client::AcpClient;
 use crate::coalescer::DeltaCoalescer;
+use crate::config::{HostPolicy, RuntimeConfig};
 use crate::error::{AcpdError, Result};
 use crate::hub::{
     AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, Envelope,
@@ -52,9 +53,6 @@ use crate::sync::{DeltaRingBuffer, IdempotencyWindow};
 use crate::transfer::FileTransferManager;
 use crate::transport::{JsonRpcPeer, PeerEvent, RequestResponder};
 use crate::{now_rfc3339, DEFAULT_DELTA_COALESCE_WINDOW_MS};
-
-pub(super) const MAX_DELEGATION_DEPTH: usize = 5;
-pub(super) const BYPASS_PERMISSIONS_MODE_ID: &str = "bypass-permissions";
 
 /// Result of opening a live ACP transport connection for a provider.
 pub struct ConnectedTransport {
@@ -141,15 +139,25 @@ impl AgentTransportFactory for ProcessTransportFactory {
     }
 }
 
-/// Configuration for creating a stateless-disk [`AcpdEngine`].
+/// Configuration for creating a stateless-disk [`AcpdEngine`] (`ADR 0003`).
 #[derive(Clone)]
 pub struct EngineConfig {
+    /// Stable identifier of the host node advertising this runtime.
     pub node_id: String,
+    /// Human-readable display name of the host node.
     pub node_name: String,
+    /// Role kind advertised in `node.hello` (`AcpdDaemon` vs `DesktopHost`).
     pub node_kind: NodeKind,
+    /// Optional directory containing YAML provider manifest definitions.
     pub providers_dir: Option<PathBuf>,
+    /// Pre-loaded provider manifests taking precedence over `providers_dir`.
     pub manifests: Vec<ProviderManifest>,
+    /// Delta coalescing window in milliseconds (clamped against `runtime.timeouts.min_coalesce_window_ms`).
     pub coalesce_window_ms: u32,
+    /// Operational timeout budgets and structural safety limits (`AGENTS.md §3`).
+    pub runtime: RuntimeConfig,
+    /// Injectable host-application policy decoupling Polyglot-specific rules from `acpd-core` (`ADR 0003 §2`).
+    pub host_policy: HostPolicy,
 }
 
 impl Default for EngineConfig {
@@ -161,6 +169,8 @@ impl Default for EngineConfig {
             providers_dir: None,
             manifests: Vec::new(),
             coalesce_window_ms: DEFAULT_DELTA_COALESCE_WINDOW_MS,
+            runtime: RuntimeConfig::default(),
+            host_policy: HostPolicy::polyglot(),
         }
     }
 }
@@ -240,12 +250,6 @@ pub(super) struct PendingApprovalEntry {
 /// summarization sessions away from the parent branch transcript (`#12`).
 pub(super) type ForkTextSinks =
     Arc<std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>;
-
-/// Default timeout for Path A native `session/fork` branch summarization (ADR 0007 §3.4).
-pub(super) const DEFAULT_SUMMARY_FORK_TIMEOUT_MS: u64 = 20_000;
-
-/// Default timeout for Path B ephemeral `session/new` branch summarization (ADR 0007 §3.4).
-pub(super) const DEFAULT_SUMMARY_EPHEMERAL_TIMEOUT_MS: u64 = 25_000;
 
 /// Per-branch runtime telemetry and config metadata retained across follow-up turns (`#12`, `#13`).
 #[derive(Debug, Clone, Default)]
@@ -464,9 +468,14 @@ impl AcpdEngine {
         };
 
         let agents = inventory::probe_agents(&manifests);
-        let (outbound_tx, _) = broadcast::channel(4096);
+        let outbound_capacity = config.runtime.limits.outbound_channel_capacity.max(1);
+        let (outbound_tx, _) = broadcast::channel(outbound_capacity);
         let flush_notify = Arc::new(Notify::new());
         let transfers = FileTransferManager::for_node(&config.node_id);
+        let summary_fork_timeout_ms = config.runtime.timeouts.summary_fork.as_millis() as u64;
+        let summary_ephemeral_timeout_ms =
+            config.runtime.timeouts.summary_ephemeral.as_millis() as u64;
+        let min_coalesce_ms = config.runtime.timeouts.min_coalesce_window_ms.max(1);
         let engine = Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -483,15 +492,17 @@ impl AcpdEngine {
                 transfers,
                 flush_notify: Arc::clone(&flush_notify),
                 flush_pending: AtomicBool::new(false),
-                summary_fork_timeout_ms: AtomicU64::new(DEFAULT_SUMMARY_FORK_TIMEOUT_MS),
-                summary_ephemeral_timeout_ms: AtomicU64::new(DEFAULT_SUMMARY_EPHEMERAL_TIMEOUT_MS),
+                summary_fork_timeout_ms: AtomicU64::new(summary_fork_timeout_ms),
+                summary_ephemeral_timeout_ms: AtomicU64::new(summary_ephemeral_timeout_ms),
             }),
         };
 
         // Event-driven coalescer flusher: parks with 0 Hz wakeups while idle,
         // wakes immediately when deltas buffer, and drains at `window_ms` until quiet.
         let weak_inner = Arc::downgrade(&engine.inner);
-        let window = Duration::from_millis(engine.inner.config.coalesce_window_ms.max(4) as u64);
+        let window = Duration::from_millis(
+            engine.inner.config.coalesce_window_ms.max(min_coalesce_ms) as u64,
+        );
         tokio::spawn(async move {
             loop {
                 {

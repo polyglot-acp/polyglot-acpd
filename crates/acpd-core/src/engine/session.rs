@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::config::HostPolicy;
 use crate::hub::{
     ApprovalRequestedEvent, Envelope, SessionConfigSetRequest, SessionCreateRequest,
     SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
@@ -24,10 +25,7 @@ use super::inventory::{
     apply_preferences_to_config_options, is_mode_config_option, is_model_config_option,
     is_thought_config_option, project_config_options_for_model,
 };
-use super::{
-    new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, QueuedPrompt,
-    BYPASS_PERMISSIONS_MODE_ID,
-};
+use super::{new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, QueuedPrompt};
 
 impl AcpdEngine {
     pub(super) async fn handle_session_list(&self, corr_id: String) {
@@ -94,8 +92,14 @@ impl AcpdEngine {
             .mode_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let bypass_permissions = req.bypass_permissions
-            || preferred_mode_id.as_deref() == Some(BYPASS_PERMISSIONS_MODE_ID);
+        let bypass_mode_id = self
+            .inner
+            .config
+            .host_policy
+            .bypass_permissions_mode_id
+            .as_str();
+        let bypass_permissions =
+            req.bypass_permissions || preferred_mode_id.as_deref() == Some(bypass_mode_id);
 
         let mut state = SessionState::new(
             session_id.clone(),
@@ -145,7 +149,7 @@ impl AcpdEngine {
             state.header.current_model_id = Some(m.clone());
         }
         if bypass_permissions {
-            state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+            state.header.current_mode_id = Some(bypass_mode_id.to_string());
         } else if let Some(ref mode) = preferred_mode_id {
             state.header.current_mode_id = Some(mode.clone());
         }
@@ -422,7 +426,11 @@ impl AcpdEngine {
                     src.state.header.workspace_path.clone(),
                     src.state.header.project_id.clone(),
                     src.state.header.agent_id.clone(),
-                    build_handoff_summary(&src.state.entries, false),
+                    build_handoff_summary(
+                        &src.state.entries,
+                        false,
+                        &self.inner.config.host_policy,
+                    ),
                     src.mcp_servers.clone(),
                     src.system_prompt.clone(),
                     src.env_overrides.clone(),
@@ -575,7 +583,13 @@ impl AcpdEngine {
                     .map(str::to_string);
             }
             if sess.bypass_permissions {
-                sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                sess.state.header.current_mode_id = Some(
+                    self.inner
+                        .config
+                        .host_policy
+                        .bypass_permissions_mode_id
+                        .clone(),
+                );
             }
             if let Some(mcp) = req.mcp_servers {
                 sess.mcp_servers = mcp;
@@ -1020,8 +1034,14 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionConfigSetRequest,
     ) {
-        // Intercept Polyglot's universal bypass-permissions virtual mode cleanly.
-        if req.config_id == "mode" && req.value == BYPASS_PERMISSIONS_MODE_ID {
+        // Intercept the host's configured bypass-permissions virtual mode cleanly.
+        let bypass_mode_id = self
+            .inner
+            .config
+            .host_policy
+            .bypass_permissions_mode_id
+            .as_str();
+        if req.config_id == "mode" && req.value == bypass_mode_id {
             let header = {
                 let mut map = self.inner.sessions.lock().await;
                 let Some(sess) = map.get_mut(&req.session_id) else {
@@ -1033,11 +1053,11 @@ impl AcpdEngine {
                     return;
                 };
                 sess.bypass_permissions = true;
-                sess.preferred_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
-                sess.state.header.current_mode_id = Some(BYPASS_PERMISSIONS_MODE_ID.to_string());
+                sess.preferred_mode_id = Some(bypass_mode_id.to_string());
+                sess.state.header.current_mode_id = Some(bypass_mode_id.to_string());
                 for opt in &mut sess.state.config_options {
                     if is_mode_config_option(opt) {
-                        opt.current_value = BYPASS_PERMISSIONS_MODE_ID.to_string();
+                        opt.current_value = bypass_mode_id.to_string();
                     }
                 }
                 let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
@@ -1204,14 +1224,19 @@ pub(super) fn build_session_snapshot(
     }
 }
 
-pub(super) fn build_handoff_summary(entries: &[TranscriptEntry], is_delta: bool) -> Option<String> {
-    build_handoff_summary_for_branch(entries, is_delta, None)
+pub(super) fn build_handoff_summary(
+    entries: &[TranscriptEntry],
+    is_delta: bool,
+    policy: &HostPolicy,
+) -> Option<String> {
+    build_handoff_summary_for_branch(entries, is_delta, None, policy)
 }
 
 pub(super) fn build_handoff_summary_for_branch(
     entries: &[TranscriptEntry],
     is_delta: bool,
     allowed_branch_id: Option<&str>,
+    policy: &HostPolicy,
 ) -> Option<String> {
     if entries.is_empty() {
         return None;
@@ -1318,7 +1343,7 @@ pub(super) fn build_handoff_summary_for_branch(
     };
 
     let mut sections = Vec::new();
-    sections.push("<polyglot_handoff_context>".to_string());
+    sections.push(policy.handoff_open_tag());
     if is_delta {
         sections.push("## Updates Since Your Last Turn (via Other Provider)".to_string());
         sections.push(
@@ -1340,7 +1365,7 @@ pub(super) fn build_handoff_summary_for_branch(
             sections.push(format!("- {path}"));
         }
     }
-    sections.push("</polyglot_handoff_context>".to_string());
+    sections.push(policy.handoff_close_tag());
     Some(sections.join("\n"))
 }
 

@@ -208,6 +208,7 @@ async fn full_stateless_engine_session_prompt_approval_hydrate_and_switch() {
             providers_dir: None,
             manifests: vec![manifest],
             coalesce_window_ms: 8,
+            ..EngineConfig::default()
         },
         Arc::new(MockAcpFactory),
     )
@@ -654,6 +655,7 @@ launch:
                 make_manifest("grok", "Grok"),
             ],
             coalesce_window_ms: 8,
+            ..EngineConfig::default()
         },
         factory,
     )
@@ -1233,7 +1235,12 @@ fn remote_prompt_attachments_build_image_and_strip_base64_from_summary() {
     assert!(req.blocks.is_empty());
     assert_eq!(req.attachments.len(), 2);
 
-    let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+    let blocks = build_blocks_from_attachments(
+        &req.prompt,
+        &req.attachments,
+        crate::config::RuntimeLimits::default().max_inline_image_bytes,
+        &crate::config::HostPolicy::polyglot(),
+    );
     assert_eq!(blocks.len(), 2);
     match &blocks[0] {
         ContentBlock::Text { text } => {
@@ -1281,7 +1288,12 @@ fn image_only_remote_prompt_strips_data_url_prefix_and_omits_empty_text() {
         ]
     });
     let req: PromptSendRequest = serde_json::from_value(raw).expect("deserialize");
-    let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+    let blocks = build_blocks_from_attachments(
+        &req.prompt,
+        &req.attachments,
+        crate::config::RuntimeLimits::default().max_inline_image_bytes,
+        &crate::config::HostPolicy::polyglot(),
+    );
     assert_eq!(blocks.len(), 1);
     match &blocks[0] {
         ContentBlock::Image {
@@ -1451,6 +1463,7 @@ launch:
                 make_manifest("agy", "Antigravity", "antigravity"),
             ],
             coalesce_window_ms: 8,
+            ..EngineConfig::default()
         },
         Arc::new(ModelSwitchFactory),
     )
@@ -1584,7 +1597,12 @@ fn cross_turn_quote_attachment_preserves_comment_and_turn_range() {
         ]
     });
     let req: PromptSendRequest = serde_json::from_value(raw).expect("deserialize");
-    let blocks = build_blocks_from_attachments(&req.prompt, &req.attachments);
+    let blocks = build_blocks_from_attachments(
+        &req.prompt,
+        &req.attachments,
+        crate::config::RuntimeLimits::default().max_inline_image_bytes,
+        &crate::config::HostPolicy::polyglot(),
+    );
     assert_eq!(blocks.len(), 1);
     let ContentBlock::Text { text } = &blocks[0] else {
         panic!("expected text block");

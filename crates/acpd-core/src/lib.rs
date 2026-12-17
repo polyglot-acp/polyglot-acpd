@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod client;
 pub mod coalescer;
+pub mod config;
 pub mod engine;
 pub mod error;
 pub mod hub;
