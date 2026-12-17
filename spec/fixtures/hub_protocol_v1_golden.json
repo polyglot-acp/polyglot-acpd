@@ -889,6 +889,58 @@
           }
         ]
       }
+    },
+    "session_delta_landed_trace_snapshot": {
+      "version": 1,
+      "id": "golden-delta-landed-trace-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-17T04:01:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 23,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "entry_append",
+            "entry": {
+              "type": "assistant_message",
+              "id": "land_trace_1",
+              "timestamp": "2026-12-17T04:01:00Z",
+              "text": "",
+              "isStreaming": false,
+              "agentId": "agy",
+              "modelId": "gemini-4-neon",
+              "modelLabel": "Gemini 4 Neon",
+              "summaryOfBranchId": "br-agy-tool-only",
+              "landedBy": "user",
+              "landedTrace": [
+                {
+                  "type": "thought",
+                  "id": "br_th_1",
+                  "timestamp": "2026-12-17T04:00:50Z",
+                  "text": "Inspecting recent session metadata before summarizing.",
+                  "startedAt": "2026-12-17T04:00:50Z",
+                  "completedAt": "2026-12-17T04:00:52Z",
+                  "agentId": "agy",
+                  "modelId": "gemini-4-neon",
+                  "modelLabel": "Gemini 4 Neon"
+                },
+                {
+                  "type": "tool_call",
+                  "id": "br_tc_1",
+                  "timestamp": "2026-12-17T04:00:53Z",
+                  "toolCallId": "call_001",
+                  "title": "MCP Tool polyglot_list_sessions",
+                  "kind": "execute",
+                  "status": "completed",
+                  "agentId": "agy"
+                }
+              ]
+            }
+          }
+        ]
+      }
     }
   }
 }

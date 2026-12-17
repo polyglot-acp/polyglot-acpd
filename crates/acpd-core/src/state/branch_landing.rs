@@ -175,7 +175,80 @@ pub(super) fn truncate_clean_boundary(text: &str, max_chars: usize) -> String {
 }
 
 impl SessionState {
+    /// Returns `true` when `branch_id` has any executed non-detached turn activity (a non-empty
+    /// `AssistantMessage`, a `Thought`, or a `ToolCall`; `ADR 0003 §2.3`).
+    pub fn has_branch_turn_activity(&self, branch_id: &str) -> bool {
+        self.entries.iter().any(|e| match e {
+            TranscriptEntry::AssistantMessage {
+                text,
+                branch_id: Some(bid),
+                detached: false,
+                ..
+            } if bid == branch_id => !text.trim().is_empty(),
+            TranscriptEntry::Thought {
+                branch_id: Some(bid),
+                detached: false,
+                ..
+            }
+            | TranscriptEntry::ToolCall {
+                branch_id: Some(bid),
+                detached: false,
+                ..
+            } if bid == branch_id => true,
+            _ => false,
+        })
+    }
+
+    /// Collects a self-contained immutable snapshot of executed `Thought` and `ToolCall` entries
+    /// from `branch_id` (`ADR 0003 §2.3`). Cloned entries are detached from the source branch
+    /// (`branch_id = None`, `detached = false`) so mainline rendering stays intact across branch
+    /// pruning, Cloud Worker teardown, and follow-up turns.
+    fn collect_branch_landed_trace(&self, branch_id: &str) -> Vec<TranscriptEntry> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::Thought {
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                }
+                | TranscriptEntry::ToolCall {
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                } if bid == branch_id => {
+                    let mut cloned = e.clone();
+                    match &mut cloned {
+                        TranscriptEntry::Thought {
+                            branch_id: b,
+                            detached,
+                            detached_at_epoch,
+                            ..
+                        }
+                        | TranscriptEntry::ToolCall {
+                            branch_id: b,
+                            detached,
+                            detached_at_epoch,
+                            ..
+                        } => {
+                            *b = None;
+                            *detached = false;
+                            *detached_at_epoch = None;
+                        }
+                        _ => {}
+                    }
+                    Some(cloned)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Computes multi-turn / oversized summarization eligibility stats for `branch_id` (`#12`).
+    ///
+    /// Returns `Some(...)` for any branch with executed turn activity (including tool-only or
+    /// thought-only turns with zero prose, `ADR 0003 §2.3`), and `None` only for truly unstarted
+    /// branches with zero assistant/thought/tool entries.
     pub fn branch_summarization_stats(
         &self,
         branch_id: &str,
@@ -198,7 +271,17 @@ impl SessionState {
                 _ => None,
             })
             .collect();
-        let latest = branch_messages.last().copied()?;
+        let Some(latest) = branch_messages.last().copied() else {
+            if self.has_branch_turn_activity(branch_id) {
+                return Some(BranchSummarizationStats {
+                    assistant_turns: 0,
+                    latest_reply_chars: 0,
+                    inline_max_chars,
+                    needs_summarization: false,
+                });
+            }
+            return None;
+        };
         let assistant_turns = branch_messages.len();
         let latest_reply_chars = latest.chars().count();
         Some(BranchSummarizationStats {
@@ -218,24 +301,37 @@ impl SessionState {
         Option<TokenUsage>,
         Option<u64>,
     ) {
+        if let Some(meta) = self.entries.iter().rev().find_map(|e| match e {
+            TranscriptEntry::AssistantMessage {
+                branch_id: Some(bid),
+                detached: false,
+                model_id,
+                model_label,
+                turn_usage,
+                turn_duration_ms,
+                ..
+            } if bid == branch_id => Some((
+                model_id.clone(),
+                model_label.clone(),
+                turn_usage.clone(),
+                *turn_duration_ms,
+            )),
+            _ => None,
+        }) {
+            return meta;
+        }
+        // Fallback for tool-only / thought-only turns: preserve model telemetry from the latest Thought.
         self.entries
             .iter()
             .rev()
             .find_map(|e| match e {
-                TranscriptEntry::AssistantMessage {
+                TranscriptEntry::Thought {
                     branch_id: Some(bid),
                     detached: false,
                     model_id,
                     model_label,
-                    turn_usage,
-                    turn_duration_ms,
                     ..
-                } if bid == branch_id => Some((
-                    model_id.clone(),
-                    model_label.clone(),
-                    turn_usage.clone(),
-                    *turn_duration_ms,
-                )),
+                } if bid == branch_id => Some((model_id.clone(), model_label.clone(), None, None)),
                 _ => None,
             })
             .unwrap_or((None, None, None, None))
@@ -273,6 +369,12 @@ impl SessionState {
             .collect();
 
         let Some(latest) = branch_messages.last().copied() else {
+            // Logical Turn empty-check (`ADR 0003 §2.3`): a branch that executed Thoughts or
+            // ToolCalls without final assistant prose is still a valid Turn and lands with its
+            // frozen `landed_trace` snapshot instead of failing with `EmptyBranch`.
+            if self.has_branch_turn_activity(branch_id) {
+                return Ok((String::new(), true));
+            }
             return Err(BranchLandError::EmptyBranch(branch_id.to_string()));
         };
 
@@ -317,6 +419,7 @@ impl SessionState {
         let own_existing_mg = self.side_branches[branch_idx].merge_group_id.clone();
         let (src_model_id, src_model_label, src_usage, src_duration_ms) =
             self.latest_branch_assistant_metadata(branch_id);
+        let landed_trace = self.collect_branch_landed_trace(branch_id);
 
         // Collect ALL landed sibling summary entry IDs at the same anchor when switching adopted
         // so that 2+ previously landed siblings leave zero orphaned mainline entries.
@@ -474,6 +577,7 @@ impl SessionState {
                     summary_of_branch_id: Some(branch_id.to_string()),
                     landed_by,
                     merge_group_id: resolved_merge_group_id.clone(),
+                    landed_trace,
                 };
                 self.entries[eidx] = updated.clone();
                 (
@@ -508,6 +612,7 @@ impl SessionState {
                     summary_of_branch_id: Some(branch_id.to_string()),
                     landed_by,
                     merge_group_id: resolved_merge_group_id.clone(),
+                    landed_trace,
                 };
                 self.entries.push(created.clone());
                 (
@@ -644,6 +749,7 @@ impl SessionState {
             model_label: Option<String>,
             turn_usage: Option<TokenUsage>,
             turn_duration_ms: Option<u64>,
+            landed_trace: Vec<TranscriptEntry>,
         }
         let mut prepared = Vec::with_capacity(ordered_ids.len());
         let mut touched_anchors = HashSet::new();
@@ -660,6 +766,7 @@ impl SessionState {
                 self.resolve_landed_text(bid, explicit, direct_insert_max_chars)?;
             let (model_id, model_label, turn_usage, turn_duration_ms) =
                 self.latest_branch_assistant_metadata(bid);
+            let landed_trace = self.collect_branch_landed_trace(bid);
             touched_anchors.insert(branch.anchor_entry_id.clone());
             prepared.push(PreparedItem {
                 branch_id: bid.clone(),
@@ -673,6 +780,7 @@ impl SessionState {
                 model_label,
                 turn_usage,
                 turn_duration_ms,
+                landed_trace,
             });
         }
 
@@ -863,6 +971,7 @@ impl SessionState {
                     summary_of_branch_id: Some(item.branch_id.clone()),
                     landed_by,
                     merge_group_id: item_mg.clone(),
+                    landed_trace: item.landed_trace,
                 };
                 self.entries[eidx] = updated.clone();
                 ops.push(TranscriptDeltaOp::EntryUpdate {
@@ -897,6 +1006,7 @@ impl SessionState {
                     summary_of_branch_id: Some(item.branch_id.clone()),
                     landed_by,
                     merge_group_id: item_mg.clone(),
+                    landed_trace: item.landed_trace,
                 };
                 self.entries.push(created.clone());
                 ops.push(TranscriptDeltaOp::EntryAppend { entry: created });

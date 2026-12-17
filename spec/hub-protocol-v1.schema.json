@@ -1257,7 +1257,17 @@
         "landedBy": {
           "oneOf": [{ "$ref": "#/$defs/BranchLandedBy" }, { "type": "null" }]
         },
-        "mergeGroupId": { "type": ["string", "null"] }
+        "mergeGroupId": { "type": ["string", "null"] },
+        "landedTrace": {
+          "type": "array",
+          "description": "Immutable frozen snapshot of Thought and ToolCall entries from a landed side branch (ADR 0003 §2.3).",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/ThoughtEntry" },
+              { "$ref": "#/$defs/ToolCallEntry" }
+            ]
+          }
+        }
       }
     },
     "ToolCallEntry": {

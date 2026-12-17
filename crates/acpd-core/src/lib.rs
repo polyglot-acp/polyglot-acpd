@@ -4,7 +4,7 @@
 pub mod coalescer;
 pub mod config;
 pub mod error;
-pub mod hub;
+pub mod protocol;
 pub mod providers;
 pub mod runtime;
 pub mod state;
@@ -12,6 +12,7 @@ pub mod sync;
 pub mod transfer;
 
 // Backward-compatible module paths preserved during the incremental ADR 0003 refactor.
+pub use protocol as hub;
 pub use providers::acp::{client, process, transport, wire as acp};
 pub use providers::manifest as provider;
 pub use runtime as engine;

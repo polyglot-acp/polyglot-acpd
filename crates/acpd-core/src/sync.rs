@@ -44,7 +44,16 @@ fn estimate_entry_bytes(entry: &TranscriptEntry) -> usize {
                     .map(|a| 48 + a.display_name.len() + a.path.as_deref().map_or(0, str::len))
                     .sum::<usize>()
         }
-        TranscriptEntry::AssistantMessage { id, text, .. } => 64 + id.len() + text.len(),
+        TranscriptEntry::AssistantMessage {
+            id,
+            text,
+            landed_trace,
+            ..
+        } => {
+            64 + id.len()
+                + text.len()
+                + landed_trace.iter().map(estimate_entry_bytes).sum::<usize>()
+        }
         TranscriptEntry::Thought { id, text, .. } => 64 + id.len() + text.len(),
         TranscriptEntry::ProviderHandoff {
             id,
