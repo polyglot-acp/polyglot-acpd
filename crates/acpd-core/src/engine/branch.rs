@@ -3471,11 +3471,15 @@ fn extract_permission_tool_names(tool_call: &Value) -> Vec<String> {
         }
     }
     if let Some(raw_in) = tool_call.get("rawInput") {
-        for key in ["toolName", "name"] {
-            if let Some(s) = raw_in.get(key).and_then(Value::as_str) {
-                let normalized = normalize_mcp_tool_name(s);
-                if !normalized.is_empty() {
-                    names.push(normalized);
+        if let Some(obj) = raw_in.as_object() {
+            for (k, v) in obj {
+                if matches!(k.to_ascii_lowercase().as_str(), "toolname" | "name") {
+                    if let Some(s) = v.as_str() {
+                        let normalized = normalize_mcp_tool_name(s);
+                        if !normalized.is_empty() {
+                            names.push(normalized);
+                        }
+                    }
                 }
             }
         }
@@ -3483,13 +3487,40 @@ fn extract_permission_tool_names(tool_call: &Value) -> Vec<String> {
     names
 }
 
+/// Builds a non-destructive per-tool denial outcome (`reject_once` preferred)
+/// so the agent can recover and finish its turn instead of aborting the entire
+/// prompt turn via ACP `outcome: "cancelled"`. Falls back to `cancelled` only
+/// when the agent provided no reject option.
+fn deny_side_branch_permission(req: &PermissionRequest) -> Value {
+    let reject = req
+        .options
+        .iter()
+        .find(|o| o.kind == "reject_once")
+        .or_else(|| req.options.iter().find(|o| o.kind == "reject_always"))
+        .or_else(|| {
+            req.options
+                .iter()
+                .find(|o| o.kind.to_ascii_lowercase().contains("reject"))
+        });
+    match reject {
+        Some(opt) => json!({
+            "outcome": {
+                "outcome": "selected",
+                "optionId": opt.option_id,
+            }
+        }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
 /// Enforces ADR 0007 §2 execution guard on incoming side-branch permission requests:
-/// - Always blocks `polyglot_branch_fanout` (nested depth > 1), `polyglot_send_to_session`
-///   (in read-only mode), and `update_plan` (global plan hijack).
+/// - Always blocks `polyglot_branch_fanout` (nested depth > 1) and `update_plan` / `polyglot_plan`
+///   (global plan hijack).
 /// - In read-only mode (`worktree_path == None` or `bypass_permissions == false`), explicitly
-///   allows safe Polyglot branch MCP tools (`polyglot_branch_return`, `polyglot_branch_peek`)
-///   and read-only tool kinds (`read`, `search`, `fetch`, `think`), while strictly cancelling
-///   mutating or unspecified kinds (`edit`, `delete`, `move`, `execute`, `other`, `""`).
+///   allows safe read-only Polyglot MCP tools (`polyglot_branch_return`, `polyglot_branch_peek`,
+///   `polyglot_list_*`, `polyglot_read_session*`, `polyglot_search_sessions`) and read-only tool
+///   kinds (`read`, `search`, `fetch`, `think`), while rejecting mutating or unspecified kinds
+///   using `reject_once` (falling back to `cancelled` only if no reject option exists).
 /// - In worktree + bypass mode (`read_only == false`), auto-approves using the preferred allow
 ///   option (except forbidden `polyglot_branch_fanout` / `update_plan`).
 pub(crate) fn decide_side_branch_permission(params: Option<Value>, read_only: bool) -> Value {
@@ -3506,21 +3537,39 @@ pub(crate) fn decide_side_branch_permission(params: Option<Value>, read_only: bo
         )
     });
     if is_forbidden_always {
-        return json!({ "outcome": { "outcome": "cancelled" } });
+        return deny_side_branch_permission(&req);
     }
 
     if read_only {
-        let is_forbidden_readonly_mcp = tool_names
-            .iter()
-            .any(|n| matches!(n.as_str(), "polyglot_send_to_session"));
-        if is_forbidden_readonly_mcp {
-            return json!({ "outcome": { "outcome": "cancelled" } });
-        }
-
-        let is_safe_branch_mcp = tool_names.iter().any(|n| {
+        let is_forbidden_readonly_mcp = tool_names.iter().any(|n| {
             matches!(
                 n.as_str(),
-                "polyglot_branch_return" | "polyglot_branch_peek"
+                "polyglot_send_to_session"
+                    | "polyglot_create_session"
+                    | "polyglot_update_session"
+                    | "polyglot_delete_session"
+                    | "polyglot_add_project"
+                    | "polyglot_update_project"
+                    | "polyglot_remove_project"
+                    | "polyglot_create_worktree"
+            )
+        });
+        if is_forbidden_readonly_mcp {
+            return deny_side_branch_permission(&req);
+        }
+
+        let is_safe_readonly_polyglot_mcp = tool_names.iter().any(|n| {
+            matches!(
+                n.as_str(),
+                "polyglot_branch_return"
+                    | "polyglot_branch_peek"
+                    | "polyglot_list_nodes"
+                    | "polyglot_list_projects"
+                    | "polyglot_list_worktrees"
+                    | "polyglot_list_sessions"
+                    | "polyglot_read_session"
+                    | "polyglot_search_sessions"
+                    | "polyglot_read_session_diffs"
             )
         });
 
@@ -3532,8 +3581,8 @@ pub(crate) fn decide_side_branch_permission(params: Option<Value>, read_only: bo
             .trim()
             .to_ascii_lowercase();
         let is_safe_read = matches!(kind.as_str(), "read" | "search" | "fetch" | "think");
-        if !is_safe_read && !is_safe_branch_mcp {
-            return json!({ "outcome": { "outcome": "cancelled" } });
+        if !is_safe_read && !is_safe_readonly_polyglot_mcp {
+            return deny_side_branch_permission(&req);
         }
     }
 

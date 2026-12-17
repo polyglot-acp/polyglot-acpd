@@ -1369,6 +1369,60 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
         decide_side_branch_permission(make_perm("Edit file", "edit_file", "edit"), true);
     assert_eq!(edit_blocked_ro["outcome"]["outcome"], "cancelled");
 
+    // Read-only Polyglot inspection MCP tools (reported as `kind: "execute"` by agy acp
+    // with PascalCase `rawInput.ToolName`) MUST be allowed in read-only side branches!
+    for ro_tool in [
+        "polyglot_list_nodes",
+        "polyglot_list_projects",
+        "polyglot_list_worktrees",
+        "polyglot_list_sessions",
+        "polyglot_read_session",
+        "polyglot_search_sessions",
+        "polyglot_read_session_diffs",
+    ] {
+        let req = Some(json!({
+            "sessionId": "acp-1",
+            "toolCall": {
+                "toolCallId": "tc-ro",
+                "title": format!("MCP Tool {ro_tool}"),
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {
+                    "ServerName": "polyglot_app",
+                    "ToolName": ro_tool,
+                    "Arguments": {}
+                }
+            },
+            "options": [
+                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+            ]
+        }));
+        let res = decide_side_branch_permission(req, true);
+        assert_eq!(res["outcome"]["outcome"], "selected", "{ro_tool}");
+        assert_eq!(res["outcome"]["optionId"], "allow_once", "{ro_tool}");
+    }
+
+    // Mutating tool calls in read-only mode MUST select `reject_once` when available
+    // (never `outcome: "cancelled"`, which aborts the whole turn!).
+    let mutating_with_reject = Some(json!({
+        "sessionId": "acp-1",
+        "toolCall": {
+            "toolCallId": "tc-mut",
+            "title": "MCP Tool polyglot_delete_session",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": { "ToolName": "polyglot_delete_session" }
+        },
+        "options": [
+            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+        ]
+    }));
+    let denied = decide_side_branch_permission(mutating_with_reject, true);
+    assert_eq!(denied["outcome"]["outcome"], "selected");
+    assert_eq!(denied["outcome"]["optionId"], "reject_once");
+
     let directive = build_branch_context_directive(
         "sess-1",
         "br_agy_001",
