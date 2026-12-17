@@ -70,6 +70,8 @@ pub struct BranchLimits {
     pub max_fanout_depth: u64,
     /// Maximum concurrent target branches permitted in a single `session.branch.broadcast` request.
     pub max_fanout_targets: usize,
+    /// Default character threshold below which single-turn replies insert inline onto `main` (`ADR 0007 §3.2`).
+    pub inline_max_chars: usize,
     /// Character ceiling for branch transcripts seeded into Path B ephemeral summarization.
     pub ephemeral_summary_max_transcript_chars: usize,
 }
@@ -79,6 +81,7 @@ impl Default for BranchLimits {
         Self {
             max_fanout_depth: 1,
             max_fanout_targets: 10,
+            inline_max_chars: 2_000,
             ephemeral_summary_max_transcript_chars: 12_000,
         }
     }

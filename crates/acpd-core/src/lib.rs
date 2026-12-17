@@ -7,14 +7,15 @@ pub mod engine;
 pub mod error;
 pub mod hub;
 pub mod providers;
-pub mod reducer;
-pub mod semantic;
+pub mod state;
 pub mod sync;
 pub mod transfer;
 
 // Backward-compatible module paths preserved during the incremental ADR 0003 refactor.
 pub use providers::acp::{client, process, transport, wire as acp};
 pub use providers::manifest as provider;
+pub use state as reducer;
+pub use state::semantic;
 
 /// Supported ACP protocol version pinned by Polyglot.
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
