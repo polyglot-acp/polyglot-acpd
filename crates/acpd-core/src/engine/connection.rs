@@ -330,6 +330,9 @@ impl AcpdEngine {
                     client: client.clone(),
                     init_result,
                     child: connected.child,
+                    fork_sinks: std::sync::Arc::new(std::sync::Mutex::new(
+                        std::collections::HashMap::new(),
+                    )),
                 });
                 prefs = (
                     sess.preferred_model_id.take(),

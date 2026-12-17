@@ -356,6 +356,8 @@ pub enum TranscriptEntry {
         summary_of_branch_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         landed_by: Option<super::BranchLandedBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge_group_id: Option<String>,
     },
     ToolCall {
         id: String,
@@ -510,6 +512,8 @@ pub enum TranscriptDeltaOp {
         detached_entry_ids: Vec<String>,
         #[serde(default)]
         detached_branch_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unlanded_branch_ids: Vec<String>,
     },
     MainlineUndoReset {
         restored_epoch: u64,

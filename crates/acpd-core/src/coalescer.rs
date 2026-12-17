@@ -69,6 +69,7 @@ impl DeltaCoalescer {
             TranscriptDeltaOp::EntryAppend {
                 entry: TranscriptEntry::AssistantMessage { .. } | TranscriptEntry::Thought { .. },
             } | TranscriptDeltaOp::EntryFinalize { .. }
+                | TranscriptDeltaOp::EntryUpdate { .. }
                 | TranscriptDeltaOp::StatusUpdate { .. }
                 | TranscriptDeltaOp::TitleUpdate { .. }
                 | TranscriptDeltaOp::QueueReplace { .. }

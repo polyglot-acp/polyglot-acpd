@@ -368,7 +368,81 @@ fn inbound_golden_fixtures_decode_without_dropping_fields() {
         other => panic!("expected SessionSearch, got {other:?}"),
     }
 
-    // 6. approval.decide.
+    // 6. ADR 0007 v2 wire extensions round-trip decode without dropping fields.
+    let reset_v2: Envelope =
+        serde_json::from_value(cases["session_mainline_reset_include_anchor"].clone())
+            .expect("env");
+    match InboundCommand::parse(&reset_v2.message_type, reset_v2.payload).expect("parse reset v2") {
+        InboundCommand::SessionMainlineReset(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(req.anchor_entry_id, "entry-u2");
+            assert!(req.include_anchor);
+            assert_eq!(req.reason.as_deref(), Some("rewind_user_turn"));
+        }
+        other => panic!("expected SessionMainlineReset, got {other:?}"),
+    }
+
+    let land_v2: Envelope =
+        serde_json::from_value(cases["session_branch_land_v2"].clone()).expect("env");
+    match InboundCommand::parse(&land_v2.message_type, land_v2.payload).expect("parse land v2") {
+        InboundCommand::SessionBranchLand(req) => {
+            assert_eq!(req.branch_id, "br-agy-1");
+            assert_eq!(req.merge_group_id.as_deref(), Some("mg-golden-0001"));
+            assert!(req.skip_summarization);
+        }
+        other => panic!("expected SessionBranchLand, got {other:?}"),
+    }
+
+    let land_batch_v2: Envelope =
+        serde_json::from_value(cases["session_branch_land_batch_v2"].clone()).expect("env");
+    match InboundCommand::parse(&land_batch_v2.message_type, land_batch_v2.payload)
+        .expect("parse land_batch v2")
+    {
+        InboundCommand::SessionBranchLandBatch(req) => {
+            assert_eq!(req.branch_ids, vec!["br-agy-1", "br-deepseek-1"]);
+            assert_eq!(req.merge_group_id.as_deref(), Some("mg-golden-0002"));
+            assert!(!req.skip_summarization);
+        }
+        other => panic!("expected SessionBranchLandBatch, got {other:?}"),
+    }
+
+    let reset_res_v2: acpd_core::hub::SessionMainlineResetResult =
+        serde_json::from_value(cases["session_mainline_reset_result_v2"]["payload"].clone())
+            .expect("decode reset result v2");
+    assert_eq!(reset_res_v2.unlanded_branch_ids, vec!["br-u1-1"]);
+    assert!(!reset_res_v2.no_op);
+
+    let reset_res_noop: acpd_core::hub::SessionMainlineResetResult =
+        serde_json::from_value(cases["session_mainline_reset_result_noop"]["payload"].clone())
+            .expect("decode reset result noop");
+    assert!(reset_res_noop.no_op);
+    assert_eq!(reset_res_noop.mainline_epoch, 0);
+
+    let land_res_v2: acpd_core::hub::SessionBranchLandResult =
+        serde_json::from_value(cases["session_branch_land_result_v2"]["payload"].clone())
+            .expect("decode land result v2");
+    assert_eq!(
+        land_res_v2.merge_group_id.as_deref(),
+        Some("mg-golden-0001")
+    );
+    assert!(land_res_v2.summarized);
+
+    let land_batch_res_v2: acpd_core::hub::SessionBranchLandBatchResult =
+        serde_json::from_value(cases["session_branch_land_batch_result_v2"]["payload"].clone())
+            .expect("decode land_batch result v2");
+    assert_eq!(
+        land_batch_res_v2.merge_group_id.as_deref(),
+        Some("mg-golden-0002")
+    );
+    assert!(land_batch_res_v2.items[0].summarized);
+    assert!(!land_batch_res_v2.items[1].summarized);
+
+    let delta_v2: acpd_core::hub::SessionDelta =
+        serde_json::from_value(cases["session_delta_v2_convergence_and_reset"]["payload"].clone())
+            .expect("decode delta v2");
+    assert_eq!(delta_v2.ops.len(), 3);
+
+    // 7. approval.decide.
     let apr_env: Envelope =
         serde_json::from_value(cases["approval_decide_allow"].clone()).expect("env");
     match InboundCommand::parse(&apr_env.message_type, apr_env.payload).expect("parse approval") {
