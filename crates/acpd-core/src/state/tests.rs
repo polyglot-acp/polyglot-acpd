@@ -842,3 +842,51 @@ fn landed_trace_snapshot_is_self_contained_immutable_and_lands_tool_only_turns()
         other => panic!("expected AssistantMessage, got {other:?}"),
     }
 }
+
+#[test]
+fn latest_branch_turn_helpers_scope_to_current_turn_and_flag_failed_tool_only() {
+    use crate::acp::ToolCallStatus;
+
+    let now = "2026-12-17T12:00:00Z";
+    let mut st = SessionState::new(
+        "s-branch-turn-scope",
+        None,
+        None,
+        "/tmp/demo",
+        "agy",
+        "Branch Turn Scope",
+        now,
+    );
+    let (anchor_id, _) = st.append_broadcast_anchor_prompt("Inspect history", now);
+    st.create_side_branch(
+        "br_scope".to_string(),
+        anchor_id,
+        "agy".to_string(),
+        None,
+        None,
+        now,
+    );
+
+    // Turn 1: produces assistant reply
+    st.apply_branch_message_chunk("br_scope", "agy", "Turn 1 reply", now);
+    assert!(st.has_branch_assistant_reply("br_scope"));
+    assert!(!st.has_branch_failed_tool_call("br_scope"));
+
+    // Turn 2: follow-up prompt where a tool fails and zero prose is emitted
+    let _ = st.apply_branch_user_prompt("br_scope", "Now run shell command".to_string(), now);
+    st.apply_branch_tool_call(
+        "br_scope",
+        "agy",
+        "tc-deny-1",
+        "Get-ChildItem",
+        &Some("execute".to_string()),
+        ToolCallStatus::Failed,
+        &[],
+        &[],
+        &None,
+        &Some(serde_json::json!({ "error": "permission denied" })),
+        now,
+    );
+    assert!(!st.has_branch_assistant_reply("br_scope"));
+    assert!(st.has_branch_failed_tool_call("br_scope"));
+}
