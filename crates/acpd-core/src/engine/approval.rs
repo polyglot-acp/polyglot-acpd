@@ -4,9 +4,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::acp::{
-    encode_grok_ask_user_response, error_codes, normalize_grok_ask_user_question,
-    ElicitationRequest, ElicitationResponse, GrokAskUserQuestionParams, JsonRpcError,
-    PermissionOption, PermissionRequest,
+    error_codes, ElicitationRequest, ElicitationResponse, JsonRpcError, PermissionOption,
+    PermissionRequest,
 };
 use crate::hub::{
     AgentActivityState, ApprovalDecideRequest, ApprovalKind, ApprovalOutcome,
@@ -14,6 +13,10 @@ use crate::hub::{
     SessionStatus, TranscriptDeltaOp,
 };
 use crate::now_rfc3339;
+use crate::providers::grok::{
+    encode_grok_ask_user_response, normalize_grok_ask_user_question, GrokAskUserQuestionParams,
+    ASK_USER_QUESTION_METHOD,
+};
 use crate::transport::RequestResponder;
 
 use super::{new_msg_id, AcpdEngine, ApprovalResponderKind, PendingApprovalEntry};
@@ -274,7 +277,7 @@ impl AcpdEngine {
                 )
                 .await;
             }
-            "_x.ai/ask_user_question" => {
+            ASK_USER_QUESTION_METHOD => {
                 let parsed: GrokAskUserQuestionParams = match req
                     .params
                     .ok_or_else(|| "missing params".to_string())

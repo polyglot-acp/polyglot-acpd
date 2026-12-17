@@ -19,8 +19,8 @@ use crate::acp::{
 use crate::client::AcpClient;
 use crate::config::HostPolicy;
 use crate::hub::{
-    AgentProviderKind, BranchDisposalOutcome, BranchDisposalReason, BranchHandleRecord,
-    BranchHandleStatus, BranchLandedBy, BranchReturnPolicy, BranchTargetSpec, BranchTurnStatus,
+    BranchDisposalOutcome, BranchDisposalReason, BranchHandleRecord, BranchHandleStatus,
+    BranchLandedBy, BranchReturnPolicy, BranchTargetSpec, BranchTurnStatus,
     SessionBranchBroadcastRequest, SessionBranchBroadcastResult, SessionBranchCancelRequest,
     SessionBranchDisposeRequest, SessionBranchDisposedEvent, SessionBranchForkRequest,
     SessionBranchLandBatchItem, SessionBranchLandBatchRequest, SessionBranchLandBatchResult,
@@ -2018,12 +2018,8 @@ impl AcpdEngine {
         // - Strip `polyglot_browser` & `polyglot_computer_use` in read-only branches
         // - Rewrite `polyglot_app` URL to append `/branches/<branchId>`
         // - Filter HTTP/SSE servers by target provider's actual capabilities
-        let allow_http_mcp = init_result.supports_http_mcp()
-            || manifest.capabilities.force_http_mcp
-            || matches!(
-                manifest.provider_kind,
-                AgentProviderKind::Antigravity | AgentProviderKind::Codex
-            );
+        let allow_http_mcp =
+            crate::providers::supports_http_mcp_for_provider(&init_result, &manifest);
         let policy = &self.inner.config.host_policy;
         let filtered_mcp_servers = prepare_side_branch_mcp_servers(
             mcp_servers,
@@ -2651,7 +2647,7 @@ impl AcpdEngine {
             while let Some(event) = events.recv().await {
                 match event {
                     PeerEvent::Notification { method, params } => {
-                        if method != "session/update" {
+                        if !crate::providers::is_session_update_notification(&method) {
                             continue;
                         }
                         let Some(val) = params else { continue };
@@ -2807,7 +2803,7 @@ impl AcpdEngine {
             while let Some(event) = events.recv().await {
                 match event {
                     PeerEvent::Notification { method, params } => {
-                        if method != "session/update" {
+                        if !crate::providers::is_session_update_notification(&method) {
                             continue;
                         }
                         let Some(val) = params else { continue };
@@ -3055,10 +3051,7 @@ impl AcpdEngine {
                         } else {
                             // Never let parallel side branches hijack mainline interactive questions;
                             // increment the branch's silent suppressed-questions counter (ADR 0007 §2.3).
-                            if matches!(
-                                incoming.method.as_str(),
-                                "elicitation/create" | "_x.ai/ask_user_question"
-                            ) {
+                            if crate::providers::is_interactive_question_rpc(&incoming.method) {
                                 let now = now_rfc3339();
                                 let mut map = engine.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
@@ -3470,16 +3463,10 @@ fn extract_permission_tool_names(tool_call: &Value, policy: &HostPolicy) -> Vec<
         }
     }
     if let Some(raw_in) = tool_call.get("rawInput") {
-        if let Some(obj) = raw_in.as_object() {
-            for (k, v) in obj {
-                if matches!(k.to_ascii_lowercase().as_str(), "toolname" | "name") {
-                    if let Some(s) = v.as_str() {
-                        let normalized = normalize_mcp_tool_name(s);
-                        if !normalized.is_empty() {
-                            names.push(normalized);
-                        }
-                    }
-                }
+        for raw_name in crate::providers::extract_raw_input_tool_names(raw_in) {
+            let normalized = normalize_mcp_tool_name(&raw_name);
+            if !normalized.is_empty() {
+                names.push(normalized);
             }
         }
     }

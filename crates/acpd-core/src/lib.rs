@@ -1,20 +1,20 @@
 //! Core protocol types, provider manifests, ACP transport, deterministic reducer,
 //! in-memory sync primitives, and stateless-disk Node/Hub Protocol v1 engine for `polyglot-acpd`.
 
-pub mod acp;
-pub mod client;
 pub mod coalescer;
 pub mod config;
 pub mod engine;
 pub mod error;
 pub mod hub;
-pub mod process;
-pub mod provider;
+pub mod providers;
 pub mod reducer;
 pub mod semantic;
 pub mod sync;
 pub mod transfer;
-pub mod transport;
+
+// Backward-compatible module paths preserved during the incremental ADR 0003 refactor.
+pub use providers::acp::{client, process, transport, wire as acp};
+pub use providers::manifest as provider;
 
 /// Supported ACP protocol version pinned by Polyglot.
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
