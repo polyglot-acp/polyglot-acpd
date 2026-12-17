@@ -4723,3 +4723,372 @@ async fn v2_12_land_batch_parallel_summarization_and_skip_summarization_flag() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn cold_side_branch_followup_tries_native_session_resume_first_and_falls_back_cleanly() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let reject_resume = Arc::new(AtomicBool::new(false));
+    let rpc_log = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seq = Arc::new(AtomicUsize::new(0));
+
+    struct ColdResumeBranchFactory {
+        reject_resume: Arc<AtomicBool>,
+        rpc_log: Arc<Mutex<Vec<(String, String)>>>,
+        seq: Arc<AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for ColdResumeBranchFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _cwd: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let reject_resume = Arc::clone(&self.reject_resume);
+            let rpc_log = Arc::clone(&self.rpc_log);
+            let seq = Arc::clone(&self.seq);
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (server_r, client_w) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let msg: Value = match serde_json::from_str(line.trim()) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        let id = msg.get("id").cloned();
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "sessionCapabilities": { "resume": {}, "close": {} }
+                                        },
+                                        "agentInfo": { "name": "ColdResumeMock", "version": "1.0.0" }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let n = seq.fetch_add(1, Ordering::Relaxed) + 1;
+                                let sid = format!("acp-br-new-{n}");
+                                rpc_log
+                                    .lock()
+                                    .await
+                                    .push(("session/new".to_string(), sid.clone()));
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/resume" => {
+                                let sid = msg["params"]["sessionId"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                rpc_log
+                                    .lock()
+                                    .await
+                                    .push(("session/resume".to_string(), sid.clone()));
+                                if reject_resume.load(Ordering::Relaxed) {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32004, "message": "upstream session expired" }
+                                    });
+                                    let _ =
+                                        server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                                } else {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "sessionId": sid }
+                                    });
+                                    let _ =
+                                        server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                                }
+                            }
+                            "session/prompt" => {
+                                let sid = msg["params"]["sessionId"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                let prompt_text = msg["params"]["prompt"][0]["text"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                rpc_log
+                                    .lock()
+                                    .await
+                                    .push(("session/prompt".to_string(), prompt_text));
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("Reply on {sid}") }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{notif}\n").as_bytes()).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                        let _ = server_w.flush().await;
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let agy_yaml = include_str!("../../../../../spec/providers/antigravity.yaml");
+    let agy_manifest = load_provider_manifest_str(agy_yaml, "antigravity.yaml").unwrap();
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "cold-resume-node".to_string(),
+            node_name: "Cold Resume Node".to_string(),
+            manifests: vec![agy_manifest],
+            coalesce_window_ms: 4,
+            ..EngineConfig::default()
+        },
+        Arc::new(ColdResumeBranchFactory {
+            reject_resume: Arc::clone(&reject_resume),
+            rpc_log: Arc::clone(&rpc_log),
+            seq: Arc::clone(&seq),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "c-cr",
+            "session.create",
+            now_rfc3339(),
+            json!({ "sessionId": "s-cr", "agentId": "agy", "workspacePath": "/tmp/acme/demo-app" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("c-cr")).await;
+
+    // 1. Initial broadcast opens fresh side branch `acp-br-new-1`.
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-cr",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-cr",
+                "prompt": "Explore design options",
+                "returnPolicy": "manual",
+                "targets": [{ "agentProfileId": "agy" }]
+            }),
+        ))
+        .await;
+    let bc_res = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("bc-cr")).await;
+    let branch_id = bc_res.payload["branches"][0]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait deterministically until initial branch turn settles to idle.
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["sessionId"] == "s-cr"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter().any(|o| {
+                    o["op"] == "side_branches_replace"
+                        && o["sideBranches"].as_array().is_some_and(|brs| {
+                            brs.iter()
+                                .any(|b| b["branchId"] == branch_id && b["turnStatus"] == "idle")
+                        })
+                })
+            })
+    })
+    .await;
+
+    // 2. Simulate cold branch (live subprocess handle evicted while canonical `branch_handles` remains).
+    {
+        let mut map = engine.inner.sessions.lock().await;
+        let sess = map.get_mut("s-cr").unwrap();
+        sess.live_branches.remove(&branch_id);
+    }
+
+    // Send follow-up: MUST try native `session/resume` with `acp-br-new-1` and skip handoff replay!
+    engine
+        .handle_envelope(Envelope::new(
+            "send-cr-1",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-cr",
+                "branchId": branch_id,
+                "prompt": "Follow up after hours"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("send-cr-1")
+    })
+    .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["sessionId"] == "s-cr"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter().any(|o| {
+                    o["op"] == "side_branches_replace"
+                        && o["sideBranches"].as_array().is_some_and(|brs| {
+                            brs.iter()
+                                .any(|b| b["branchId"] == branch_id && b["turnStatus"] == "idle")
+                        })
+                })
+            })
+    })
+    .await;
+
+    {
+        let log = rpc_log.lock().await;
+        assert!(
+            log.iter()
+                .any(|(m, v)| m == "session/resume" && v == "acp-br-new-1"),
+            "cold side branch follow-up must attempt native session/resume first: {log:?}"
+        );
+        let resumed_prompt = log
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "session/prompt")
+            .map(|(_, body)| body.as_str())
+            .unwrap();
+        assert_eq!(
+            resumed_prompt, "Follow up after hours",
+            "natively resumed side branch must not duplicate branch_context or handoff_context"
+        );
+    }
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-cr").unwrap();
+        let active_handles: Vec<_> = sess
+            .state
+            .branch_handles
+            .iter()
+            .filter(|h| h.branch_id == branch_id && h.status == BranchHandleStatus::Active)
+            .collect();
+        assert_eq!(
+            active_handles.len(),
+            1,
+            "native resume must reuse the existing active branch handle without duplicating it"
+        );
+        assert_eq!(active_handles[0].acp_session_id, "acp-br-new-1");
+    }
+
+    // 3. Evict live handle again AND simulate upstream session expiry (`session/resume` error):
+    //    runtime must seamlessly fall back to `session/new` (`acp-br-new-2`) + `cold_context`,
+    //    invalidating `acp-br-new-1`!
+    reject_resume.store(true, Ordering::Relaxed);
+    {
+        let mut map = engine.inner.sessions.lock().await;
+        let sess = map.get_mut("s-cr").unwrap();
+        sess.live_branches.remove(&branch_id);
+    }
+    engine
+        .handle_envelope(Envelope::new(
+            "send-cr-2",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-cr",
+                "branchId": branch_id,
+                "prompt": "Recover after upstream eviction"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("send-cr-2")
+    })
+    .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["sessionId"] == "s-cr"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter().any(|o| {
+                    o["op"] == "side_branches_replace"
+                        && o["sideBranches"].as_array().is_some_and(|brs| {
+                            brs.iter()
+                                .any(|b| b["branchId"] == branch_id && b["turnStatus"] == "idle")
+                        })
+                })
+            })
+    })
+    .await;
+
+    {
+        let log = rpc_log.lock().await;
+        assert!(
+            log.iter()
+                .any(|(m, v)| m == "session/new" && v == "acp-br-new-2"),
+            "rejected session/resume must fall back cleanly to session/new: {log:?}"
+        );
+        let fallback_prompt = log
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "session/prompt")
+            .map(|(_, body)| body.as_str())
+            .unwrap();
+        assert!(
+            fallback_prompt.contains("<polyglot_handoff_context>")
+                && fallback_prompt.contains("Recover after upstream eviction"),
+            "fallback session/new must inject cold handoff context: {fallback_prompt}"
+        );
+    }
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-cr").unwrap();
+        let old = sess
+            .state
+            .branch_handles
+            .iter()
+            .find(|h| h.acp_session_id == "acp-br-new-1")
+            .unwrap();
+        assert_eq!(old.status, BranchHandleStatus::Invalidated);
+        let current = sess
+            .state
+            .branch_handles
+            .iter()
+            .find(|h| h.acp_session_id == "acp-br-new-2")
+            .unwrap();
+        assert_eq!(current.status, BranchHandleStatus::Active);
+    }
+
+    engine.shutdown().await;
+}
