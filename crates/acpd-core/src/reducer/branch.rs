@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::acp::{TokenUsage, ToolCallContent, ToolCallLocation, ToolCallStatus};
 use crate::hub::{
@@ -55,6 +56,26 @@ pub enum BranchLandError {
     EmptyBranch(String),
 }
 
+/// Failure modes when resetting canonical `main` back to an anchor entry (ADR 0007 v2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainlineResetError {
+    /// Anchor entry does not exist on active canonical mainline.
+    AnchorNotFound(String),
+    /// `include_anchor == true` targeted the very first active mainline entry, which would empty the session.
+    CannotResetFirstTurn(String),
+}
+
+/// Pre-reset landed state of a surviving branch whose mainline summary entry was detached (`#14`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlandedBranchSnapshot {
+    pub branch_id: String,
+    pub previous_status: SideBranchStatus,
+    pub summary_entry_id: Option<String>,
+    pub landed_by: Option<BranchLandedBy>,
+    pub merge_group_id: Option<String>,
+    pub has_unlanded_updates: bool,
+}
+
 /// Saved pre-reset snapshot allowing lossless `session.mainline.undo_reset` (ADR 0007).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MainlineResetUndoSnapshot {
@@ -62,16 +83,19 @@ pub struct MainlineResetUndoSnapshot {
     pub reset_epoch: u64,
     pub detached_entry_ids: Vec<String>,
     pub detached_branch_previous_statuses: Vec<(String, SideBranchStatus)>,
+    pub unlanded_branches: Vec<UnlandedBranchSnapshot>,
 }
 
-/// Summary returned by [`SessionState::reset_mainline`].
+/// Summary returned by [`SessionState::try_reset_mainline`] / [`SessionState::reset_mainline`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MainlineResetOutcome {
     pub previous_epoch: u64,
     pub mainline_epoch: u64,
     pub detached_entry_ids: Vec<String>,
     pub detached_branch_ids: Vec<String>,
+    pub unlanded_branch_ids: Vec<String>,
     pub invalidated_handle_keys: Vec<String>,
+    pub no_op: bool,
 }
 
 /// Summary returned by [`SessionState::undo_mainline_reset`].
@@ -81,6 +105,15 @@ pub struct MainlineUndoOutcome {
     pub mainline_epoch: u64,
     pub restored_entry_ids: Vec<String>,
     pub restored_branch_ids: Vec<String>,
+}
+
+/// Summarization eligibility stats for a side branch (`#12`, ADR 0007 §3.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchSummarizationStats {
+    pub assistant_turns: usize,
+    pub latest_reply_chars: usize,
+    pub inline_max_chars: usize,
+    pub needs_summarization: bool,
 }
 
 /// Summary returned by [`SessionState::try_land_side_branch`] / [`SessionState::land_side_branch`].
@@ -94,6 +127,7 @@ pub struct BranchLandOutcome {
     /// `switch_adopted`), indicating `mainline_epoch` incremented and hot mainline handles must reset.
     pub mutated_existing_mainline: bool,
     pub mainline_epoch: u64,
+    pub merge_group_id: Option<String>,
     pub agent_profile_id: String,
     pub ops: Vec<TranscriptDeltaOp>,
 }
@@ -114,6 +148,7 @@ pub struct BranchLandBatchOutcome {
     pub items: Vec<BranchLandBatchItemOutcome>,
     pub mutated_existing_mainline: bool,
     pub mainline_epoch: u64,
+    pub merge_group_id: Option<String>,
     pub ops: Vec<TranscriptDeltaOp>,
 }
 
@@ -132,6 +167,24 @@ pub struct BranchPeekData {
     pub mainline_delta: Vec<TranscriptEntry>,
     pub sibling_summaries: Vec<SideBranchSummaryIndex>,
     pub peer_entries: Vec<TranscriptEntry>,
+}
+
+fn mint_merge_group_id() -> String {
+    format!("mg_{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+fn normalize_merge_group_id(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn set_entry_merge_group_id(entry: &mut TranscriptEntry, mg: Option<String>) -> bool {
+    if let TranscriptEntry::AssistantMessage { merge_group_id, .. } = entry {
+        if *merge_group_id != mg {
+            *merge_group_id = mg;
+            return true;
+        }
+    }
+    false
 }
 
 /// Clean boundary-aware truncation for oversized landed branch excerpts.
@@ -262,27 +315,92 @@ impl SessionState {
         }
     }
 
-    /// Resets the canonical mainline back to `anchor_entry_id` (inclusive), cascading
-    /// `detached` tombstones across all subsequent mainline entries and any side branches
-    /// anchored to detached entries, incrementing `mainline_epoch`, and invalidating any
-    /// epoch-scoped `branch_handles` from prior epochs (ADR 0007).
-    pub fn reset_mainline(
+    /// Resets the canonical mainline back to `anchor_entry_id` (`include_anchor = false` keeps the
+    /// anchor and detaches strictly after it; `include_anchor = true` detaches `[anchor_pos..]`
+    /// inclusively while rejecting resetting the very first active mainline entry so a session can
+    /// never become empty).
+    ///
+    /// Also reverts any surviving non-detached side branch whose `summary_entry_id` was detached
+    /// back to `SideBranchStatus::Active` (storing its prior landed metadata in `last_reset_undo`
+    /// for lossless undo), and returns a clean `no_op: true` without mutating epoch/handles/undo
+    /// when nothing would be detached or unlanded (ADR 0007 v2 `#14`, `#15`, `#16`).
+    pub fn try_reset_mainline(
         &mut self,
         anchor_entry_id: &str,
+        include_anchor: bool,
         now: &str,
-    ) -> Option<MainlineResetOutcome> {
-        let anchor_pos = self.entries.iter().position(|e| {
-            entry_id_of(e) == anchor_entry_id
-                && !entry_is_detached(e)
-                && entry_branch_id(e).is_none()
-        })?;
+    ) -> Result<MainlineResetOutcome, MainlineResetError> {
+        let anchor_pos = self
+            .entries
+            .iter()
+            .position(|e| {
+                entry_id_of(e) == anchor_entry_id
+                    && !entry_is_detached(e)
+                    && entry_branch_id(e).is_none()
+            })
+            .ok_or_else(|| MainlineResetError::AnchorNotFound(anchor_entry_id.to_string()))?;
+
+        if include_anchor {
+            let has_prior_active_mainline = self.entries[..anchor_pos]
+                .iter()
+                .any(|e| !entry_is_detached(e) && entry_branch_id(e).is_none());
+            if !has_prior_active_mainline {
+                return Err(MainlineResetError::CannotResetFirstTurn(
+                    anchor_entry_id.to_string(),
+                ));
+            }
+        }
+
+        let detach_start = if include_anchor {
+            anchor_pos
+        } else {
+            anchor_pos + 1
+        };
+
+        // Pre-scan to detect no-op resets cleanly without mutating epoch, handles, or undo snapshot (`#15`).
+        let planned_mainline_ids: HashSet<String> = self.entries[detach_start..]
+            .iter()
+            .filter(|e| !entry_is_detached(e) && entry_branch_id(e).is_none())
+            .map(|e| entry_id_of(e).to_string())
+            .collect();
+        let planned_detached_branches: HashSet<String> = self
+            .side_branches
+            .iter()
+            .filter(|b| {
+                b.status != SideBranchStatus::Detached
+                    && planned_mainline_ids.contains(&b.anchor_entry_id)
+            })
+            .map(|b| b.branch_id.clone())
+            .collect();
+        let has_planned_unlanded = self.side_branches.iter().any(|b| {
+            b.status != SideBranchStatus::Detached
+                && !planned_detached_branches.contains(&b.branch_id)
+                && b.summary_entry_id
+                    .as_deref()
+                    .is_some_and(|sid| planned_mainline_ids.contains(sid))
+        });
+
+        if planned_mainline_ids.is_empty()
+            && planned_detached_branches.is_empty()
+            && !has_planned_unlanded
+        {
+            return Ok(MainlineResetOutcome {
+                previous_epoch: self.mainline_epoch,
+                mainline_epoch: self.mainline_epoch,
+                detached_entry_ids: Vec::new(),
+                detached_branch_ids: Vec::new(),
+                unlanded_branch_ids: Vec::new(),
+                invalidated_handle_keys: Vec::new(),
+                no_op: true,
+            });
+        }
 
         let previous_epoch = self.mainline_epoch;
         let new_epoch = previous_epoch.saturating_add(1);
         let mut detached_entry_ids = Vec::new();
         let mut detached_entry_set = HashSet::new();
 
-        for entry in self.entries.iter_mut().skip(anchor_pos + 1) {
+        for entry in self.entries.iter_mut().skip(detach_start) {
             if !entry_is_detached(entry) && entry_branch_id(entry).is_none() {
                 let eid = entry_id_of(entry).to_string();
                 set_entry_detached(entry, true, Some(new_epoch));
@@ -294,10 +412,14 @@ impl SessionState {
         let mut detached_branch_ids = Vec::new();
         let mut detached_branch_prev = Vec::new();
         let mut detached_branch_set = HashSet::new();
+        let mut unlanded_branch_ids = Vec::new();
+        let mut unlanded_branches = Vec::new();
+
         for branch in &mut self.side_branches {
-            if branch.status != SideBranchStatus::Detached
-                && detached_entry_set.contains(&branch.anchor_entry_id)
-            {
+            if branch.status == SideBranchStatus::Detached {
+                continue;
+            }
+            if detached_entry_set.contains(&branch.anchor_entry_id) {
                 detached_branch_prev.push((branch.branch_id.clone(), branch.status));
                 branch.status = SideBranchStatus::Detached;
                 branch.detached_at_epoch = Some(new_epoch);
@@ -305,6 +427,28 @@ impl SessionState {
                 branch.updated_at = Some(now.to_string());
                 detached_branch_set.insert(branch.branch_id.clone());
                 detached_branch_ids.push(branch.branch_id.clone());
+            } else if branch
+                .summary_entry_id
+                .as_deref()
+                .is_some_and(|sid| detached_entry_set.contains(sid))
+            {
+                // Surviving branch whose mainline summary entry was detached (`#14`): revert to Active
+                // and clear dangling landed pointers, saving prior state for lossless undo.
+                unlanded_branches.push(UnlandedBranchSnapshot {
+                    branch_id: branch.branch_id.clone(),
+                    previous_status: branch.status,
+                    summary_entry_id: branch.summary_entry_id.clone(),
+                    landed_by: branch.landed_by,
+                    merge_group_id: branch.merge_group_id.clone(),
+                    has_unlanded_updates: branch.has_unlanded_updates,
+                });
+                branch.status = SideBranchStatus::Active;
+                branch.summary_entry_id = None;
+                branch.landed_by = None;
+                branch.merge_group_id = None;
+                branch.has_unlanded_updates = false;
+                branch.updated_at = Some(now.to_string());
+                unlanded_branch_ids.push(branch.branch_id.clone());
             }
         }
 
@@ -344,19 +488,32 @@ impl SessionState {
             reset_epoch: new_epoch,
             detached_entry_ids: detached_entry_ids.clone(),
             detached_branch_previous_statuses: detached_branch_prev,
+            unlanded_branches,
         });
         self.refresh_branch_header_fields();
 
-        Some(MainlineResetOutcome {
+        Ok(MainlineResetOutcome {
             previous_epoch,
             mainline_epoch: new_epoch,
             detached_entry_ids,
             detached_branch_ids,
+            unlanded_branch_ids,
             invalidated_handle_keys,
+            no_op: false,
         })
     }
 
-    /// Reverses the most recent `reset_mainline` operation using retained `detached` tombstones.
+    /// Backward-compatible wrapper around [`Self::try_reset_mainline`] with `include_anchor = false`.
+    pub fn reset_mainline(
+        &mut self,
+        anchor_entry_id: &str,
+        now: &str,
+    ) -> Option<MainlineResetOutcome> {
+        self.try_reset_mainline(anchor_entry_id, false, now).ok()
+    }
+
+    /// Reverses the most recent `reset_mainline` operation using retained `detached` tombstones
+    /// and unlanded branch snapshots.
     pub fn undo_mainline_reset(&mut self, now: &str) -> Option<MainlineUndoOutcome> {
         let undo = self.last_reset_undo.take()?;
         let entry_set: HashSet<&str> = undo.detached_entry_ids.iter().map(String::as_str).collect();
@@ -372,6 +529,23 @@ impl SessionState {
                 branch.detached_at_epoch = None;
                 branch.updated_at = Some(now.to_string());
                 restored_branch_ids.push(bid);
+            }
+        }
+        for snap in undo.unlanded_branches {
+            if let Some(branch) = self
+                .side_branches
+                .iter_mut()
+                .find(|b| b.branch_id == snap.branch_id)
+            {
+                branch.status = snap.previous_status;
+                branch.summary_entry_id = snap.summary_entry_id;
+                branch.landed_by = snap.landed_by;
+                branch.merge_group_id = snap.merge_group_id;
+                branch.has_unlanded_updates = snap.has_unlanded_updates;
+                branch.updated_at = Some(now.to_string());
+                if !restored_branch_ids.contains(&snap.branch_id) {
+                    restored_branch_ids.push(snap.branch_id);
+                }
             }
         }
         // Advance epoch forward rather than reusing a previously invalidated epoch so stale
@@ -436,6 +610,7 @@ impl SessionState {
             title,
             worktree_path,
             summary_entry_id: None,
+            merge_group_id: None,
             detached_at_epoch: None,
             pinned: false,
             tags: Vec::new(),
@@ -635,6 +810,19 @@ impl SessionState {
         delta: &str,
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
+        self.apply_branch_message_chunk_with_model(branch_id, agent_id, None, None, delta, now)
+    }
+
+    /// Appends or streams an assistant message text chunk scoped to `branch_id` with optional model attribution.
+    pub fn apply_branch_message_chunk_with_model(
+        &mut self,
+        branch_id: &str,
+        agent_id: &str,
+        model_id: Option<String>,
+        model_label: Option<String>,
+        delta: &str,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
         if delta.is_empty() {
             return Vec::new();
         }
@@ -673,8 +861,8 @@ impl SessionState {
             is_streaming: true,
             message_id: None,
             agent_id: Some(agent_id.to_string()),
-            model_id: None,
-            model_label: None,
+            model_id,
+            model_label,
             turn_usage: None,
             turn_duration_ms: None,
             branch_id: Some(branch_id.to_string()),
@@ -682,6 +870,7 @@ impl SessionState {
             detached_at_epoch: None,
             summary_of_branch_id: None,
             landed_by: None,
+            merge_group_id: None,
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]
@@ -692,6 +881,19 @@ impl SessionState {
         &mut self,
         branch_id: &str,
         agent_id: &str,
+        delta: &str,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        self.apply_branch_thought_chunk_with_model(branch_id, agent_id, None, None, delta, now)
+    }
+
+    /// Appends or streams a thought chunk scoped to `branch_id` with optional model attribution.
+    pub fn apply_branch_thought_chunk_with_model(
+        &mut self,
+        branch_id: &str,
+        agent_id: &str,
+        model_id: Option<String>,
+        model_label: Option<String>,
         delta: &str,
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
@@ -729,8 +931,8 @@ impl SessionState {
             started_at: now.to_string(),
             completed_at: None,
             agent_id: Some(agent_id.to_string()),
-            model_id: None,
-            model_label: None,
+            model_id,
+            model_label,
             branch_id: Some(branch_id.to_string()),
             detached: false,
             detached_at_epoch: None,
@@ -950,6 +1152,154 @@ impl SessionState {
         })
     }
 
+    /// Stamps resolved turn telemetry (`turn_usage`, `turn_duration_ms`, `model_id`, `model_label`)
+    /// onto the latest active `AssistantMessage` in `branch_id` and emits `EntryUpdate` matching
+    /// mainline telemetry parity (`#13`).
+    pub fn stamp_branch_turn_telemetry(
+        &mut self,
+        branch_id: &str,
+        usage: Option<TokenUsage>,
+        turn_duration_ms: Option<u64>,
+        model_id: Option<String>,
+        model_label: Option<String>,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        if usage.is_none()
+            && turn_duration_ms.is_none()
+            && model_id.is_none()
+            && model_label.is_none()
+        {
+            return Vec::new();
+        }
+        let Some(entry) = self.entries.iter_mut().rev().find(|e| {
+            matches!(
+                e,
+                TranscriptEntry::AssistantMessage {
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                } if bid == branch_id
+            )
+        }) else {
+            return Vec::new();
+        };
+
+        let mut changed = false;
+        let entry_id = match entry {
+            TranscriptEntry::AssistantMessage {
+                id,
+                turn_usage,
+                turn_duration_ms: dur,
+                model_id: cur_model_id,
+                model_label: cur_model_label,
+                ..
+            } => {
+                if let Some(u) = usage {
+                    if turn_usage.as_ref() != Some(&u) {
+                        *turn_usage = Some(u);
+                        changed = true;
+                    }
+                }
+                if let Some(d) = turn_duration_ms {
+                    if *dur != Some(d) {
+                        *dur = Some(d);
+                        changed = true;
+                    }
+                }
+                if let Some(mid) = model_id.filter(|s| !s.trim().is_empty()) {
+                    if cur_model_id.as_deref() != Some(mid.as_str()) {
+                        *cur_model_id = Some(mid);
+                        changed = true;
+                    }
+                }
+                if let Some(mlabel) = model_label.filter(|s| !s.trim().is_empty()) {
+                    if cur_model_label.as_deref() != Some(mlabel.as_str()) {
+                        *cur_model_label = Some(mlabel);
+                        changed = true;
+                    }
+                }
+                id.clone()
+            }
+            _ => return Vec::new(),
+        };
+
+        if !changed {
+            return Vec::new();
+        }
+        let updated = entry.clone();
+        self.header.updated_at = Some(now.to_string());
+        vec![TranscriptDeltaOp::EntryUpdate {
+            entry_id,
+            entry: updated,
+        }]
+    }
+
+    /// Computes multi-turn / oversized summarization eligibility stats for `branch_id` (`#12`).
+    pub fn branch_summarization_stats(
+        &self,
+        branch_id: &str,
+        direct_insert_max_chars: Option<usize>,
+    ) -> Option<BranchSummarizationStats> {
+        let inline_max_chars = resolve_direct_insert_max_chars(direct_insert_max_chars);
+        let branch_messages: Vec<&str> = self
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                TranscriptEntry::AssistantMessage {
+                    text,
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                } if bid == branch_id => {
+                    let t = text.trim();
+                    (!t.is_empty()).then_some(t)
+                }
+                _ => None,
+            })
+            .collect();
+        let latest = branch_messages.last().copied()?;
+        let assistant_turns = branch_messages.len();
+        let latest_reply_chars = latest.chars().count();
+        Some(BranchSummarizationStats {
+            assistant_turns,
+            latest_reply_chars,
+            inline_max_chars,
+            needs_summarization: assistant_turns > 1 || latest_reply_chars > inline_max_chars,
+        })
+    }
+
+    fn latest_branch_assistant_metadata(
+        &self,
+        branch_id: &str,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<TokenUsage>,
+        Option<u64>,
+    ) {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                TranscriptEntry::AssistantMessage {
+                    branch_id: Some(bid),
+                    detached: false,
+                    model_id,
+                    model_label,
+                    turn_usage,
+                    turn_duration_ms,
+                    ..
+                } if bid == branch_id => Some((
+                    model_id.clone(),
+                    model_label.clone(),
+                    turn_usage.clone(),
+                    *turn_duration_ms,
+                )),
+                _ => None,
+            })
+            .unwrap_or((None, None, None, None))
+    }
+
     /// Stamps `turn_usage` / `turn_duration_ms` onto the latest active `AssistantMessage` in `branch_id`.
     pub fn apply_branch_turn_usage(
         &mut self,
@@ -1125,7 +1475,7 @@ impl SessionState {
         }
     }
 
-    /// Lands a side branch back onto canonical `main` (`session.branch.land`, ADR 0007 M2/M3).
+    /// Lands a side branch back onto canonical `main` (`session.branch.land`, ADR 0007 M2/M3/v2).
     ///
     /// Returns [`Err(BranchLandError::EmptyBranch)`] when the branch has no non-empty assistant
     /// output and no explicit `summary_text` was supplied.
@@ -1138,6 +1488,7 @@ impl SessionState {
         switch_adopted: bool,
         replace_summary_entry_id: Option<String>,
         landed_by: Option<BranchLandedBy>,
+        merge_group_id: Option<String>,
         now: &str,
     ) -> Result<BranchLandOutcome, BranchLandError> {
         let branch_idx = self
@@ -1152,6 +1503,9 @@ impl SessionState {
         let agent_profile_id = self.side_branches[branch_idx].agent_profile_id.clone();
         let anchor_entry_id = self.side_branches[branch_idx].anchor_entry_id.clone();
         let own_existing_summary_id = self.side_branches[branch_idx].summary_entry_id.clone();
+        let own_existing_mg = self.side_branches[branch_idx].merge_group_id.clone();
+        let (src_model_id, src_model_label, src_usage, src_duration_ms) =
+            self.latest_branch_assistant_metadata(branch_id);
 
         // Collect ALL landed sibling summary entry IDs at the same anchor when switching adopted
         // so that 2+ previously landed siblings leave zero orphaned mainline entries.
@@ -1222,6 +1576,69 @@ impl SessionState {
             }
         }
 
+        // Resolve converged mergeGroupId (`#1`): whenever 2+ sibling branches at the same
+        // anchor_entry_id are landed together, mint or reuse ONE shared merge_group_id and
+        // back-stamp existing landed siblings (emitting EntryUpdate + SideBranchesReplace).
+        let explicit_mg = normalize_merge_group_id(merge_group_id);
+        let resolved_merge_group_id: Option<String> = if switch_adopted {
+            explicit_mg
+        } else {
+            let other_landed_indices: Vec<usize> = self
+                .side_branches
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    if b.branch_id != branch_id
+                        && b.anchor_entry_id == anchor_entry_id
+                        && b.status == SideBranchStatus::Landed
+                    {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !other_landed_indices.is_empty() {
+                let shared_mg = explicit_mg
+                    .or_else(|| {
+                        other_landed_indices
+                            .iter()
+                            .find_map(|&i| self.side_branches[i].merge_group_id.clone())
+                    })
+                    .or(own_existing_mg)
+                    .unwrap_or_else(mint_merge_group_id);
+                let mut sibling_summary_ids_to_stamp = Vec::new();
+                for &sidx in &other_landed_indices {
+                    if self.side_branches[sidx].merge_group_id.as_deref()
+                        != Some(shared_mg.as_str())
+                    {
+                        self.side_branches[sidx].merge_group_id = Some(shared_mg.clone());
+                        self.side_branches[sidx].updated_at = Some(now.to_string());
+                    }
+                    if let Some(sid) = self.side_branches[sidx].summary_entry_id.clone() {
+                        sibling_summary_ids_to_stamp.push(sid);
+                    }
+                }
+                for sid in sibling_summary_ids_to_stamp {
+                    if let Some(entry) = self
+                        .entries
+                        .iter_mut()
+                        .find(|e| entry_id_of(e) == sid && !entry_is_detached(e))
+                    {
+                        if set_entry_merge_group_id(entry, Some(shared_mg.clone())) {
+                            ops.push(TranscriptDeltaOp::EntryUpdate {
+                                entry_id: sid,
+                                entry: entry.clone(),
+                            });
+                        }
+                    }
+                }
+                Some(shared_mg)
+            } else {
+                explicit_mg
+            }
+        };
+
         let (summary_entry_id, summary_entry, replaced_existing, primary_op) =
             if let Some(eidx) = existing_entry_idx {
                 let eid = entry_id_of(&self.entries[eidx]).to_string();
@@ -1232,15 +1649,20 @@ impl SessionState {
                     is_streaming: false,
                     message_id: None,
                     agent_id: Some(agent_profile_id.clone()),
-                    model_id: None,
-                    model_label: None,
-                    turn_usage: None,
-                    turn_duration_ms: None,
+                    model_id: src_model_id,
+                    model_label: src_model_label,
+                    turn_usage: if direct_inserted { src_usage } else { None },
+                    turn_duration_ms: if direct_inserted {
+                        src_duration_ms
+                    } else {
+                        None
+                    },
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(branch_id.to_string()),
                     landed_by,
+                    merge_group_id: resolved_merge_group_id.clone(),
                 };
                 self.entries[eidx] = updated.clone();
                 (
@@ -1261,15 +1683,20 @@ impl SessionState {
                     is_streaming: false,
                     message_id: None,
                     agent_id: Some(agent_profile_id.clone()),
-                    model_id: None,
-                    model_label: None,
-                    turn_usage: None,
-                    turn_duration_ms: None,
+                    model_id: src_model_id,
+                    model_label: src_model_label,
+                    turn_usage: if direct_inserted { src_usage } else { None },
+                    turn_duration_ms: if direct_inserted {
+                        src_duration_ms
+                    } else {
+                        None
+                    },
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(branch_id.to_string()),
                     landed_by,
+                    merge_group_id: resolved_merge_group_id.clone(),
                 };
                 self.entries.push(created.clone());
                 (
@@ -1290,6 +1717,7 @@ impl SessionState {
                     sibling.status = SideBranchStatus::Active;
                     sibling.summary_entry_id = None;
                     sibling.landed_by = None;
+                    sibling.merge_group_id = None;
                     sibling.updated_at = Some(now.to_string());
                 }
             }
@@ -1299,6 +1727,7 @@ impl SessionState {
             branch.status = SideBranchStatus::Landed;
             branch.summary_entry_id = Some(summary_entry_id.clone());
             branch.landed_by = landed_by;
+            branch.merge_group_id = resolved_merge_group_id.clone();
             branch.has_unlanded_updates = false;
             branch.updated_at = Some(now.to_string());
         }
@@ -1331,6 +1760,7 @@ impl SessionState {
             replaced_existing,
             mutated_existing_mainline,
             mainline_epoch: current_epoch,
+            merge_group_id: resolved_merge_group_id,
             agent_profile_id,
             ops,
         })
@@ -1353,6 +1783,7 @@ impl SessionState {
             switch_adopted,
             replace_summary_entry_id,
             None,
+            None,
             now,
         )
         .ok()
@@ -1364,7 +1795,9 @@ impl SessionState {
     /// Pre-validates all requested branches before mutating state so partial failures cannot
     /// leave half-landed state. When `switch_adopted == true`, detaches ALL previously landed
     /// siblings at any touched anchor that are NOT part of `branch_ids` and increments
-    /// `mainline_epoch` once.
+    /// `mainline_epoch` once. Whenever 2+ sibling branches share an `anchor_entry_id`, mints or
+    /// reuses ONE shared `merge_group_id` across all landed siblings and their mainline entries.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_land_side_branches_batch(
         &mut self,
         branch_ids: &[String],
@@ -1372,6 +1805,7 @@ impl SessionState {
         direct_insert_max_chars: Option<usize>,
         switch_adopted: bool,
         landed_by: Option<BranchLandedBy>,
+        merge_group_id: Option<String>,
         now: &str,
     ) -> Result<BranchLandBatchOutcome, BranchLandError> {
         let mut ordered_ids: Vec<String> = Vec::new();
@@ -1389,10 +1823,16 @@ impl SessionState {
         // Pre-validate every requested branch before mutating anything.
         struct PreparedItem {
             branch_id: String,
+            anchor_entry_id: String,
             agent_profile_id: String,
             own_existing_summary_id: Option<String>,
+            own_existing_mg: Option<String>,
             landed_text: String,
             direct_inserted: bool,
+            model_id: Option<String>,
+            model_label: Option<String>,
+            turn_usage: Option<TokenUsage>,
+            turn_duration_ms: Option<u64>,
         }
         let mut prepared = Vec::with_capacity(ordered_ids.len());
         let mut touched_anchors = HashSet::new();
@@ -1407,13 +1847,21 @@ impl SessionState {
             let explicit = summary_texts.get(bid).cloned();
             let (landed_text, direct_inserted) =
                 self.resolve_landed_text(bid, explicit, direct_insert_max_chars)?;
+            let (model_id, model_label, turn_usage, turn_duration_ms) =
+                self.latest_branch_assistant_metadata(bid);
             touched_anchors.insert(branch.anchor_entry_id.clone());
             prepared.push(PreparedItem {
                 branch_id: bid.clone(),
+                anchor_entry_id: branch.anchor_entry_id.clone(),
                 agent_profile_id: branch.agent_profile_id.clone(),
                 own_existing_summary_id: branch.summary_entry_id.clone(),
+                own_existing_mg: branch.merge_group_id.clone(),
                 landed_text,
                 direct_inserted,
+                model_id,
+                model_label,
+                turn_usage,
+                turn_duration_ms,
             });
         }
 
@@ -1477,13 +1925,101 @@ impl SessionState {
                     sibling.status = SideBranchStatus::Active;
                     sibling.summary_entry_id = None;
                     sibling.landed_by = None;
+                    sibling.merge_group_id = None;
                     sibling.updated_at = Some(now.to_string());
                 }
             }
         }
 
+        // Resolve per-anchor converged mergeGroupId (`#1`).
+        let explicit_mg = normalize_merge_group_id(merge_group_id);
+        let single_anchor = touched_anchors.len() == 1;
+        let mut anchor_merge_groups: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for anchor in &touched_anchors {
+            let batch_count = prepared
+                .iter()
+                .filter(|it| it.anchor_entry_id == *anchor)
+                .count();
+            let existing_sibling_indices: Vec<usize> = if switch_adopted {
+                Vec::new()
+            } else {
+                self.side_branches
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| {
+                        if !selected_set.contains(b.branch_id.as_str())
+                            && b.anchor_entry_id == *anchor
+                            && b.status == SideBranchStatus::Landed
+                        {
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let total_landed = batch_count + existing_sibling_indices.len();
+            if total_landed >= 2 || (single_anchor && explicit_mg.is_some()) {
+                let shared_mg = (if single_anchor {
+                    explicit_mg.clone()
+                } else {
+                    None
+                })
+                .or_else(|| {
+                    existing_sibling_indices
+                        .iter()
+                        .find_map(|&i| self.side_branches[i].merge_group_id.clone())
+                })
+                .or_else(|| {
+                    prepared
+                        .iter()
+                        .filter(|it| it.anchor_entry_id == *anchor)
+                        .find_map(|it| it.own_existing_mg.clone())
+                })
+                .unwrap_or_else(mint_merge_group_id);
+
+                let mut sibling_summary_ids_to_stamp = Vec::new();
+                for &sidx in &existing_sibling_indices {
+                    if self.side_branches[sidx].merge_group_id.as_deref()
+                        != Some(shared_mg.as_str())
+                    {
+                        self.side_branches[sidx].merge_group_id = Some(shared_mg.clone());
+                        self.side_branches[sidx].updated_at = Some(now.to_string());
+                    }
+                    if let Some(sid) = self.side_branches[sidx].summary_entry_id.clone() {
+                        sibling_summary_ids_to_stamp.push(sid);
+                    }
+                }
+                for sid in sibling_summary_ids_to_stamp {
+                    if let Some(entry) = self
+                        .entries
+                        .iter_mut()
+                        .find(|e| entry_id_of(e) == sid && !entry_is_detached(e))
+                    {
+                        if set_entry_merge_group_id(entry, Some(shared_mg.clone())) {
+                            ops.push(TranscriptDeltaOp::EntryUpdate {
+                                entry_id: sid,
+                                entry: entry.clone(),
+                            });
+                        }
+                    }
+                }
+                anchor_merge_groups.insert(anchor.clone(), Some(shared_mg));
+            } else {
+                anchor_merge_groups.insert(anchor.clone(), None);
+            }
+        }
+
+        let mut primary_merge_group_id: Option<String> = None;
         let mut items = Vec::with_capacity(prepared.len());
         for item in prepared {
+            let item_mg = anchor_merge_groups
+                .get(&item.anchor_entry_id)
+                .cloned()
+                .flatten();
+            if primary_merge_group_id.is_none() && item_mg.is_some() {
+                primary_merge_group_id = item_mg.clone();
+            }
             let existing_idx = item.own_existing_summary_id.as_deref().and_then(|eid| {
                 self.entries
                     .iter()
@@ -1498,15 +2034,24 @@ impl SessionState {
                     is_streaming: false,
                     message_id: None,
                     agent_id: Some(item.agent_profile_id.clone()),
-                    model_id: None,
-                    model_label: None,
-                    turn_usage: None,
-                    turn_duration_ms: None,
+                    model_id: item.model_id,
+                    model_label: item.model_label,
+                    turn_usage: if item.direct_inserted {
+                        item.turn_usage
+                    } else {
+                        None
+                    },
+                    turn_duration_ms: if item.direct_inserted {
+                        item.turn_duration_ms
+                    } else {
+                        None
+                    },
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(item.branch_id.clone()),
                     landed_by,
+                    merge_group_id: item_mg.clone(),
                 };
                 self.entries[eidx] = updated.clone();
                 ops.push(TranscriptDeltaOp::EntryUpdate {
@@ -1523,15 +2068,24 @@ impl SessionState {
                     is_streaming: false,
                     message_id: None,
                     agent_id: Some(item.agent_profile_id.clone()),
-                    model_id: None,
-                    model_label: None,
-                    turn_usage: None,
-                    turn_duration_ms: None,
+                    model_id: item.model_id,
+                    model_label: item.model_label,
+                    turn_usage: if item.direct_inserted {
+                        item.turn_usage
+                    } else {
+                        None
+                    },
+                    turn_duration_ms: if item.direct_inserted {
+                        item.turn_duration_ms
+                    } else {
+                        None
+                    },
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(item.branch_id.clone()),
                     landed_by,
+                    merge_group_id: item_mg.clone(),
                 };
                 self.entries.push(created.clone());
                 ops.push(TranscriptDeltaOp::EntryAppend { entry: created });
@@ -1546,6 +2100,7 @@ impl SessionState {
                 branch.status = SideBranchStatus::Landed;
                 branch.summary_entry_id = Some(summary_entry_id.clone());
                 branch.landed_by = landed_by;
+                branch.merge_group_id = item_mg;
                 branch.has_unlanded_updates = false;
                 branch.updated_at = Some(now.to_string());
             }
@@ -1583,6 +2138,7 @@ impl SessionState {
             items,
             mutated_existing_mainline,
             mainline_epoch: current_epoch,
+            merge_group_id: primary_merge_group_id,
             ops,
         })
     }

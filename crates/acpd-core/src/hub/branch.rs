@@ -68,6 +68,8 @@ pub struct SideBranchRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_at_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
@@ -141,6 +143,8 @@ pub enum BranchDisposalOutcome {
 pub struct SessionMainlineResetRequest {
     pub session_id: String,
     pub anchor_entry_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_anchor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -157,8 +161,12 @@ pub struct SessionMainlineResetResult {
     pub detached_entry_ids: Vec<String>,
     #[serde(default)]
     pub detached_branch_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlanded_branch_ids: Vec<String>,
     #[serde(default)]
     pub invalidated_handle_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_op: bool,
 }
 
 /// `session.mainline.undo_reset` request payload (ADR 0007).
@@ -326,6 +334,10 @@ pub struct SessionBranchLandRequest {
     pub replace_summary_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_by: Option<BranchLandedBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_summarization: bool,
 }
 
 /// `session.branch.land.result` response payload (ADR 0007 M2/M3).
@@ -343,6 +355,10 @@ pub struct SessionBranchLandResult {
     pub replaced_existing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mainline_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub summarized: bool,
 }
 
 /// `session.branch.land_batch` multi-branch atomic land request payload (ADR 0007).
@@ -361,6 +377,10 @@ pub struct SessionBranchLandBatchRequest {
     pub dispose_upstream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_by: Option<BranchLandedBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_summarization: bool,
 }
 
 /// Per-branch outcome inside `session.branch.land_batch.result`.
@@ -375,6 +395,8 @@ pub struct SessionBranchLandBatchItem {
     pub disposal_deferred: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub replaced_existing: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub summarized: bool,
 }
 
 /// `session.branch.land_batch.result` response payload (ADR 0007).
@@ -383,6 +405,8 @@ pub struct SessionBranchLandBatchItem {
 pub struct SessionBranchLandBatchResult {
     pub session_id: String,
     pub mainline_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_group_id: Option<String>,
     pub items: Vec<SessionBranchLandBatchItem>,
 }
 

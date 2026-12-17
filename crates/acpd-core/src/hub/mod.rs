@@ -160,6 +160,7 @@ mod tests {
                         detached_at_epoch: None,
                         summary_of_branch_id: None,
                         landed_by: None,
+                        merge_group_id: None,
                     },
                 },
                 TranscriptDeltaOp::TextAppend {

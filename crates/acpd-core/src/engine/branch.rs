@@ -2,8 +2,10 @@
 //! branch cancellation, autonomous MCP scoping, deferred disposal, and pull-on-demand peek
 //! (ADR 0007).
 
-use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -11,8 +13,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::acp::{
-    parse_session_update, ContentBlock, ParsedSessionUpdate, PermissionRequest,
-    SessionUpdateNotification, ToolCallStatus,
+    parse_session_update, ConfigOption, ContentBlock, ParsedSessionUpdate, PermissionRequest,
+    SessionNewResult, SessionUpdateNotification, ToolCallStatus,
 };
 use crate::client::AcpClient;
 use crate::hub::{
@@ -25,30 +27,48 @@ use crate::hub::{
     SessionBranchPeekResult, SessionBranchPruneRequest, SessionBranchRestoreRequest,
     SessionBranchSendRequest, SessionBranchUpdateRequest, SessionMainlineResetRequest,
     SessionMainlineResetResult, SessionMainlineUndoResetRequest, SessionStatus, SideBranchRecord,
-    SideBranchStatus, TranscriptDeltaOp,
+    SideBranchStatus, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
-use crate::reducer::{entry_branch_id, entry_id_of, entry_is_detached, BranchLandError};
+use crate::reducer::{
+    entry_branch_id, entry_id_of, entry_is_detached, BranchLandError, MainlineResetError,
+};
 use crate::transport::PeerEvent;
 
 use super::prompt::build_blocks_from_attachments;
 use super::session::{build_handoff_summary, build_handoff_summary_for_branch};
-use super::{AcpdEngine, LiveAgentHandle};
+use super::{AcpdEngine, BranchRuntimeMeta, ForkTextSinks, LiveAgentHandle, ManagedSession};
 
 /// Maximum fan-out depth allowed by ADR 0007 (`main` -> depth 1 side branch only).
 const MAX_FANOUT_DEPTH: u64 = 1;
 
-/// Maximum concurrent side-branch targets per broadcast/fan-out (ADR 0007 §4).
-const MAX_FANOUT_TARGETS: usize = 4;
+/// Maximum concurrent side-branch targets per broadcast/fan-out (ADR 0007 v2 `#3`).
+const MAX_FANOUT_TARGETS: usize = 10;
+
+/// Natural-voice summarization instruction for Path A (`session/fork`) branch landings (`#12`).
+const FORK_SUMMARY_PROMPT: &str = "Summarize your exploration and final conclusion from this side branch in 1–2 concise, natural sentences in your own voice (matching the language of our conversation) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.";
+
+/// Maximum characters of side-branch transcript seeded into Path B ephemeral summarization.
+const EPHEMERAL_SUMMARY_MAX_TRANSCRIPT_CHARS: usize = 12_000;
 
 impl AcpdEngine {
+    #[cfg(test)]
+    pub(crate) fn set_summary_timeouts_for_test(&self, fork_ms: u64, ephemeral_ms: u64) {
+        self.inner
+            .summary_fork_timeout_ms
+            .store(fork_ms, Ordering::Relaxed);
+        self.inner
+            .summary_ephemeral_timeout_ms
+            .store(ephemeral_ms, Ordering::Relaxed);
+    }
+
     pub(super) async fn handle_session_mainline_reset(
         &self,
         corr_id: String,
         req: SessionMainlineResetRequest,
     ) {
         let now = now_rfc3339();
-        let (result, old_live, old_branch_lives) = {
+        let (result, old_live, old_branch_lives, was_no_op) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -58,96 +78,141 @@ impl AcpdEngine {
                 );
                 return;
             };
-            let Some(mut outcome) = sess.state.reset_mainline(&req.anchor_entry_id, &now) else {
-                self.emit_error(
-                    corr_id,
-                    "not_found",
-                    format!(
-                        "mainline anchor entry \"{}\" not found in session \"{}\"",
-                        req.anchor_entry_id, req.session_id
-                    ),
-                );
-                return;
+            let mut outcome = match sess.state.try_reset_mainline(
+                &req.anchor_entry_id,
+                req.include_anchor,
+                &now,
+            ) {
+                Ok(ok) => ok,
+                Err(MainlineResetError::AnchorNotFound(_)) => {
+                    self.emit_error(
+                        corr_id,
+                        "not_found",
+                        format!(
+                            "mainline anchor entry \"{}\" not found in session \"{}\"",
+                            req.anchor_entry_id, req.session_id
+                        ),
+                    );
+                    return;
+                }
+                Err(MainlineResetError::CannotResetFirstTurn(_)) => {
+                    self.emit_error(
+                        corr_id,
+                        "cannot_reset_first_turn",
+                        format!(
+                            "cannot reset first active turn \"{}\" with includeAnchor=true; a session cannot become empty",
+                            req.anchor_entry_id
+                        ),
+                    );
+                    return;
+                }
             };
 
-            // Invalidate all provider affinities from prior epochs so rolled-back turns can
-            // never leak back via stale upstream session/resume handles (ADR 0007).
-            for (agent_id, aff) in &mut sess.provider_affinities {
-                if !aff.invalidated && aff.mainline_epoch < outcome.mainline_epoch {
-                    aff.invalidated = true;
-                    outcome
-                        .invalidated_handle_keys
-                        .push(format!("main:{agent_id}:{}", aff.mainline_epoch));
+            if outcome.no_op {
+                (
+                    SessionMainlineResetResult {
+                        session_id: req.session_id.clone(),
+                        anchor_entry_id: req.anchor_entry_id,
+                        previous_epoch: outcome.previous_epoch,
+                        mainline_epoch: outcome.mainline_epoch,
+                        detached_entry_ids: Vec::new(),
+                        detached_branch_ids: Vec::new(),
+                        unlanded_branch_ids: Vec::new(),
+                        invalidated_handle_keys: Vec::new(),
+                        no_op: true,
+                    },
+                    None,
+                    Vec::new(),
+                    true,
+                )
+            } else {
+                // Invalidate all provider affinities from prior epochs so rolled-back turns can
+                // never leak back via stale upstream session/resume handles (ADR 0007).
+                for (agent_id, aff) in &mut sess.provider_affinities {
+                    if !aff.invalidated && aff.mainline_epoch < outcome.mainline_epoch {
+                        aff.invalidated = true;
+                        outcome
+                            .invalidated_handle_keys
+                            .push(format!("main:{agent_id}:{}", aff.mainline_epoch));
+                    }
                 }
-            }
-            // Disconnect any active live upstream session and any detached branch handles.
-            let old_live = sess.live.take();
-            sess.live_synced_up_to_entry_id = None;
-            sess.unseen_mainline_entry_ids.clear();
-            let detached_set: HashSet<&str> = outcome
-                .detached_branch_ids
-                .iter()
-                .map(String::as_str)
-                .collect();
-            let mut old_branch_lives = Vec::new();
-            let keys_to_remove: Vec<String> = sess
-                .live_branches
-                .keys()
-                .filter(|k| detached_set.contains(k.as_str()))
-                .cloned()
-                .collect();
-            for k in keys_to_remove {
-                sess.active_branch_turns.remove(&k);
-                sess.pending_branch_disposals.remove(&k);
-                sess.cancelled_branches.insert(k.clone());
-                if let Some(h) = sess.live_branches.remove(&k) {
-                    old_branch_lives.push(h);
+                // Disconnect any active live upstream session and any detached branch handles.
+                let old_live = sess.live.take();
+                sess.live_synced_up_to_entry_id = None;
+                sess.unseen_mainline_entry_ids.clear();
+                let detached_set: HashSet<&str> = outcome
+                    .detached_branch_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut old_branch_lives = Vec::new();
+                let keys_to_remove: Vec<String> = sess
+                    .live_branches
+                    .keys()
+                    .filter(|k| detached_set.contains(k.as_str()))
+                    .cloned()
+                    .collect();
+                for k in keys_to_remove {
+                    sess.active_branch_turns.remove(&k);
+                    sess.pending_branch_disposals.remove(&k);
+                    sess.cancelled_branches.insert(k.clone());
+                    if let Some(h) = sess.live_branches.remove(&k) {
+                        old_branch_lives.push(h);
+                    }
                 }
+                sess.state.acp_session_id = None;
+                sess.state.header.is_connected = false;
+                sess.pending_handoff_context = None;
+
+                let ops = vec![
+                    TranscriptDeltaOp::MainlineReset {
+                        anchor_entry_id: req.anchor_entry_id.clone(),
+                        previous_epoch: outcome.previous_epoch,
+                        mainline_epoch: outcome.mainline_epoch,
+                        detached_entry_ids: outcome.detached_entry_ids.clone(),
+                        detached_branch_ids: outcome.detached_branch_ids.clone(),
+                        unlanded_branch_ids: outcome.unlanded_branch_ids.clone(),
+                    },
+                    TranscriptDeltaOp::SideBranchesReplace {
+                        side_branches: sess.state.side_branches.clone(),
+                    },
+                    TranscriptDeltaOp::BranchHandlesReplace {
+                        branch_handles: sess.state.branch_handles.clone(),
+                    },
+                    sess.affinities_replace_op(),
+                ];
+                self.push_ops_and_maybe_flush(sess, ops);
+
+                (
+                    SessionMainlineResetResult {
+                        session_id: req.session_id.clone(),
+                        anchor_entry_id: req.anchor_entry_id,
+                        previous_epoch: outcome.previous_epoch,
+                        mainline_epoch: outcome.mainline_epoch,
+                        detached_entry_ids: outcome.detached_entry_ids,
+                        detached_branch_ids: outcome.detached_branch_ids,
+                        unlanded_branch_ids: outcome.unlanded_branch_ids,
+                        invalidated_handle_keys: outcome.invalidated_handle_keys,
+                        no_op: false,
+                    },
+                    old_live,
+                    old_branch_lives,
+                    false,
+                )
             }
-            sess.state.acp_session_id = None;
-            sess.state.header.is_connected = false;
-            sess.pending_handoff_context = None;
-
-            let ops = vec![
-                TranscriptDeltaOp::MainlineReset {
-                    anchor_entry_id: req.anchor_entry_id.clone(),
-                    previous_epoch: outcome.previous_epoch,
-                    mainline_epoch: outcome.mainline_epoch,
-                    detached_entry_ids: outcome.detached_entry_ids.clone(),
-                    detached_branch_ids: outcome.detached_branch_ids.clone(),
-                },
-                TranscriptDeltaOp::SideBranchesReplace {
-                    side_branches: sess.state.side_branches.clone(),
-                },
-                TranscriptDeltaOp::BranchHandlesReplace {
-                    branch_handles: sess.state.branch_handles.clone(),
-                },
-                sess.affinities_replace_op(),
-            ];
-            self.push_ops_and_maybe_flush(sess, ops);
-
-            (
-                SessionMainlineResetResult {
-                    session_id: req.session_id.clone(),
-                    anchor_entry_id: req.anchor_entry_id,
-                    previous_epoch: outcome.previous_epoch,
-                    mainline_epoch: outcome.mainline_epoch,
-                    detached_entry_ids: outcome.detached_entry_ids,
-                    detached_branch_ids: outcome.detached_branch_ids,
-                    invalidated_handle_keys: outcome.invalidated_handle_keys,
-                },
-                old_live,
-                old_branch_lives,
-            )
         };
 
-        close_live_handle(old_live).await;
-        for live in old_branch_lives {
-            close_live_handle(Some(live)).await;
+        if !was_no_op {
+            close_live_handle(old_live).await;
+            for live in old_branch_lives {
+                close_live_handle(Some(live)).await;
+            }
         }
 
         self.emit_typed("session.mainline.reset.result", Some(corr_id), &result);
-        self.emit(self.build_incremental_inventory_envelope().await);
+        if !was_no_op {
+            self.emit(self.build_incremental_inventory_envelope().await);
+        }
     }
 
     pub(super) async fn handle_session_mainline_undo_reset(
@@ -427,6 +492,10 @@ impl AcpdEngine {
                 record.turn_status = Some(BranchTurnStatus::Running);
                 sess.active_branch_turns.insert(branch_id.clone());
                 sess.cancelled_branches.remove(&branch_id);
+                if !target.config_overrides.is_empty() {
+                    let meta = sess.branch_runtime.entry(branch_id.clone()).or_default();
+                    meta.config_overrides = target.config_overrides.clone();
+                }
                 created_branches.push(record);
             }
 
@@ -469,6 +538,11 @@ impl AcpdEngine {
         self.emit_typed("session.branch.broadcast.result", Some(corr_id), &result);
         self.emit(self.build_incremental_inventory_envelope().await);
 
+        // Pre-mint one shared `mergeGroupId` for multi-target `auto_land` broadcasts so all
+        // parallel replies converge onto a single Lane 0 merge node on `main` (`#1`).
+        let broadcast_merge_group_id = (auto_land && req.targets.len() >= 2)
+            .then(|| format!("mg_{}", &Uuid::new_v4().simple().to_string()[..12]));
+
         // Spawn one isolated concurrent execution task per target branch.
         for (branch, target) in created_branches.into_iter().zip(req.targets) {
             let engine = self.clone();
@@ -490,6 +564,7 @@ impl AcpdEngine {
             let sys_prompt = base_system_prompt.clone();
             let env = base_env_overrides.clone();
             let direct_insert_max_chars = req.direct_insert_max_chars;
+            let auto_land_merge_group_id = broadcast_merge_group_id.clone();
 
             tokio::spawn(async move {
                 engine
@@ -506,6 +581,7 @@ impl AcpdEngine {
                         env_overrides: env,
                         return_policy,
                         auto_land,
+                        auto_land_merge_group_id,
                         direct_insert_max_chars,
                     })
                     .await;
@@ -634,7 +710,12 @@ impl AcpdEngine {
         self.emit(self.build_incremental_inventory_envelope().await);
     }
 
-    /// Lands a side branch back onto canonical `main` (`session.branch.land`, ADR 0007 M2/M3).
+    /// Lands a side branch back onto canonical `main` (`session.branch.land`, ADR 0007 M2/M3/v2).
+    ///
+    /// When `summary_text` is omitted, `!skip_summarization`, and the branch has `assistant_turns > 1`
+    /// or latest reply length `> inline_max_chars`, runs ADR 0007 §3.4 natural summarization (Path A
+    /// native `session/fork` with immediate close+delete, or Path B ephemeral `session/new` fallback,
+    /// degrading cleanly to folded verbatim on error/timeout).
     ///
     /// When invoked mid-turn (e.g. autonomous `polyglot_branch_return` MCP tool call), terminal
     /// upstream disposal is cleanly deferred until the active turn completes so the calling
@@ -644,6 +725,74 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionBranchLandRequest,
     ) {
+        let has_explicit_summary = req
+            .summary_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        // Pre-validate and snapshot summarization context before dropping the session lock.
+        let summary_ctx = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let Some(branch) =
+                sess.state.side_branches.iter().find(|b| {
+                    b.branch_id == req.branch_id && b.status != SideBranchStatus::Detached
+                })
+            else {
+                self.emit_error(
+                    corr_id,
+                    "not_found",
+                    format!(
+                        "active side branch \"{}\" not found in session \"{}\"",
+                        req.branch_id, req.session_id
+                    ),
+                );
+                return;
+            };
+            if !has_explicit_summary {
+                let Some(stats) = sess
+                    .state
+                    .branch_summarization_stats(&req.branch_id, req.direct_insert_max_chars)
+                else {
+                    self.emit_error(
+                        corr_id,
+                        "empty_branch",
+                        format!(
+                            "side branch \"{}\" has no assistant reply to land; supply summaryText explicitly",
+                            req.branch_id
+                        ),
+                    );
+                    return;
+                };
+                if stats.needs_summarization && !req.skip_summarization {
+                    Some(build_branch_summary_context(sess, branch))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let generated_summary = if let Some(ctx) = summary_ctx {
+            self.summarize_branch(ctx).await
+        } else {
+            None
+        };
+        let summarized = generated_summary.is_some();
+        let effective_summary_text = if has_explicit_summary {
+            req.summary_text
+        } else {
+            generated_summary
+        };
+
         let now = now_rfc3339();
         let landed_by = req.landed_by.or(Some(BranchLandedBy::User));
         let (outcome, old_live, disposal_deferred) = {
@@ -658,11 +807,12 @@ impl AcpdEngine {
             };
             let mut landed = match sess.state.try_land_side_branch(
                 &req.branch_id,
-                req.summary_text,
+                effective_summary_text,
                 req.direct_insert_max_chars,
                 req.switch_adopted,
                 req.replace_summary_entry_id,
                 landed_by,
+                req.merge_group_id,
                 &now,
             ) {
                 Ok(ok) => ok,
@@ -758,6 +908,8 @@ impl AcpdEngine {
             disposal_deferred,
             replaced_existing: outcome.replaced_existing,
             mainline_epoch: Some(outcome.mainline_epoch),
+            merge_group_id: outcome.merge_group_id,
+            summarized,
         };
         self.emit_typed("session.branch.land.result", Some(corr_id), &res);
         self.emit(self.build_incremental_inventory_envelope().await);
@@ -778,6 +930,95 @@ impl AcpdEngine {
             );
             return;
         }
+
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for bid in &req.branch_ids {
+            let trimmed = bid.trim();
+            if !trimmed.is_empty() && seen_ids.insert(trimmed.to_string()) {
+                ordered_ids.push(trimmed.to_string());
+            }
+        }
+        if ordered_ids.is_empty() {
+            self.emit_error(
+                corr_id,
+                "invalid_payload",
+                "session.branch.land_batch requires at least one non-empty branchId".to_string(),
+            );
+            return;
+        }
+
+        // Pre-validate all target branches and gather any summarization contexts before locking for commit.
+        let to_summarize: Vec<(String, BranchSummaryContext)> = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            let mut contexts = Vec::new();
+            for bid in &ordered_ids {
+                let Some(branch) = sess
+                    .state
+                    .side_branches
+                    .iter()
+                    .find(|b| b.branch_id == *bid && b.status != SideBranchStatus::Detached)
+                else {
+                    self.emit_error(
+                        corr_id,
+                        "not_found",
+                        format!(
+                            "active side branch \"{bid}\" not found in session \"{}\"",
+                            req.session_id
+                        ),
+                    );
+                    return;
+                };
+                let has_explicit = req
+                    .summary_texts
+                    .get(bid)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_explicit {
+                    let Some(stats) = sess
+                        .state
+                        .branch_summarization_stats(bid, req.direct_insert_max_chars)
+                    else {
+                        self.emit_error(
+                            corr_id,
+                            "empty_branch",
+                            format!(
+                                "side branch \"{bid}\" has no assistant reply to land; supply summaryTexts explicitly"
+                            ),
+                        );
+                        return;
+                    };
+                    if stats.needs_summarization && !req.skip_summarization {
+                        contexts.push((bid.clone(), build_branch_summary_context(sess, branch)));
+                    }
+                }
+            }
+            contexts
+        };
+
+        let mut effective_summary_texts = req.summary_texts.clone();
+        let mut summarized_branch_ids: HashSet<String> = HashSet::new();
+        if !to_summarize.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (bid, ctx) in to_summarize {
+                let engine = self.clone();
+                join_set.spawn(async move { (bid, engine.summarize_branch(ctx).await) });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((bid, Some(summary))) = joined {
+                    effective_summary_texts.insert(bid.clone(), summary);
+                    summarized_branch_ids.insert(bid);
+                }
+            }
+        }
+
         let now = now_rfc3339();
         let landed_by = req.landed_by.or(Some(BranchLandedBy::User));
         let (outcome, old_live, deferred_set) = {
@@ -792,10 +1033,11 @@ impl AcpdEngine {
             };
             let mut landed = match sess.state.try_land_side_branches_batch(
                 &req.branch_ids,
-                &req.summary_texts,
+                &effective_summary_texts,
                 req.direct_insert_max_chars,
                 req.switch_adopted,
                 landed_by,
+                req.merge_group_id,
                 &now,
             ) {
                 Ok(ok) => ok,
@@ -887,6 +1129,7 @@ impl AcpdEngine {
                         ev.closed_upstream || ev.delete_outcome == BranchDisposalOutcome::Deleted;
                 }
             }
+            let item_summarized = summarized_branch_ids.contains(&item.branch_id);
             result_items.push(SessionBranchLandBatchItem {
                 branch_id: item.branch_id,
                 summary_entry_id: item.summary_entry_id,
@@ -894,12 +1137,14 @@ impl AcpdEngine {
                 disposed_upstream,
                 disposal_deferred: is_deferred,
                 replaced_existing: item.replaced_existing,
+                summarized: item_summarized,
             });
         }
 
         let res = SessionBranchLandBatchResult {
             session_id: req.session_id,
             mainline_epoch: outcome.mainline_epoch,
+            merge_group_id: outcome.merge_group_id,
             items: result_items,
         };
         self.emit_typed("session.branch.land_batch.result", Some(corr_id), &res);
@@ -1087,6 +1332,7 @@ impl AcpdEngine {
             mcp_servers,
             system_prompt,
             env_overrides,
+            saved_config_overrides,
         ) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
@@ -1153,12 +1399,21 @@ impl AcpdEngine {
             };
             sess.active_branch_turns.insert(req.branch_id.clone());
             sess.cancelled_branches.remove(&req.branch_id);
+            if let Some(meta) = sess.branch_runtime.get_mut(&req.branch_id) {
+                meta.last_turn_usage = None;
+            }
             ops.extend(sess.state.set_branch_turn_status(
                 &req.branch_id,
                 BranchTurnStatus::Running,
                 &now,
             ));
             self.push_ops_and_maybe_flush(sess, ops);
+
+            let saved_config_overrides = sess
+                .branch_runtime
+                .get(&req.branch_id)
+                .map(|m| m.config_overrides.clone())
+                .unwrap_or_default();
 
             let live_pair = sess.live_branches.get(&req.branch_id).and_then(|live| {
                 if live.client.peer().is_closed() {
@@ -1240,6 +1495,7 @@ impl AcpdEngine {
                 mcp,
                 sys_prompt,
                 env,
+                saved_config_overrides,
             )
         };
 
@@ -1268,7 +1524,13 @@ impl AcpdEngine {
                 let blocks = vec![ContentBlock::Text {
                     text: effective_prompt,
                 }];
-                let prompt_err = client.prompt(&acp_sid, blocks).await.err();
+                let turn_start = Instant::now();
+                let prompt_res = client.prompt(&acp_sid, blocks).await;
+                let duration_ms = turn_start.elapsed().as_millis() as u64;
+                let prompt_usage = prompt_res.as_ref().ok().and_then(|r| r.usage.clone());
+                let prompt_err = prompt_res.err();
+                // Allow the branch event pump one turn to drain buffered session/update chunks.
+                tokio::task::yield_now().await;
                 let now_done = now_rfc3339();
                 let (should_append_err, pending_disposal) = {
                     let mut map = engine.inner.sessions.lock().await;
@@ -1292,6 +1554,26 @@ impl AcpdEngine {
                             &now_done,
                             tool_status,
                         );
+                        let (buffered_usage, model_id, model_label) = sess
+                            .branch_runtime
+                            .get_mut(&branch_id)
+                            .map(|m| {
+                                (
+                                    m.last_turn_usage.take(),
+                                    m.model_id.clone(),
+                                    m.model_label.clone(),
+                                )
+                            })
+                            .unwrap_or((None, None, None));
+                        let final_usage = prompt_usage.or(buffered_usage);
+                        ops.extend(sess.state.stamp_branch_turn_telemetry(
+                            &branch_id,
+                            final_usage,
+                            Some(duration_ms),
+                            model_id,
+                            model_label,
+                            &now_done,
+                        ));
                         let next_turn_status = if should_err {
                             BranchTurnStatus::Error
                         } else {
@@ -1349,7 +1631,7 @@ impl AcpdEngine {
                     title: branch.title.clone(),
                     worktree_path: branch.worktree_path.clone(),
                     bypass_permissions: bypass,
-                    config_overrides: BTreeMap::new(),
+                    config_overrides: saved_config_overrides,
                 };
                 engine
                     .run_side_branch_turn(SideBranchRunParams {
@@ -1367,6 +1649,7 @@ impl AcpdEngine {
                         env_overrides,
                         return_policy,
                         auto_land: false,
+                        auto_land_merge_group_id: None,
                         direct_insert_max_chars: None,
                     })
                     .await;
@@ -1623,6 +1906,7 @@ impl AcpdEngine {
             env_overrides,
             return_policy,
             auto_land,
+            auto_land_merge_group_id,
             direct_insert_max_chars,
         } = params;
 
@@ -1661,11 +1945,13 @@ impl AcpdEngine {
         };
 
         let client = AcpClient::new(connected.peer);
+        let fork_sinks: ForkTextSinks = Arc::new(std::sync::Mutex::new(HashMap::new()));
         self.spawn_branch_event_pump(
             session_id.clone(),
             branch_id.clone(),
             agent_id.clone(),
             read_only,
+            Arc::clone(&fork_sinks),
             connected.events,
         );
 
@@ -1726,8 +2012,13 @@ impl AcpdEngine {
         let filtered_mcp_servers =
             prepare_side_branch_mcp_servers(mcp_servers, &branch_id, read_only, allow_http_mcp);
 
+        let directive_policy = if auto_land {
+            BranchReturnPolicy::Direct
+        } else {
+            return_policy
+        };
         let branch_directive =
-            build_branch_context_directive(&session_id, &branch_id, return_policy, read_only);
+            build_branch_context_directive(&session_id, &branch_id, directive_policy, read_only);
         let supports_system_prompt = init_result.has_session_capability("systemPrompt");
         let effective_system_prompt = if supports_system_prompt {
             Some(merge_branch_system_prompt(system_prompt, &branch_directive))
@@ -1785,10 +2076,71 @@ impl AcpdEngine {
         };
 
         let acp_sid = new_res.session_id.clone();
+        let mut branch_config_options = new_res.config_options.clone();
+        let (mut resolved_model_id, mut resolved_model_label) =
+            extract_model_from_session_new(&new_res);
 
-        // Apply per-target `configOverrides` (e.g. `model`, `thought_level`) cleanly before prompting.
+        // Apply per-target `configOverrides` (e.g. `model`, `thought_level`) cleanly before prompting,
+        // capturing returned configOptions to resolve exact model telemetry (`#13`).
         for (config_id, value) in &target.config_overrides {
-            let _ = client.set_config_option(&acp_sid, config_id, value).await;
+            match client.set_config_option(&acp_sid, config_id, value).await {
+                Ok(res) if !res.config_options.is_empty() => {
+                    branch_config_options = res.config_options;
+                    let (mid, mlabel) = extract_model_from_config_options(&branch_config_options);
+                    if mid.is_some() {
+                        resolved_model_id = mid;
+                    }
+                    if mlabel.is_some() {
+                        resolved_model_label = mlabel;
+                    }
+                }
+                Err(err) if err.is_method_not_found() && config_id == "model" => {
+                    let _ = client.set_model(&acp_sid, value).await;
+                }
+                Err(err) if err.is_method_not_found() && config_id == "mode" => {
+                    let _ = client.set_mode(&acp_sid, value).await;
+                }
+                _ => {}
+            }
+        }
+
+        // Resolve human-readable model label from explicit configOverrides["model"], branch
+        // configOptions, or cached AgentDescriptor (`#13`).
+        let cached_agent_options = {
+            let agents = self.inner.agents.lock().await;
+            agents
+                .iter()
+                .find(|a| a.id == agent_id)
+                .map(|a| a.config_options.clone())
+                .unwrap_or_default()
+        };
+        if let Some(override_model) = target
+            .config_overrides
+            .get("model")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if resolved_model_id.as_deref() != Some(override_model) {
+                resolved_model_id = Some(override_model.to_string());
+                resolved_model_label =
+                    lookup_model_label_in_options(&branch_config_options, override_model)
+                        .or_else(|| {
+                            lookup_model_label_in_options(&cached_agent_options, override_model)
+                        })
+                        .or_else(|| Some(override_model.to_string()));
+            } else if resolved_model_label.is_none() {
+                resolved_model_label =
+                    lookup_model_label_in_options(&branch_config_options, override_model)
+                        .or_else(|| {
+                            lookup_model_label_in_options(&cached_agent_options, override_model)
+                        })
+                        .or_else(|| Some(override_model.to_string()));
+            }
+        } else if resolved_model_id.is_none() && resolved_model_label.is_none() {
+            let (cached_mid, cached_label) =
+                extract_model_from_config_options(&cached_agent_options);
+            resolved_model_id = cached_mid;
+            resolved_model_label = cached_label;
         }
 
         // Register the isolated live branch handle + BranchHandleRecord; abort cleanly if the
@@ -1810,6 +2162,16 @@ impl AcpdEngine {
                             client: client.clone(),
                             init_result,
                             child: connected.child.take(),
+                            fork_sinks: Arc::clone(&fork_sinks),
+                        },
+                    );
+                    sess.branch_runtime.insert(
+                        branch_id.clone(),
+                        BranchRuntimeMeta {
+                            config_overrides: target.config_overrides.clone(),
+                            model_id: resolved_model_id.clone(),
+                            model_label: resolved_model_label.clone(),
+                            last_turn_usage: None,
                         },
                     );
                     sess.state.branch_handles.push(BranchHandleRecord {
@@ -1873,9 +2235,15 @@ impl AcpdEngine {
             }
         }
 
-        let prompt_err = client.prompt(&acp_sid, prompt_blocks).await.err();
+        let turn_start = Instant::now();
+        let prompt_res = client.prompt(&acp_sid, prompt_blocks).await;
+        let duration_ms = turn_start.elapsed().as_millis() as u64;
+        let prompt_usage = prompt_res.as_ref().ok().and_then(|r| r.usage.clone());
+        let prompt_err = prompt_res.err();
+        // Give the branch event pump a chance to flush any buffered session/update frames.
+        tokio::task::yield_now().await;
 
-        // Settle open streaming entries, update turn_status, and check cancelled / pending disposal.
+        // Settle open streaming entries, stamp telemetry parity, update turn_status, and check cancelled / pending disposal.
         let now = now_rfc3339();
         let (should_append_err, should_auto_land, pending_disposal) = {
             let mut map = self.inner.sessions.lock().await;
@@ -1898,6 +2266,30 @@ impl AcpdEngine {
                 let mut ops =
                     sess.state
                         .finalize_branch_open_entries(&branch_id, &now, tool_status);
+                let (buffered_usage, latest_model_id, latest_model_label) = sess
+                    .branch_runtime
+                    .get_mut(&branch_id)
+                    .map(|m| {
+                        (
+                            m.last_turn_usage.take(),
+                            m.model_id.clone(),
+                            m.model_label.clone(),
+                        )
+                    })
+                    .unwrap_or((
+                        None,
+                        resolved_model_id.clone(),
+                        resolved_model_label.clone(),
+                    ));
+                let final_usage = prompt_usage.or(buffered_usage);
+                ops.extend(sess.state.stamp_branch_turn_telemetry(
+                    &branch_id,
+                    final_usage,
+                    Some(duration_ms),
+                    latest_model_id,
+                    latest_model_label,
+                    &now,
+                ));
                 let next_turn_status = if should_err {
                     BranchTurnStatus::Error
                 } else {
@@ -1949,6 +2341,7 @@ impl AcpdEngine {
                         false,
                         None,
                         Some(BranchLandedBy::Auto),
+                        auto_land_merge_group_id,
                         &now_land,
                     ) {
                         if matches!(
@@ -2049,12 +2442,333 @@ impl AcpdEngine {
         }
     }
 
+    /// Generates a concise 1–2 sentence natural summary for multi-turn or oversized side-branch
+    /// landing (ADR 0007 §3.4, `#12`).
+    ///
+    /// - Path A: Native `session/fork` on the branch's live ACP connection (reusing KV cache),
+    ///   immediately closing + deleting the temporary forked session so the parent branch stays
+    ///   completely unpolluted.
+    /// - Path B: Ephemeral `session/new` seeded with the branch's turns + summarization prompt,
+    ///   cleanly closed/killed after collecting output.
+    /// - Degrades gracefully to `None` (folded verbatim) on any error, timeout, or empty output.
+    async fn summarize_branch(&self, ctx: BranchSummaryContext) -> Option<String> {
+        if let Some(fork_target) = ctx.live_fork_target {
+            match self.summarize_via_native_fork(fork_target, &ctx.cwd).await {
+                ForkSummaryOutcome::Summary(text) => return Some(text),
+                ForkSummaryOutcome::TimedOut => return None,
+                ForkSummaryOutcome::FallbackToEphemeral => {}
+            }
+        }
+        self.summarize_via_ephemeral_session(
+            &ctx.agent_profile_id,
+            &ctx.cwd,
+            &ctx.env_overrides,
+            &ctx.config_overrides,
+            &ctx.branch_turns_text,
+        )
+        .await
+    }
+
+    async fn summarize_via_native_fork(
+        &self,
+        target: LiveForkTarget,
+        cwd: &str,
+    ) -> ForkSummaryOutcome {
+        let fork_timeout = Duration::from_millis(
+            self.inner
+                .summary_fork_timeout_ms
+                .load(Ordering::Relaxed)
+                .max(50),
+        );
+        let deadline = Instant::now() + fork_timeout;
+        let LiveForkTarget {
+            client,
+            acp_sid,
+            supports_close,
+            supports_delete,
+            fork_sinks,
+        } = target;
+
+        let fork_res = match tokio::time::timeout(
+            fork_timeout,
+            client.fork_session(&acp_sid, cwd, Vec::new()),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                warn!("branch native session/fork summarization failed to fork: {err}");
+                return ForkSummaryOutcome::FallbackToEphemeral;
+            }
+            Err(_) => {
+                warn!("branch native session/fork timed out during fork_session");
+                return ForkSummaryOutcome::TimedOut;
+            }
+        };
+
+        let forked_sid = fork_res.session_id.trim().to_string();
+        if forked_sid.is_empty() {
+            return ForkSummaryOutcome::FallbackToEphemeral;
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        if let Ok(mut sinks) = fork_sinks.lock() {
+            sinks.insert(forked_sid.clone(), tx);
+        }
+
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(10));
+        let prompt_outcome = tokio::time::timeout(
+            remaining,
+            client.prompt(
+                &forked_sid,
+                vec![ContentBlock::Text {
+                    text: FORK_SUMMARY_PROMPT.to_string(),
+                }],
+            ),
+        )
+        .await;
+
+        let mut collected = String::new();
+        let result = match prompt_outcome {
+            Ok(Ok(_)) => {
+                tokio::task::yield_now().await;
+                while let Ok(chunk) = rx.try_recv() {
+                    collected.push_str(&chunk);
+                }
+                if collected.trim().is_empty() {
+                    if let Ok(Some(chunk)) =
+                        tokio::time::timeout(Duration::from_millis(120), rx.recv()).await
+                    {
+                        collected.push_str(&chunk);
+                        while let Ok(more) = rx.try_recv() {
+                            collected.push_str(&more);
+                        }
+                    }
+                }
+                let trimmed = collected.trim().to_string();
+                if trimmed.is_empty() {
+                    ForkSummaryOutcome::FallbackToEphemeral
+                } else {
+                    ForkSummaryOutcome::Summary(trimmed)
+                }
+            }
+            Ok(Err(err)) => {
+                warn!("branch native fork summarization prompt failed: {err}");
+                ForkSummaryOutcome::FallbackToEphemeral
+            }
+            Err(_) => {
+                warn!("branch native fork summarization timed out");
+                let _ = client.cancel(&forked_sid).await;
+                ForkSummaryOutcome::TimedOut
+            }
+        };
+
+        // Immediately close + delete the temporary forked session so the original branch stays
+        // completely unpolluted (`#12`).
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.dispose_session(&forked_sid, supports_close, supports_delete),
+        )
+        .await;
+        if let Ok(mut sinks) = fork_sinks.lock() {
+            sinks.remove(&forked_sid);
+        }
+
+        result
+    }
+
+    async fn summarize_via_ephemeral_session(
+        &self,
+        agent_profile_id: &str,
+        cwd: &str,
+        env_overrides: &BTreeMap<String, String>,
+        config_overrides: &BTreeMap<String, String>,
+        branch_turns_text: &str,
+    ) -> Option<String> {
+        if branch_turns_text.trim().is_empty() {
+            return None;
+        }
+        let manifest = self.find_manifest(agent_profile_id).await?;
+        let ephemeral_timeout = Duration::from_millis(
+            self.inner
+                .summary_ephemeral_timeout_ms
+                .load(Ordering::Relaxed)
+                .max(50),
+        );
+        let deadline = Instant::now() + ephemeral_timeout;
+
+        let mut connected = match tokio::time::timeout(
+            ephemeral_timeout,
+            self.inner
+                .transport_factory
+                .connect(&manifest, cwd, env_overrides),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                warn!("ephemeral summarization connect failed for \"{agent_profile_id}\": {err}");
+                return None;
+            }
+            Err(_) => {
+                warn!("ephemeral summarization connect timed out for \"{agent_profile_id}\"");
+                return None;
+            }
+        };
+
+        let client = AcpClient::new(connected.peer);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let mut events = connected.events;
+        let pump_handle = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                match event {
+                    PeerEvent::Notification { method, params } => {
+                        if method != "session/update" {
+                            continue;
+                        }
+                        let Some(val) = params else { continue };
+                        let Ok(notif) = serde_json::from_value::<SessionUpdateNotification>(val)
+                        else {
+                            continue;
+                        };
+                        if let ParsedSessionUpdate::AgentMessageChunk { text, .. } =
+                            parse_session_update(&notif.update)
+                        {
+                            let _ = tx.send(text);
+                        }
+                    }
+                    PeerEvent::IncomingRequest(incoming) => {
+                        let reply = if incoming.method == "session/request_permission" {
+                            json!({ "outcome": { "outcome": "cancelled" } })
+                        } else {
+                            json!({ "action": "cancel" })
+                        };
+                        let _ = incoming.responder.reply_result(reply).await;
+                    }
+                    PeerEvent::Closed => break,
+                    PeerEvent::WireLog(_) | PeerEvent::ProtocolError(_) => {}
+                }
+            }
+        });
+
+        let client_meta = if manifest.capabilities.client_initialize_meta.is_null() {
+            None
+        } else {
+            Some(manifest.capabilities.client_initialize_meta.clone())
+        };
+        let mut ephemeral_sid: Option<String> = None;
+        let mut supports_close = false;
+        let mut supports_delete = false;
+
+        let summary_result: Option<String> = 'run: {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break 'run None;
+            }
+            let init_res = match tokio::time::timeout(
+                rem,
+                client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
+            )
+            .await
+            {
+                Ok(Ok(res)) => res,
+                _ => break 'run None,
+            };
+            supports_close = init_res.supports_close_session();
+            supports_delete = init_res.supports_delete_session();
+
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break 'run None;
+            }
+            let new_res =
+                match tokio::time::timeout(rem, client.new_session(cwd, Vec::new(), None)).await {
+                    Ok(Ok(res)) if !res.session_id.trim().is_empty() => res,
+                    _ => break 'run None,
+                };
+            let sid = new_res.session_id.clone();
+            ephemeral_sid = Some(sid.clone());
+
+            if let Some(model_val) = config_overrides.get("model") {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    let _ = tokio::time::timeout(
+                        rem.min(Duration::from_secs(3)),
+                        client.set_config_option(&sid, "model", model_val),
+                    )
+                    .await;
+                }
+            }
+
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break 'run None;
+            }
+            let prompt_text = build_ephemeral_summary_prompt(branch_turns_text);
+            match tokio::time::timeout(
+                rem,
+                client.prompt(&sid, vec![ContentBlock::Text { text: prompt_text }]),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    tokio::task::yield_now().await;
+                    let mut collected = String::new();
+                    while let Ok(chunk) = rx.try_recv() {
+                        collected.push_str(&chunk);
+                    }
+                    if collected.trim().is_empty() {
+                        if let Ok(Some(chunk)) =
+                            tokio::time::timeout(Duration::from_millis(120), rx.recv()).await
+                        {
+                            collected.push_str(&chunk);
+                            while let Ok(more) = rx.try_recv() {
+                                collected.push_str(&more);
+                            }
+                        }
+                    }
+                    let trimmed = collected.trim().to_string();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "ephemeral summarization prompt failed for \"{agent_profile_id}\": {err}"
+                    );
+                    None
+                }
+                Err(_) => {
+                    warn!("ephemeral summarization prompt timed out for \"{agent_profile_id}\"");
+                    let _ = client.cancel(&sid).await;
+                    None
+                }
+            }
+        };
+
+        if let Some(sid) = ephemeral_sid.as_deref() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                client.dispose_session(sid, supports_close, supports_delete),
+            )
+            .await;
+        }
+        client.close().await;
+        if let Some(mut child) = connected.child.take() {
+            child.kill_tree().await;
+        }
+        pump_handle.abort();
+
+        summary_result
+    }
+
     fn spawn_branch_event_pump(
         &self,
         session_id: String,
         branch_id: String,
         agent_id: String,
         read_only: bool,
+        fork_sinks: ForkTextSinks,
         mut events: mpsc::Receiver<PeerEvent>,
     ) {
         let engine = self.clone();
@@ -2071,13 +2785,37 @@ impl AcpdEngine {
                             continue;
                         };
                         let parsed = parse_session_update(&notif.update);
+
+                        // Isolate temporary `session/fork` summarization traffic so the parent
+                        // side branch transcript is never polluted (`#12`).
+                        let fork_sink = fork_sinks
+                            .lock()
+                            .ok()
+                            .and_then(|sinks| sinks.get(&notif.session_id).cloned());
+                        if let Some(sink) = fork_sink {
+                            if let ParsedSessionUpdate::AgentMessageChunk { text, .. } = parsed {
+                                let _ = sink.send(text);
+                            }
+                            continue;
+                        }
+
                         let now = now_rfc3339();
                         match parsed {
                             ParsedSessionUpdate::AgentMessageChunk { text, .. } => {
                                 let mut map = engine.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
-                                    let ops = sess.state.apply_branch_message_chunk(
-                                        &branch_id, &agent_id, &text, &now,
+                                    let (model_id, model_label) = sess
+                                        .branch_runtime
+                                        .get(&branch_id)
+                                        .map(|m| (m.model_id.clone(), m.model_label.clone()))
+                                        .unwrap_or((None, None));
+                                    let ops = sess.state.apply_branch_message_chunk_with_model(
+                                        &branch_id,
+                                        &agent_id,
+                                        model_id,
+                                        model_label,
+                                        &text,
+                                        &now,
                                     );
                                     if !ops.is_empty() {
                                         engine.push_ops_and_maybe_flush(sess, ops);
@@ -2087,8 +2825,18 @@ impl AcpdEngine {
                             ParsedSessionUpdate::AgentThoughtChunk { text, .. } => {
                                 let mut map = engine.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
-                                    let ops = sess.state.apply_branch_thought_chunk(
-                                        &branch_id, &agent_id, &text, &now,
+                                    let (model_id, model_label) = sess
+                                        .branch_runtime
+                                        .get(&branch_id)
+                                        .map(|m| (m.model_id.clone(), m.model_label.clone()))
+                                        .unwrap_or((None, None));
+                                    let ops = sess.state.apply_branch_thought_chunk_with_model(
+                                        &branch_id,
+                                        &agent_id,
+                                        model_id,
+                                        model_label,
+                                        &text,
+                                        &now,
                                     );
                                     if !ops.is_empty() {
                                         engine.push_ops_and_maybe_flush(sess, ops);
@@ -2163,12 +2911,54 @@ impl AcpdEngine {
                                     }
                                 }
                             }
+                            ParsedSessionUpdate::ConfigOptionUpdate { config_options } => {
+                                let (mid, mlabel) =
+                                    extract_model_from_config_options(&config_options);
+                                if mid.is_some() || mlabel.is_some() {
+                                    let mut map = engine.inner.sessions.lock().await;
+                                    if let Some(sess) = map.get_mut(&session_id) {
+                                        let meta = sess
+                                            .branch_runtime
+                                            .entry(branch_id.clone())
+                                            .or_default();
+                                        if mid.is_some() {
+                                            meta.model_id = mid;
+                                        }
+                                        if mlabel.is_some() {
+                                            meta.model_label = mlabel;
+                                        }
+                                    }
+                                }
+                            }
+                            ParsedSessionUpdate::SessionInfoUpdate { .. } => {
+                                let (mid, mlabel) =
+                                    extract_model_from_session_info_update(&notif.update);
+                                if mid.is_some() || mlabel.is_some() {
+                                    let mut map = engine.inner.sessions.lock().await;
+                                    if let Some(sess) = map.get_mut(&session_id) {
+                                        let meta = sess
+                                            .branch_runtime
+                                            .entry(branch_id.clone())
+                                            .or_default();
+                                        if mid.is_some() {
+                                            meta.model_id = mid;
+                                        }
+                                        if mlabel.is_some() {
+                                            meta.model_label = mlabel;
+                                        }
+                                    }
+                                }
+                            }
                             ParsedSessionUpdate::UsageUpdate {
                                 turn_usage: Some(u),
                                 ..
                             } => {
                                 let mut map = engine.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
+                                    sess.branch_runtime
+                                        .entry(branch_id.clone())
+                                        .or_default()
+                                        .last_turn_usage = Some(u.clone());
                                     let ops = sess.state.apply_branch_turn_usage(
                                         &branch_id,
                                         Some(u),
@@ -2186,6 +2976,12 @@ impl AcpdEngine {
                                 if usage.is_some() || elapsed_ms.is_some() {
                                     let mut map = engine.inner.sessions.lock().await;
                                     if let Some(sess) = map.get_mut(&session_id) {
+                                        if let Some(u) = usage.clone() {
+                                            sess.branch_runtime
+                                                .entry(branch_id.clone())
+                                                .or_default()
+                                                .last_turn_usage = Some(u);
+                                        }
                                         let ops = sess.state.apply_branch_turn_usage(
                                             &branch_id, usage, elapsed_ms, &now,
                                         );
@@ -2201,7 +2997,24 @@ impl AcpdEngine {
                         }
                     }
                     PeerEvent::IncomingRequest(incoming) => {
-                        if incoming.method == "session/request_permission" {
+                        let is_fork_session_req = incoming
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("sessionId").and_then(Value::as_str))
+                            .is_some_and(|sid| {
+                                fork_sinks
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|sinks| sinks.contains_key(sid))
+                            });
+                        if is_fork_session_req {
+                            let reply = if incoming.method == "session/request_permission" {
+                                json!({ "outcome": { "outcome": "cancelled" } })
+                            } else {
+                                json!({ "action": "cancel" })
+                            };
+                            let _ = incoming.responder.reply_result(reply).await;
+                        } else if incoming.method == "session/request_permission" {
                             let decision =
                                 decide_side_branch_permission(incoming.params, read_only);
                             let _ = incoming.responder.reply_result(decision).await;
@@ -2246,6 +3059,222 @@ async fn close_live_handle(handle: Option<LiveAgentHandle>) {
     }
 }
 
+struct LiveForkTarget {
+    client: AcpClient,
+    acp_sid: String,
+    supports_close: bool,
+    supports_delete: bool,
+    fork_sinks: ForkTextSinks,
+}
+
+struct BranchSummaryContext {
+    agent_profile_id: String,
+    cwd: String,
+    env_overrides: BTreeMap<String, String>,
+    config_overrides: BTreeMap<String, String>,
+    live_fork_target: Option<LiveForkTarget>,
+    branch_turns_text: String,
+}
+
+enum ForkSummaryOutcome {
+    Summary(String),
+    TimedOut,
+    FallbackToEphemeral,
+}
+
+fn build_branch_summary_context(
+    sess: &ManagedSession,
+    branch: &SideBranchRecord,
+) -> BranchSummaryContext {
+    let branch_id = &branch.branch_id;
+    let cwd = branch
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| sess.state.header.workspace_path.clone());
+    let config_overrides = sess
+        .branch_runtime
+        .get(branch_id)
+        .map(|m| m.config_overrides.clone())
+        .unwrap_or_default();
+
+    // Path A eligibility: live handle exists, peer is open, provider supports `session/fork`,
+    // and branch is NOT currently blocked mid-turn (to avoid self-deadlock on MCP return).
+    let live_fork_target = if !sess.active_branch_turns.contains(branch_id) {
+        sess.live_branches.get(branch_id).and_then(|live| {
+            if live.client.peer().is_closed() || !live.init_result.supports_fork_session() {
+                return None;
+            }
+            let acp_sid = sess
+                .state
+                .branch_handles
+                .iter()
+                .rev()
+                .find(|h| h.branch_id == *branch_id && h.status == BranchHandleStatus::Active)
+                .map(|h| h.acp_session_id.clone())?;
+            Some(LiveForkTarget {
+                client: live.client.clone(),
+                acp_sid,
+                supports_close: live.init_result.supports_close_session(),
+                supports_delete: live.init_result.supports_delete_session(),
+                fork_sinks: Arc::clone(&live.fork_sinks),
+            })
+        })
+    } else {
+        None
+    };
+
+    let branch_turns_text = build_branch_transcript_for_summary(&sess.state.entries, branch_id);
+
+    BranchSummaryContext {
+        agent_profile_id: branch.agent_profile_id.clone(),
+        cwd,
+        env_overrides: sess.env_overrides.clone(),
+        config_overrides,
+        live_fork_target,
+        branch_turns_text,
+    }
+}
+
+fn build_branch_transcript_for_summary(entries: &[TranscriptEntry], branch_id: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry_is_detached(entry) || entry_branch_id(entry) != Some(branch_id) {
+            continue;
+        }
+        match entry {
+            TranscriptEntry::UserPrompt { text, .. } if !text.trim().is_empty() => {
+                parts.push(format!("User: {}", text.trim()));
+            }
+            TranscriptEntry::AssistantMessage { text, .. } if !text.trim().is_empty() => {
+                parts.push(format!("Assistant: {}", text.trim()));
+            }
+            _ => {}
+        }
+    }
+    let joined = parts.join("\n\n");
+    let total_chars = joined.chars().count();
+    if total_chars <= EPHEMERAL_SUMMARY_MAX_TRANSCRIPT_CHARS {
+        joined
+    } else {
+        let skip = total_chars - EPHEMERAL_SUMMARY_MAX_TRANSCRIPT_CHARS;
+        let tail: String = joined.chars().skip(skip).collect();
+        format!("…{tail}")
+    }
+}
+
+fn build_ephemeral_summary_prompt(branch_turns_text: &str) -> String {
+    format!(
+        "Below is the transcript of a side-branch exploration you completed. Summarize the key findings and final conclusion in 1–2 concise, natural sentences in your own voice (matching the language of the transcript) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.\n\n<branch_transcript>\n{branch_turns_text}\n</branch_transcript>"
+    )
+}
+
+fn extract_model_from_config_options(options: &[ConfigOption]) -> (Option<String>, Option<String>) {
+    for opt in options {
+        let cat = opt.category.as_deref().unwrap_or("");
+        if cat == "model" || opt.id == "model" {
+            let cur = opt.current_value.trim();
+            if cur.is_empty() {
+                continue;
+            }
+            let label = opt
+                .options
+                .iter()
+                .find(|c| c.value == cur)
+                .map(|c| c.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(cur.to_string()));
+            return (Some(cur.to_string()), label);
+        }
+    }
+    (None, None)
+}
+
+fn lookup_model_label_in_options(options: &[ConfigOption], model_id: &str) -> Option<String> {
+    for opt in options {
+        let cat = opt.category.as_deref().unwrap_or("");
+        if cat == "model" || opt.id == "model" {
+            if let Some(choice) = opt.options.iter().find(|c| c.value == model_id) {
+                let name = choice.name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_model_from_session_new(res: &SessionNewResult) -> (Option<String>, Option<String>) {
+    let (mid, mlabel) = extract_model_from_config_options(&res.config_options);
+    if mid.is_some() || mlabel.is_some() {
+        return (mid, mlabel);
+    }
+    if let Some(models) = &res.models {
+        if let Some(model_id) = models
+            .get("currentModelId")
+            .or_else(|| models.get("current_model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let label = models
+                .get("availableModels")
+                .or_else(|| models.get("available_models"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        let id = item
+                            .get("modelId")
+                            .or_else(|| item.get("model_id"))
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)?;
+                        if id == model_id {
+                            item.get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| model_id.to_string());
+            return (Some(model_id.to_string()), Some(label));
+        }
+    }
+    (None, None)
+}
+
+fn extract_model_from_session_info_update(raw_update: &Value) -> (Option<String>, Option<String>) {
+    let meta = raw_update.get("_meta");
+    let pick = |keys: &[&str]| -> Option<String> {
+        for key in keys {
+            if let Some(s) = raw_update
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+            if let Some(s) = meta
+                .and_then(|m| m.get(*key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+    let model_id = pick(&["modelId", "model_id", "model"]);
+    let model_label = pick(&["modelLabel", "model_label", "modelName", "model_name"])
+        .or_else(|| model_id.clone());
+    (model_id, model_label)
+}
+
 struct SideBranchRunParams {
     session_id: String,
     branch: SideBranchRecord,
@@ -2259,6 +3288,7 @@ struct SideBranchRunParams {
     env_overrides: BTreeMap<String, String>,
     return_policy: BranchReturnPolicy,
     auto_land: bool,
+    auto_land_merge_group_id: Option<String>,
     direct_insert_max_chars: Option<usize>,
 }
 
@@ -2356,11 +3386,8 @@ pub(crate) fn build_branch_context_directive(
         BranchReturnPolicy::AgentDecided => "agent_decided",
     };
     let policy_note = match return_policy {
-        BranchReturnPolicy::AgentDecided => {
-            "You are working in an isolated Polyglot side branch. You may call `polyglot_branch_peek` on demand if you need recent mainline updates or sibling perspectives, and decide on your own when your conclusion is ready to land onto `main` by calling `polyglot_branch_return` (passing a natural 1–2 sentence `summary` in your own voice if summarizing multi-turn exploration, or omitting `summary` for direct verbatim return)."
-        }
-        BranchReturnPolicy::Manual => {
-            "You are working in an isolated Polyglot side branch for interactive comparison. You may call `polyglot_branch_peek` on demand, or call `polyglot_branch_return` if explicitly asked to land your answer onto `main`."
+        BranchReturnPolicy::Manual | BranchReturnPolicy::AgentDecided => {
+            "You are working in an isolated Polyglot side branch (`sessionId` and `branchId` above). The user can follow up interactively or merge manually, and you may call `polyglot_branch_peek` on demand for recent mainline updates or sibling perspectives, or call `polyglot_branch_return` autonomously when your conclusion is ready to land onto `main` (passing a concise 1–2 sentence `summary` in your own voice if summarizing multi-turn exploration, or omitting `summary` for direct verbatim return)."
         }
         BranchReturnPolicy::Direct => {
             "Your single-turn reply will automatically return directly to `main`; do not call `polyglot_branch_return` redundantly. Work autonomously and list any open questions briefly at the end."

@@ -696,6 +696,199 @@
         "branchId": "br-agy-1",
         "limit": 10
       }
+    },
+    "session_mainline_reset_include_anchor": {
+      "version": 1,
+      "id": "golden-reset-v2-1",
+      "type": "session.mainline.reset",
+      "timestamp": "2026-12-17T04:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-u2",
+        "includeAnchor": true,
+        "reason": "rewind_user_turn"
+      }
+    },
+    "session_mainline_reset_result_v2": {
+      "version": 1,
+      "id": "golden-reset-result-v2-1",
+      "type": "session.mainline.reset.result",
+      "timestamp": "2026-12-17T04:00:01Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-reset-v2-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-u2",
+        "previousEpoch": 1,
+        "mainlineEpoch": 2,
+        "detachedEntryIds": ["entry-u2", "land_1"],
+        "detachedBranchIds": ["br-u2-1"],
+        "unlandedBranchIds": ["br-u1-1"],
+        "invalidatedHandleKeys": ["main:agy:1"],
+        "noOp": false
+      }
+    },
+    "session_mainline_reset_result_noop": {
+      "version": 1,
+      "id": "golden-reset-result-noop-1",
+      "type": "session.mainline.reset.result",
+      "timestamp": "2026-12-17T04:00:02Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-reset-noop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "anchorEntryId": "entry-tail",
+        "previousEpoch": 0,
+        "mainlineEpoch": 0,
+        "detachedEntryIds": [],
+        "detachedBranchIds": [],
+        "invalidatedHandleKeys": [],
+        "noOp": true
+      }
+    },
+    "session_branch_land_v2": {
+      "version": 1,
+      "id": "golden-branch-land-v2-1",
+      "type": "session.branch.land",
+      "timestamp": "2026-12-17T04:00:03Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "branchId": "br-agy-1",
+        "disposeUpstream": true,
+        "landedBy": "user",
+        "mergeGroupId": "mg-golden-0001",
+        "skipSummarization": true
+      }
+    },
+    "session_branch_land_result_v2": {
+      "version": 1,
+      "id": "golden-branch-land-result-v2-1",
+      "type": "session.branch.land.result",
+      "timestamp": "2026-12-17T04:00:04Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-branch-land-v2-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "branchId": "br-agy-1",
+        "summaryEntryId": "land_1",
+        "directInserted": false,
+        "disposedUpstream": true,
+        "disposalDeferred": false,
+        "replacedExisting": false,
+        "mainlineEpoch": 2,
+        "mergeGroupId": "mg-golden-0001",
+        "summarized": true
+      }
+    },
+    "session_branch_land_batch_v2": {
+      "version": 1,
+      "id": "golden-branch-land-batch-v2-1",
+      "type": "session.branch.land_batch",
+      "timestamp": "2026-12-17T04:00:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "branchIds": ["br-agy-1", "br-deepseek-1"],
+        "switchAdopted": false,
+        "disposeUpstream": true,
+        "landedBy": "user",
+        "mergeGroupId": "mg-golden-0002",
+        "skipSummarization": false
+      }
+    },
+    "session_branch_land_batch_result_v2": {
+      "version": 1,
+      "id": "golden-branch-land-batch-result-v2-1",
+      "type": "session.branch.land_batch.result",
+      "timestamp": "2026-12-17T04:00:06Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "golden-branch-land-batch-v2-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "mainlineEpoch": 2,
+        "mergeGroupId": "mg-golden-0002",
+        "items": [
+          {
+            "branchId": "br-agy-1",
+            "summaryEntryId": "land_1",
+            "directInserted": false,
+            "disposedUpstream": true,
+            "disposalDeferred": false,
+            "replacedExisting": false,
+            "summarized": true
+          },
+          {
+            "branchId": "br-deepseek-1",
+            "summaryEntryId": "land_2",
+            "directInserted": true,
+            "disposedUpstream": true,
+            "disposalDeferred": false,
+            "replacedExisting": false,
+            "summarized": false
+          }
+        ]
+      }
+    },
+    "session_delta_v2_convergence_and_reset": {
+      "version": 1,
+      "id": "golden-delta-v2-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-17T04:00:07Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 22,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "entry_update",
+            "entryId": "land_1",
+            "entry": {
+              "type": "assistant_message",
+              "id": "land_1",
+              "timestamp": "2026-12-17T04:00:04Z",
+              "text": "Converged perspective from Antigravity.",
+              "isStreaming": false,
+              "agentId": "agy",
+              "modelId": "gemini-4-neon",
+              "modelLabel": "Gemini 4 Neon",
+              "summaryOfBranchId": "br-agy-1",
+              "landedBy": "user",
+              "mergeGroupId": "mg-golden-0002"
+            }
+          },
+          {
+            "op": "side_branches_replace",
+            "sideBranches": [
+              {
+                "branchId": "br-agy-1",
+                "anchorEntryId": "entry-u1",
+                "agentProfileId": "agy",
+                "status": "landed",
+                "mainlineEpoch": 2,
+                "summaryEntryId": "land_1",
+                "mergeGroupId": "mg-golden-0002",
+                "landedBy": "user",
+                "createdAt": "2026-12-17T04:00:00Z"
+              }
+            ]
+          },
+          {
+            "op": "mainline_reset",
+            "anchorEntryId": "entry-u2",
+            "previousEpoch": 2,
+            "mainlineEpoch": 3,
+            "detachedEntryIds": ["entry-u2", "land_1"],
+            "detachedBranchIds": [],
+            "unlandedBranchIds": ["br-agy-1"]
+          }
+        ]
+      }
     }
   }
 }

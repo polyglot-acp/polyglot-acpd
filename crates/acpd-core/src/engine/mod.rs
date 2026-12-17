@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -236,11 +236,32 @@ pub(super) struct PendingApprovalEntry {
     pub(super) kind: ApprovalResponderKind,
 }
 
+/// Shared sink map routing `session/update` text chunks from temporary `session/fork`
+/// summarization sessions away from the parent branch transcript (`#12`).
+pub(super) type ForkTextSinks =
+    Arc<std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>;
+
+/// Default timeout for Path A native `session/fork` branch summarization (ADR 0007 §3.4).
+pub(super) const DEFAULT_SUMMARY_FORK_TIMEOUT_MS: u64 = 20_000;
+
+/// Default timeout for Path B ephemeral `session/new` branch summarization (ADR 0007 §3.4).
+pub(super) const DEFAULT_SUMMARY_EPHEMERAL_TIMEOUT_MS: u64 = 25_000;
+
+/// Per-branch runtime telemetry and config metadata retained across follow-up turns (`#12`, `#13`).
+#[derive(Debug, Clone, Default)]
+pub(super) struct BranchRuntimeMeta {
+    pub(super) config_overrides: BTreeMap<String, String>,
+    pub(super) model_id: Option<String>,
+    pub(super) model_label: Option<String>,
+    pub(super) last_turn_usage: Option<TokenUsage>,
+}
+
 pub(super) struct LiveAgentHandle {
     pub(super) client: AcpClient,
     #[allow(dead_code)]
     pub(super) init_result: InitializeResult,
     pub(super) child: Option<ManagedChild>,
+    pub(super) fork_sinks: ForkTextSinks,
 }
 
 pub(super) struct ManagedSession {
@@ -256,6 +277,8 @@ pub(super) struct ManagedSession {
     /// Branch IDs explicitly cancelled via `session.branch.cancel` so the in-flight runner
     /// suppresses spurious `"Branch turn error"` notes.
     pub(super) cancelled_branches: HashSet<String>,
+    /// Per-branch runtime telemetry & config override state (`#12`, `#13`).
+    pub(super) branch_runtime: HashMap<String, BranchRuntimeMeta>,
     /// Last active mainline entry ID already delivered to the currently live mainline ACP handle.
     pub(super) live_synced_up_to_entry_id: Option<String>,
     /// Mainline entry IDs (e.g. broadcast prompts or landed branch summaries) appended while a
@@ -314,6 +337,7 @@ impl ManagedSession {
             active_branch_turns: HashSet::new(),
             pending_branch_disposals: HashMap::new(),
             cancelled_branches: HashSet::new(),
+            branch_runtime: HashMap::new(),
             live_synced_up_to_entry_id: None,
             unseen_mainline_entry_ids: Vec::new(),
             coalescer: DeltaCoalescer::new(coalesce_window_ms),
@@ -404,6 +428,8 @@ pub(super) struct EngineInner {
     pub(super) transfers: FileTransferManager,
     pub(super) flush_notify: Arc<Notify>,
     pub(super) flush_pending: AtomicBool,
+    pub(super) summary_fork_timeout_ms: AtomicU64,
+    pub(super) summary_ephemeral_timeout_ms: AtomicU64,
 }
 
 impl Drop for EngineInner {
@@ -457,6 +483,8 @@ impl AcpdEngine {
                 transfers,
                 flush_notify: Arc::clone(&flush_notify),
                 flush_pending: AtomicBool::new(false),
+                summary_fork_timeout_ms: AtomicU64::new(DEFAULT_SUMMARY_FORK_TIMEOUT_MS),
+                summary_ephemeral_timeout_ms: AtomicU64::new(DEFAULT_SUMMARY_EPHEMERAL_TIMEOUT_MS),
             }),
         };
 

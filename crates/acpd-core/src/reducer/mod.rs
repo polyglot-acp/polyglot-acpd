@@ -22,8 +22,9 @@ use crate::hub::{
 
 pub use self::branch::{
     resolve_direct_insert_max_chars, BranchLandBatchItemOutcome, BranchLandBatchOutcome,
-    BranchLandError, BranchLandOutcome, BranchPeekData, BranchPruneOutcome, MainlineResetOutcome,
-    MainlineResetUndoSnapshot, MainlineUndoOutcome, DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS,
+    BranchLandError, BranchLandOutcome, BranchPeekData, BranchPruneOutcome,
+    BranchSummarizationStats, MainlineResetError, MainlineResetOutcome, MainlineResetUndoSnapshot,
+    MainlineUndoOutcome, UnlandedBranchSnapshot, DEFAULT_BRANCH_DIRECT_INSERT_MAX_CHARS,
     DEFAULT_BRANCH_INLINE_MAX_CHARS,
 };
 

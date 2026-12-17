@@ -1557,6 +1557,7 @@ fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and
             false,
             None,
             None,
+            None,
             "2026-12-16T00:00:06Z"
         ),
         Err(BranchLandError::EmptyBranch("br_empty".to_string()))
@@ -1604,6 +1605,7 @@ fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and
             None,
             false,
             Some(BranchLandedBy::User),
+            None,
             "2026-12-16T00:00:11Z",
         )
         .expect("batch land");
@@ -1637,6 +1639,7 @@ fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and
             true,
             None,
             Some(BranchLandedBy::User),
+            None,
             "2026-12-16T00:00:12Z",
         )
         .expect("switch adopted");
@@ -1949,10 +1952,10 @@ async fn p0_01_p0_02_p1_01_p1_02_p1_03_p1_04_p1_09_end_to_end_multi_branch_auton
         .await;
     let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("c1")).await;
 
-    // Guard check: > 4 targets or missing manifest must fail BEFORE mutating mainline!
+    // Guard check: > 10 targets or missing manifest must fail BEFORE mutating mainline (`#3`)!
     engine
         .handle_envelope(Envelope::new(
-            "err-5",
+            "err-11",
             "session.branch.broadcast",
             now_rfc3339(),
             json!({
@@ -1963,14 +1966,20 @@ async fn p0_01_p0_02_p1_01_p1_02_p1_03_p1_04_p1_09_end_to_end_multi_branch_auton
                     { "agentProfileId": "deepseek" },
                     { "agentProfileId": "agy" },
                     { "agentProfileId": "deepseek" },
+                    { "agentProfileId": "agy" },
+                    { "agentProfileId": "deepseek" },
+                    { "agentProfileId": "agy" },
+                    { "agentProfileId": "deepseek" },
+                    { "agentProfileId": "agy" },
+                    { "agentProfileId": "deepseek" },
                     { "agentProfileId": "agy" }
                 ]
             }),
         ))
         .await;
-    let e5 = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("err-5")).await;
-    assert_eq!(e5.message_type, "error");
-    assert_eq!(e5.payload["code"], "invalid_payload");
+    let e11 = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("err-11")).await;
+    assert_eq!(e11.message_type, "error");
+    assert_eq!(e11.payload["code"], "invalid_payload");
 
     engine
         .handle_envelope(Envelope::new(
@@ -3032,6 +3041,1597 @@ async fn verifier_fixes_mid_turn_branch_land_handoff_and_whitespace_anchor_dedup
         1,
         "whitespace-only anchorEntryId must not echo newly created prompt in handoff:\n{ds_prompt}"
     );
+
+    engine.shutdown().await;
+}
+
+#[test]
+fn v2_01_09_converged_merge_groups_and_two_mode_branch_guidance() {
+    use crate::engine::branch::build_branch_context_directive;
+    use crate::hub::{BranchLandedBy, BranchReturnPolicy, SideBranchStatus, TranscriptDeltaOp};
+    use crate::reducer::{entry_id_of, SessionState};
+
+    // #9: Both `Manual` and legacy `AgentDecided` (`auto_land == false`) inject unified
+    // side-branch identity + `polyglot_branch_peek` + `polyglot_branch_return` guidance.
+    for policy in [BranchReturnPolicy::Manual, BranchReturnPolicy::AgentDecided] {
+        let dir = build_branch_context_directive("sess-v2", "br-v2-1", policy, true);
+        assert!(dir.contains("session_id=\"sess-v2\""), "{dir}");
+        assert!(dir.contains("branch_id=\"br-v2-1\""), "{dir}");
+        assert!(dir.contains("polyglot_branch_peek"), "{dir}");
+        assert!(dir.contains("polyglot_branch_return"), "{dir}");
+        assert!(
+            dir.contains("autonomously"),
+            "side branch policy {policy:?} must permit autonomous landing: {dir}"
+        );
+    }
+    let direct_dir =
+        build_branch_context_directive("sess-v2", "br-direct", BranchReturnPolicy::Direct, true);
+    assert!(direct_dir.contains("do not call `polyglot_branch_return` redundantly"));
+
+    // #1: Additive sequential landing converges siblings at the same anchor onto ONE mergeGroupId
+    // and back-stamps the previously landed sibling (emitting EntryUpdate + SideBranchesReplace).
+    let mut st = SessionState::new(
+        "s-mg",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Merge Group Test",
+        "2026-12-17T00:00:00Z",
+    );
+    let (anchor_id, _) =
+        st.append_broadcast_anchor_prompt("Compare caching", "2026-12-17T00:00:01Z");
+    for (bid, aid, reply) in [
+        ("br_1", "agy", "Option A from Antigravity"),
+        ("br_2", "deepseek", "Option B from DeepSeek"),
+        ("br_3", "codex", "Option C from Codex"),
+    ] {
+        st.create_side_branch(
+            bid.to_string(),
+            anchor_id.clone(),
+            aid.to_string(),
+            None,
+            None,
+            "2026-12-17T00:00:02Z",
+        );
+        let _ = st.apply_branch_message_chunk(bid, aid, reply, "2026-12-17T00:00:03Z");
+        let _ = st.finalize_branch_streaming(bid, "2026-12-17T00:00:03Z");
+    }
+
+    // #13: stamp_branch_turn_telemetry updates the latest branch AssistantMessage and emits EntryUpdate.
+    let tele_ops = st.stamp_branch_turn_telemetry(
+        "br_1",
+        Some(crate::acp::TokenUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(80),
+            total_tokens: Some(200),
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+            thought_tokens: None,
+        }),
+        Some(432),
+        Some("gemini-4-neon".to_string()),
+        Some("Gemini 4 Neon".to_string()),
+        "2026-12-17T00:00:03Z",
+    );
+    assert!(
+        matches!(
+            tele_ops.as_slice(),
+            [TranscriptDeltaOp::EntryUpdate {
+                entry: TranscriptEntry::AssistantMessage {
+                    model_id: Some(mid),
+                    model_label: Some(mlabel),
+                    turn_duration_ms: Some(432),
+                    turn_usage: Some(u),
+                    ..
+                },
+                ..
+            }] if mid == "gemini-4-neon"
+                && mlabel == "Gemini 4 Neon"
+                && u.total_tokens == Some(200)
+        ),
+        "stamp_branch_turn_telemetry must emit EntryUpdate with full telemetry parity: {tele_ops:?}"
+    );
+
+    // First single land -> no mergeGroupId yet.
+    let land1 = st
+        .try_land_side_branch(
+            "br_1",
+            None,
+            None,
+            false,
+            None,
+            Some(BranchLandedBy::User),
+            None,
+            "2026-12-17T00:00:04Z",
+        )
+        .expect("land1");
+    assert_eq!(land1.merge_group_id, None);
+    assert_eq!(st.side_branches[0].merge_group_id, None);
+
+    // Second additive sibling land -> mints ONE shared mergeGroupId, back-stamps br_1's entry & record!
+    let land2 = st
+        .try_land_side_branch(
+            "br_2",
+            None,
+            None,
+            false,
+            None,
+            Some(BranchLandedBy::User),
+            None,
+            "2026-12-17T00:00:05Z",
+        )
+        .expect("land2");
+    let shared_mg = land2
+        .merge_group_id
+        .clone()
+        .expect("2+ siblings must mint a shared mergeGroupId");
+    assert!(shared_mg.starts_with("mg_"));
+    assert_eq!(
+        st.side_branches[0].merge_group_id.as_deref(),
+        Some(shared_mg.as_str())
+    );
+    assert_eq!(
+        st.side_branches[1].merge_group_id.as_deref(),
+        Some(shared_mg.as_str())
+    );
+    assert!(
+        land2.ops.iter().any(|op| matches!(
+            op,
+            TranscriptDeltaOp::EntryUpdate {
+                entry_id,
+                entry: TranscriptEntry::AssistantMessage {
+                    merge_group_id: Some(mg),
+                    ..
+                },
+            } if entry_id == &land1.summary_entry_id && mg == &shared_mg
+        )),
+        "additive sibling land must emit EntryUpdate back-stamping first sibling's mergeGroupId"
+    );
+    assert!(land2
+        .ops
+        .iter()
+        .any(|op| matches!(op, TranscriptDeltaOp::SideBranchesReplace { .. })));
+
+    // Third additive sibling land -> reuses the EXACT same mergeGroupId!
+    let land3 = st
+        .try_land_side_branch(
+            "br_3",
+            None,
+            None,
+            false,
+            None,
+            Some(BranchLandedBy::User),
+            None,
+            "2026-12-17T00:00:06Z",
+        )
+        .expect("land3");
+    assert_eq!(land3.merge_group_id.as_deref(), Some(shared_mg.as_str()));
+    for eid in [
+        &land1.summary_entry_id,
+        &land2.summary_entry_id,
+        &land3.summary_entry_id,
+    ] {
+        let entry = st.entries.iter().find(|e| entry_id_of(e) == eid).unwrap();
+        match entry {
+            TranscriptEntry::AssistantMessage { merge_group_id, .. } => {
+                assert_eq!(merge_group_id.as_deref(), Some(shared_mg.as_str()));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Batch land on a fresh anchor stamps ONE shared mergeGroupId across both items.
+    let (anchor2, _) =
+        st.append_broadcast_anchor_prompt("Second comparison", "2026-12-17T00:00:10Z");
+    for (bid, aid) in [("br_b1", "agy"), ("br_b2", "deepseek")] {
+        st.create_side_branch(
+            bid.to_string(),
+            anchor2.clone(),
+            aid.to_string(),
+            None,
+            None,
+            "2026-12-17T00:00:11Z",
+        );
+        let _ = st.apply_branch_message_chunk(bid, aid, "Batch reply", "2026-12-17T00:00:12Z");
+        let _ = st.finalize_branch_streaming(bid, "2026-12-17T00:00:12Z");
+    }
+    let batch = st
+        .try_land_side_branches_batch(
+            &["br_b1".to_string(), "br_b2".to_string()],
+            &BTreeMap::new(),
+            None,
+            false,
+            Some(BranchLandedBy::User),
+            None,
+            "2026-12-17T00:00:13Z",
+        )
+        .expect("batch land");
+    let batch_mg = batch
+        .merge_group_id
+        .clone()
+        .expect("batch land of 2 siblings must return shared mergeGroupId");
+    assert_ne!(batch_mg, shared_mg);
+    for item in &batch.items {
+        let br = st
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == item.branch_id)
+            .unwrap();
+        assert_eq!(br.status, SideBranchStatus::Landed);
+        assert_eq!(br.merge_group_id.as_deref(), Some(batch_mg.as_str()));
+        let entry = st
+            .entries
+            .iter()
+            .find(|e| entry_id_of(e) == item.summary_entry_id)
+            .unwrap();
+        match entry {
+            TranscriptEntry::AssistantMessage { merge_group_id, .. } => {
+                assert_eq!(merge_group_id.as_deref(), Some(batch_mg.as_str()));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn v2_14_15_16_reset_dangling_landed_revert_noop_guard_closed_interval_and_first_turn_guard()
+{
+    use crate::hub::{BranchLandedBy, SideBranchStatus};
+    use crate::reducer::entry_is_detached;
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-v2-reset".to_string(),
+            manifests: vec![fake_manifest("agy"), fake_manifest("deepseek")],
+            coalesce_window_ms: 0,
+            ..EngineConfig::default()
+        },
+        Arc::new(ProcessTransportFactory),
+    )
+    .await
+    .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    // Hydrate a session where:
+    // - u1 -> a1 (Turn 1)
+    // - br_u1_a & br_u1_b are anchored at u1 and landed AFTER u1 as land_1, land_2 (sharing mg_u1)
+    // - u2 -> a2 (Turn 2) with br_u2 anchored at u2
+    engine
+        .handle_envelope(Envelope::new(
+            "h-reset",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2-reset",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "V2 Reset Tests",
+                "mainlineEpoch": 0,
+                "providerAffinities": {
+                    "agy": {
+                        "acpSessionId": "acp-main-0",
+                        "syncedEntryCount": 6,
+                        "mainlineEpoch": 0
+                    }
+                },
+                "entries": [
+                    { "type": "user_prompt", "id": "u1", "timestamp": "2026-12-17T00:00:01Z", "text": "Turn 1" },
+                    { "type": "assistant_message", "id": "a1", "timestamp": "2026-12-17T00:00:02Z", "text": "Answer 1", "isStreaming": false, "agentId": "agy" },
+                    { "type": "user_prompt", "id": "u2", "timestamp": "2026-12-17T00:00:03Z", "text": "Turn 2" },
+                    { "type": "assistant_message", "id": "land_1", "timestamp": "2026-12-17T00:00:04Z", "text": "Branch A landed", "isStreaming": false, "agentId": "agy", "summaryOfBranchId": "br_u1_a", "landedBy": "user", "mergeGroupId": "mg_u1" },
+                    { "type": "assistant_message", "id": "land_2", "timestamp": "2026-12-17T00:00:05Z", "text": "Branch B landed", "isStreaming": false, "agentId": "deepseek", "summaryOfBranchId": "br_u1_b", "landedBy": "user", "mergeGroupId": "mg_u1" },
+                    { "type": "assistant_message", "id": "a2", "timestamp": "2026-12-17T00:00:06Z", "text": "Answer 2", "isStreaming": false, "agentId": "agy" },
+                    { "type": "assistant_message", "id": "b_u2_msg", "timestamp": "2026-12-17T00:00:07Z", "text": "Sub-branch on u2", "isStreaming": false, "agentId": "deepseek", "branchId": "br_u2" }
+                ],
+                "sideBranches": [
+                    {
+                        "branchId": "br_u1_a",
+                        "anchorEntryId": "u1",
+                        "agentProfileId": "agy",
+                        "status": "landed",
+                        "mainlineEpoch": 0,
+                        "summaryEntryId": "land_1",
+                        "mergeGroupId": "mg_u1",
+                        "landedBy": "user",
+                        "createdAt": "2026-12-17T00:00:01Z"
+                    },
+                    {
+                        "branchId": "br_u1_b",
+                        "anchorEntryId": "u1",
+                        "agentProfileId": "deepseek",
+                        "status": "landed",
+                        "mainlineEpoch": 0,
+                        "summaryEntryId": "land_2",
+                        "mergeGroupId": "mg_u1",
+                        "landedBy": "user",
+                        "createdAt": "2026-12-17T00:00:01Z"
+                    },
+                    {
+                        "branchId": "br_u2",
+                        "anchorEntryId": "u2",
+                        "agentProfileId": "deepseek",
+                        "status": "active",
+                        "mainlineEpoch": 0,
+                        "createdAt": "2026-12-17T00:00:03Z"
+                    }
+                ]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("h-reset")).await;
+
+    // 1. #16 First-turn guard: resetting U_1 with includeAnchor=true MUST reject with `cannot_reset_first_turn`.
+    engine
+        .handle_envelope(Envelope::new(
+            "r-first",
+            "session.mainline.reset",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2-reset",
+                "anchorEntryId": "u1",
+                "includeAnchor": true
+            }),
+        ))
+        .await;
+    let err_first =
+        next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("r-first")).await;
+    assert_eq!(err_first.message_type, "error");
+    assert_eq!(err_first.payload["code"], "cannot_reset_first_turn");
+
+    // 2. #15 Tail no-op guard BEFORE any real reset: resetting at tail a2 (includeAnchor=false)
+    //    must return noOp=true, keep epoch=0, and keep provider affinities valid!
+    engine
+        .handle_envelope(Envelope::new(
+            "r-noop-0",
+            "session.mainline.reset",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2-reset",
+                "anchorEntryId": "a2",
+                "includeAnchor": false
+            }),
+        ))
+        .await;
+    let noop0 = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("r-noop-0")).await;
+    assert_eq!(noop0.message_type, "session.mainline.reset.result");
+    assert_eq!(noop0.payload["noOp"], true);
+    assert_eq!(noop0.payload["previousEpoch"], 0);
+    assert_eq!(noop0.payload["mainlineEpoch"], 0);
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2-reset").unwrap();
+        assert!(!sess.provider_affinities["agy"].invalidated);
+        assert!(sess.state.last_reset_undo.is_none());
+    }
+
+    // 3. #16 Closed-interval [u2, end] reset + #14 dangling landed pointer revert:
+    //    Resetting u2 with includeAnchor=true detaches u2, land_1, land_2, a2, b_u2_msg, and br_u2;
+    //    surviving br_u1_a & br_u1_b revert from Landed -> Active with cleared pointers!
+    engine
+        .handle_envelope(Envelope::new(
+            "r-u2",
+            "session.mainline.reset",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2-reset",
+                "anchorEntryId": "u2",
+                "includeAnchor": true
+            }),
+        ))
+        .await;
+    let mut saw_delta_unlanded = false;
+    let mut reset_res = None;
+    for _ in 0..10 {
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recv event")
+            .unwrap();
+        if ev.message_type == "session.delta" {
+            if let Some(ops) = ev.payload["ops"].as_array() {
+                for op in ops {
+                    if op["op"] == "mainline_reset" {
+                        let ul = op["unlandedBranchIds"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        assert_eq!(ul, vec![json!("br_u1_a"), json!("br_u1_b")]);
+                        saw_delta_unlanded = true;
+                    }
+                }
+            }
+        }
+        if ev.message_type == "session.mainline.reset.result"
+            && ev.correlation_id.as_deref() == Some("r-u2")
+        {
+            reset_res = Some(ev);
+            break;
+        }
+    }
+    assert!(
+        saw_delta_unlanded,
+        "MainlineReset delta must carry unlandedBranchIds"
+    );
+    let r_u2 = reset_res.expect("reset result");
+    assert_eq!(r_u2.payload["mainlineEpoch"], 1);
+    assert_ne!(r_u2.payload["noOp"], true);
+    let detached_entries: Vec<String> =
+        serde_json::from_value(r_u2.payload["detachedEntryIds"].clone()).unwrap();
+    assert!(detached_entries.contains(&"u2".to_string()));
+    assert!(detached_entries.contains(&"land_1".to_string()));
+    assert!(detached_entries.contains(&"land_2".to_string()));
+    assert!(detached_entries.contains(&"a2".to_string()));
+    assert!(detached_entries.contains(&"b_u2_msg".to_string()));
+    assert!(!detached_entries.contains(&"u1".to_string()));
+    assert!(!detached_entries.contains(&"a1".to_string()));
+    assert_eq!(r_u2.payload["detachedBranchIds"], json!(["br_u2"]));
+    assert_eq!(
+        r_u2.payload["unlandedBranchIds"],
+        json!(["br_u1_a", "br_u1_b"])
+    );
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2-reset").unwrap();
+        for bid in ["br_u1_a", "br_u1_b"] {
+            let br = sess
+                .state
+                .side_branches
+                .iter()
+                .find(|b| b.branch_id == bid)
+                .unwrap();
+            assert_eq!(br.status, SideBranchStatus::Active);
+            assert_eq!(br.summary_entry_id, None);
+            assert_eq!(br.landed_by, None);
+            assert_eq!(br.merge_group_id, None);
+        }
+        let br_u2 = sess
+            .state
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == "br_u2")
+            .unwrap();
+        assert_eq!(br_u2.status, SideBranchStatus::Detached);
+    }
+
+    // 4. #15 Tail no-op reset AFTER a real reset MUST NOT overwrite `last_reset_undo` or bump epoch!
+    engine
+        .handle_envelope(Envelope::new(
+            "r-noop-1",
+            "session.mainline.reset",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2-reset",
+                "anchorEntryId": "a1",
+                "includeAnchor": false
+            }),
+        ))
+        .await;
+    let noop1 = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("r-noop-1")).await;
+    assert_eq!(noop1.message_type, "session.mainline.reset.result");
+    assert_eq!(noop1.payload["noOp"], true);
+    assert_eq!(noop1.payload["previousEpoch"], 1);
+    assert_eq!(noop1.payload["mainlineEpoch"], 1);
+
+    // 5. Undo reset MUST still work (preserved across no-op!) and losslessly restore br_u1_a, br_u1_b
+    //    back to Landed + summaryEntryId + mergeGroupId + landedBy, plus u2/a2/br_u2!
+    engine
+        .handle_envelope(Envelope::new(
+            "u-restore",
+            "session.mainline.undo_reset",
+            now_rfc3339(),
+            json!({ "sessionId": "s-v2-reset" }),
+        ))
+        .await;
+    let undo_ack = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("u-restore")
+    })
+    .await;
+    assert_eq!(undo_ack.payload["ok"], true);
+    assert_eq!(undo_ack.payload["session"]["mainlineEpoch"], 2);
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2-reset").unwrap();
+        assert!(sess.state.entries.iter().all(|e| !entry_is_detached(e)));
+        let br_a = sess
+            .state
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == "br_u1_a")
+            .unwrap();
+        assert_eq!(br_a.status, SideBranchStatus::Landed);
+        assert_eq!(br_a.summary_entry_id.as_deref(), Some("land_1"));
+        assert_eq!(br_a.merge_group_id.as_deref(), Some("mg_u1"));
+        assert_eq!(br_a.landed_by, Some(BranchLandedBy::User));
+
+        let br_b = sess
+            .state
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == "br_u1_b")
+            .unwrap();
+        assert_eq!(br_b.status, SideBranchStatus::Landed);
+        assert_eq!(br_b.summary_entry_id.as_deref(), Some("land_2"));
+        assert_eq!(br_b.merge_group_id.as_deref(), Some("mg_u1"));
+        assert_eq!(br_b.landed_by, Some(BranchLandedBy::User));
+
+        let br_u2 = sess
+            .state
+            .side_branches
+            .iter()
+            .find(|b| b.branch_id == "br_u2")
+            .unwrap();
+        assert_eq!(br_u2.status, SideBranchStatus::Active);
+    }
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_01_03_12_13_broadcast_10_targets_auto_land_convergence_telemetry_and_summarization() {
+    use crate::reducer::entry_id_of;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    type RpcLog = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
+
+    #[derive(Clone)]
+    struct V2Behavior {
+        stall_summary: Arc<std::sync::atomic::AtomicBool>,
+        rpc_log: RpcLog,
+    }
+
+    struct V2Factory {
+        behavior: V2Behavior,
+    }
+
+    impl AgentTransportFactory for V2Factory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _cwd: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let pid = manifest.id.clone();
+            let behavior = self.behavior.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(128 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(128 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    let mut session_seq = 0u32;
+                    let mut turn_seq = 0u32;
+                    let mut current_model = if pid == "agy" {
+                        "gemini-4-neon".to_string()
+                    } else {
+                        "deepseek-reasoner".to_string()
+                    };
+
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            continue;
+                        };
+                        let method = msg
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let id = msg.get("id").cloned();
+                        let param_sid = msg
+                            .get("params")
+                            .and_then(|p| p.get("sessionId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+
+                        behavior.rpc_log.lock().await.push((
+                            pid.clone(),
+                            method.clone(),
+                            param_sid.clone(),
+                        ));
+
+                        match method.as_str() {
+                            "initialize" => {
+                                let caps = if pid == "agy" {
+                                    json!({ "close": {}, "delete": {}, "fork": {} })
+                                } else {
+                                    json!({ "close": {}, "delete": {} })
+                                };
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentInfo": { "name": pid, "version": "1.0.0" },
+                                        "agentCapabilities": { "sessionCapabilities": caps }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/new" => {
+                                session_seq += 1;
+                                let sid = format!("acp-{pid}-{session_seq}");
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "sessionId": sid,
+                                        "configOptions": [
+                                            {
+                                                "id": "model",
+                                                "name": "Model",
+                                                "category": "model",
+                                                "currentValue": current_model,
+                                                "options": [
+                                                    { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                                                    { "value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6" },
+                                                    { "value": "deepseek-reasoner", "name": "DeepSeek R1" }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/set_config_option" => {
+                                if msg["params"]["configId"] == "model" {
+                                    if let Some(v) = msg["params"]["value"].as_str() {
+                                        current_model = v.to_string();
+                                    }
+                                }
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "configOptions": [
+                                            {
+                                                "id": "model",
+                                                "name": "Model",
+                                                "category": "model",
+                                                "currentValue": current_model,
+                                                "options": [
+                                                    { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                                                    { "value": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6" },
+                                                    { "value": "deepseek-reasoner", "name": "DeepSeek R1" }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/fork" => {
+                                session_seq += 1;
+                                let forked_sid = format!("fork-{pid}-{session_seq}");
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": forked_sid }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/prompt" => {
+                                turn_seq += 1;
+                                let sid = param_sid.unwrap_or_else(|| format!("acp-{pid}-1"));
+                                let prompt_text =
+                                    msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+                                let is_summary_prompt =
+                                    prompt_text.contains("1–2 concise, natural sentences");
+
+                                if is_summary_prompt
+                                    && behavior
+                                        .stall_summary
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    // Stall past test timeout (120ms) to verify graceful verbatim fallback.
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                    continue;
+                                }
+
+                                let reply_text = if sid.starts_with("fork-") {
+                                    "Natural fork summary in own voice for acme/demo-app."
+                                        .to_string()
+                                } else if is_summary_prompt {
+                                    "Natural ephemeral summary in own voice for acme/demo-app."
+                                        .to_string()
+                                } else if prompt_text.contains("MAKE_OVERSIZED") {
+                                    "Verbose finding sentence. ".repeat(110)
+                                } else {
+                                    format!("Reply #{turn_seq} from {pid} ({current_model})")
+                                };
+
+                                // Emit usage_update + agent_message_chunk on the target sessionId.
+                                let usage_notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "used": 1024,
+                                            "size": 128000,
+                                            "_meta": {
+                                                "turnUsage": {
+                                                    "inputTokens": 320,
+                                                    "outputTokens": 180,
+                                                    "totalTokens": 500
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                let _ = server_w
+                                    .write_all(format!("{usage_notif}\n").as_bytes())
+                                    .await;
+
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": reply_text }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "stopReason": "end_turn",
+                                        "usage": {
+                                            "inputTokens": 320,
+                                            "outputTokens": 180,
+                                            "totalTokens": 500
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            _ => {
+                                if let Some(rid) = id {
+                                    let reply =
+                                        json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let behavior = V2Behavior {
+        stall_summary: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        rpc_log: Arc::new(Mutex::new(Vec::new())),
+    };
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-v2-e2e".to_string(),
+            manifests: vec![fake_manifest("agy"), fake_manifest("deepseek")],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        Arc::new(V2Factory {
+            behavior: behavior.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "c-v2",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "V2 Integration"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("c-v2")).await;
+
+    // 1. #3 + #1: 10-target `autoLand: true` broadcast succeeds and converges ALL 10 replies onto ONE mergeGroupId!
+    let ten_targets: Vec<Value> = (0..10)
+        .map(|i| {
+            if i % 2 == 0 {
+                json!({
+                    "agentProfileId": "agy",
+                    "configOverrides": { "model": "claude-sonnet-4-6" }
+                })
+            } else {
+                json!({ "agentProfileId": "deepseek" })
+            }
+        })
+        .collect();
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-10",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "prompt": "Compare across 10 slots",
+                "targets": ten_targets,
+                "autoLand": true,
+                "returnPolicy": "direct"
+            }),
+        ))
+        .await;
+    let bc10_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc-10")
+    })
+    .await;
+    assert_eq!(bc10_res.payload["branches"].as_array().unwrap().len(), 10);
+
+    // Wait for all 10 branches to auto-land.
+    for _ in 0..120 {
+        let landed_count = {
+            let map = engine.inner.sessions.lock().await;
+            map.get("s-v2")
+                .unwrap()
+                .state
+                .side_branches
+                .iter()
+                .filter(|b| b.status == SideBranchStatus::Landed)
+                .count()
+        };
+        if landed_count == 10 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2").unwrap();
+        let landed_branches: Vec<&SideBranchRecord> = sess
+            .state
+            .side_branches
+            .iter()
+            .filter(|b| b.status == SideBranchStatus::Landed)
+            .collect();
+        assert_eq!(landed_branches.len(), 10);
+        let first_mg = landed_branches[0]
+            .merge_group_id
+            .clone()
+            .expect("multi-target auto_land must assign shared mergeGroupId");
+        assert!(landed_branches
+            .iter()
+            .all(|b| b.merge_group_id.as_deref() == Some(first_mg.as_str())));
+
+        // Verify #13 telemetry on branch entries + model_label carried to mainline landed entries!
+        let branch_msgs: Vec<&TranscriptEntry> = sess
+            .state
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TranscriptEntry::AssistantMessage {
+                        branch_id: Some(_),
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(branch_msgs.len(), 10);
+        for msg in branch_msgs {
+            if let TranscriptEntry::AssistantMessage {
+                agent_id,
+                model_label,
+                turn_usage,
+                turn_duration_ms,
+                ..
+            } = msg
+            {
+                assert!(turn_usage.is_some(), "branch turn_usage must be stamped");
+                assert!(
+                    turn_duration_ms.is_some(),
+                    "branch turn_duration_ms must be stamped"
+                );
+                if agent_id.as_deref() == Some("agy") {
+                    assert_eq!(model_label.as_deref(), Some("Claude Sonnet 4.6"));
+                } else {
+                    assert_eq!(model_label.as_deref(), Some("DeepSeek R1"));
+                }
+            }
+        }
+        let mainline_landed: Vec<&TranscriptEntry> = sess
+            .state
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TranscriptEntry::AssistantMessage {
+                        branch_id: None,
+                        summary_of_branch_id: Some(_),
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(mainline_landed.len(), 10);
+        for entry in mainline_landed {
+            if let TranscriptEntry::AssistantMessage {
+                merge_group_id,
+                model_label,
+                ..
+            } = entry
+            {
+                assert_eq!(merge_group_id.as_deref(), Some(first_mg.as_str()));
+                assert!(
+                    model_label.is_some(),
+                    "landed mainline entry preserves model_label"
+                );
+            }
+        }
+    }
+
+    // 2. #12 Path A (native session/fork): launch manual `agy` branch, do Turn 2 follow-up,
+    //    then land without explicit summaryText -> must fork, prompt, immediately close+delete
+    //    fork, leave parent branch unpolluted, and return summarized=true!
+    engine
+        .handle_envelope(Envelope::new(
+            "bc-manual",
+            "session.branch.broadcast",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "prompt": "Explore design options",
+                "targets": [
+                    {
+                        "agentProfileId": "agy",
+                        "configOverrides": { "model": "gemini-4-neon" }
+                    },
+                    {
+                        "agentProfileId": "deepseek"
+                    }
+                ],
+                "autoLand": false,
+                "returnPolicy": "manual"
+            }),
+        ))
+        .await;
+    let bc_m = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.broadcast.result"
+            && e.correlation_id.as_deref() == Some("bc-manual")
+    })
+    .await;
+    let agy_br = bc_m.payload["branches"][0]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ds_br = bc_m.payload["branches"][1]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait for both manual branches to finish Turn 1.
+    for _ in 0..80 {
+        let ready = {
+            let map = engine.inner.sessions.lock().await;
+            let sess = map.get("s-v2").unwrap();
+            [&agy_br, &ds_br].iter().all(|bid| {
+                !sess.active_branch_turns.contains(*bid)
+                    && sess.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage {
+                                branch_id: Some(b),
+                                is_streaming: false,
+                                ..
+                            } if b == *bid
+                        )
+                    })
+            })
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Send Turn 2 follow-up on `agy_br` (makes it multi-turn -> eligible for Path A fork summary)
+    // and oversized Turn 2 follow-up on `ds_br` (DeepSeek lacks fork -> eligible for Path B ephemeral summary).
+    engine
+        .handle_envelope(Envelope::new(
+            "send-agy",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "branchId": agy_br,
+                "prompt": "Refine option A details"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("send-agy")).await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "send-ds",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "branchId": ds_br,
+                "prompt": "MAKE_OVERSIZED deep dive"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("send-ds")).await;
+
+    // Wait for Turn 2 to finish on both branches.
+    for _ in 0..80 {
+        let ready = {
+            let map = engine.inner.sessions.lock().await;
+            let sess = map.get("s-v2").unwrap();
+            [&agy_br, &ds_br].iter().all(|bid| {
+                !sess.active_branch_turns.contains(*bid)
+                    && sess
+                        .state
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            matches!(
+                                e,
+                                TranscriptEntry::AssistantMessage {
+                                    branch_id: Some(b),
+                                    is_streaming: false,
+                                    ..
+                                } if b == *bid
+                            )
+                        })
+                        .count()
+                        >= 2
+            })
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify Turn 2 follow-up also stamped telemetry (`#13`) on `agy_br`.
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2").unwrap();
+        let agy_turns: Vec<&TranscriptEntry> = sess
+            .state
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TranscriptEntry::AssistantMessage {
+                        branch_id: Some(b),
+                        ..
+                    } if b == &agy_br
+                )
+            })
+            .collect();
+        assert_eq!(agy_turns.len(), 2);
+        if let TranscriptEntry::AssistantMessage {
+            turn_usage,
+            turn_duration_ms,
+            model_label,
+            ..
+        } = agy_turns[1]
+        {
+            assert!(turn_usage.is_some());
+            assert!(turn_duration_ms.is_some());
+            assert_eq!(model_label.as_deref(), Some("Gemini 4 Neon"));
+        }
+    }
+
+    behavior.rpc_log.lock().await.clear();
+
+    // Land `agy_br` -> Path A native `session/fork` summarization!
+    engine
+        .handle_envelope(Envelope::new(
+            "land-agy",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "branchId": agy_br,
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let land_agy = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land-agy")
+    })
+    .await;
+    assert_eq!(land_agy.payload["summarized"], true);
+    assert_eq!(land_agy.payload["directInserted"], false);
+    let agy_land_eid = land_agy.payload["summaryEntryId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify forked session was closed AND deleted, and parent branch transcript was NOT polluted!
+    {
+        let log = behavior.rpc_log.lock().await.clone();
+        assert!(
+            log.iter()
+                .any(|(p, m, _)| p == "agy" && m == "session/fork"),
+            "Path A must call session/fork: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(p, m, sid)| {
+                p == "agy"
+                    && m == "session/close"
+                    && sid.as_deref().is_some_and(|s| s.starts_with("fork-"))
+            }),
+            "Path A must immediately close temporary forked session: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(p, m, sid)| {
+                p == "agy"
+                    && m == "session/delete"
+                    && sid.as_deref().is_some_and(|s| s.starts_with("fork-"))
+            }),
+            "Path A must immediately delete temporary forked session: {log:?}"
+        );
+
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2").unwrap();
+        let agy_branch_msgs: Vec<&TranscriptEntry> = sess
+            .state
+            .entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    TranscriptEntry::AssistantMessage {
+                        branch_id: Some(b),
+                        ..
+                    } if b == &agy_br
+                )
+            })
+            .collect();
+        assert_eq!(
+            agy_branch_msgs.len(),
+            2,
+            "temporary fork summary must NEVER pollute parent branch transcript"
+        );
+        let landed_entry = sess
+            .state
+            .entries
+            .iter()
+            .find(|e| entry_id_of(e) == agy_land_eid)
+            .unwrap();
+        if let TranscriptEntry::AssistantMessage { text, .. } = landed_entry {
+            assert_eq!(text, "Natural fork summary in own voice for acme/demo-app.");
+        }
+    }
+
+    // 3. #12 Path B (ephemeral session/new fallback): land `ds_br` (DeepSeek lacks `fork`!).
+    //    Also tests additive #1 convergence with already-landed `agy_br` at the same anchor!
+    behavior.rpc_log.lock().await.clear();
+    engine
+        .handle_envelope(Envelope::new(
+            "land-ds",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "branchId": ds_br,
+                "disposeUpstream": true
+            }),
+        ))
+        .await;
+    let land_ds = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land-ds")
+    })
+    .await;
+    assert_eq!(land_ds.payload["summarized"], true);
+    assert!(
+        land_ds.payload["mergeGroupId"].as_str().is_some(),
+        "landing ds_br alongside already-landed agy_br must converge onto shared mergeGroupId"
+    );
+    let ds_land_eid = land_ds.payload["summaryEntryId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let log = behavior.rpc_log.lock().await.clone();
+        assert!(
+            !log.iter()
+                .any(|(p, m, _)| p == "deepseek" && m == "session/fork"),
+            "DeepSeek lacks fork and must use Path B ephemeral session/new"
+        );
+        assert!(
+            log.iter()
+                .any(|(p, m, _)| p == "deepseek" && m == "session/new"),
+            "Path B must spawn ephemeral session/new: {log:?}"
+        );
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2").unwrap();
+        let landed_entry = sess
+            .state
+            .entries
+            .iter()
+            .find(|e| entry_id_of(e) == ds_land_eid)
+            .unwrap();
+        if let TranscriptEntry::AssistantMessage { text, .. } = landed_entry {
+            assert_eq!(
+                text,
+                "Natural ephemeral summary in own voice for acme/demo-app."
+            );
+        }
+    }
+
+    // 4. #12 Graceful timeout degradation: force summary prompt to stall past 120ms timeout ->
+    //    must cleanly fall back to folded verbatim (summarized=false) without failing land!
+    engine.set_summary_timeouts_for_test(120, 120);
+    behavior
+        .stall_summary
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // Send a Turn 3 follow-up on `agy_br` (which is still hot because disposeUpstream was false!)
+    engine
+        .handle_envelope(Envelope::new(
+            "send-agy-3",
+            "session.branch.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "branchId": agy_br,
+                "prompt": "MAKE_OVERSIZED timeout fallback check"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("send-agy-3")
+    })
+    .await;
+    for _ in 0..80 {
+        let ready = {
+            let map = engine.inner.sessions.lock().await;
+            let sess = map.get("s-v2").unwrap();
+            !sess.active_branch_turns.contains(&agy_br)
+                && sess
+                    .state
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage {
+                                branch_id: Some(b),
+                                is_streaming: false,
+                                ..
+                            } if b == &agy_br
+                        )
+                    })
+                    .count()
+                    >= 3
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    engine
+        .handle_envelope(Envelope::new(
+            "land-timeout",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-v2",
+                "branchId": agy_br,
+                "disposeUpstream": true
+            }),
+        ))
+        .await;
+    let land_to = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land-timeout")
+    })
+    .await;
+    assert!(
+        !land_to
+            .payload
+            .get("summarized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "timed-out summarization must gracefully degrade with summarized=false"
+    );
+    assert_eq!(land_to.payload["directInserted"], false);
+    assert_eq!(land_to.payload["replacedExisting"], true);
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-v2").unwrap();
+        let entry = sess
+            .state
+            .entries
+            .iter()
+            .find(|e| entry_id_of(e) == agy_land_eid)
+            .unwrap();
+        if let TranscriptEntry::AssistantMessage { text, .. } = entry {
+            assert!(
+                text.contains("Verbose finding sentence.") && text.ends_with('…'),
+                "timeout degradation must fall back to cleanly truncated verbatim text, got: {text}"
+            );
+        }
+    }
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_12_land_batch_parallel_summarization_and_skip_summarization_flag() {
+    use crate::reducer::entry_id_of;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct EphemeralSummaryFactory {
+        summary_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for EphemeralSummaryFactory {
+        fn connect<'a>(
+            &'a self,
+            manifest: &'a ProviderManifest,
+            _cwd: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let pid = manifest.id.clone();
+            let calls = self.summary_calls.clone();
+            Box::pin(async move {
+                let (client_r, mut server_w) = tokio::io::duplex(64 * 1024);
+                let (mut server_r, client_w) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_r);
+                    let mut line = String::new();
+                    let sid = format!("eph-{pid}-1");
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = msg.get("id").cloned();
+                        match method {
+                            "initialize" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": { "sessionCapabilities": { "close": {}, "delete": {} } }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/new" => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": sid }
+                                });
+                                let _ = server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            "session/prompt" => {
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": format!("Concise {pid} batch summary.") }
+                                        }
+                                    }
+                                });
+                                let _ = server_w.write_all(format!("{chunk}\n").as_bytes()).await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = server_w.write_all(format!("{done}\n").as_bytes()).await;
+                                let _ = server_w.flush().await;
+                            }
+                            _ => {
+                                if let Some(rid) = id {
+                                    let reply =
+                                        json!({ "jsonrpc": "2.0", "id": rid, "result": {} });
+                                    let _ =
+                                        server_w.write_all(format!("{reply}\n").as_bytes()).await;
+                                    let _ = server_w.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_r, client_w);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let summary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-batch-sum".to_string(),
+            manifests: vec![fake_manifest("agy"), fake_manifest("deepseek")],
+            coalesce_window_ms: 0,
+            ..EngineConfig::default()
+        },
+        Arc::new(EphemeralSummaryFactory {
+            summary_calls: summary_calls.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "h-bs",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-bs",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "Batch Summary Test",
+                "entries": [
+                    { "type": "user_prompt", "id": "u1", "timestamp": "2026-12-17T00:00:00Z", "text": "Analyze" },
+                    { "type": "assistant_message", "id": "a1_1", "timestamp": "2026-12-17T00:00:01Z", "text": "Turn 1 A", "isStreaming": false, "agentId": "agy", "branchId": "br_a" },
+                    { "type": "assistant_message", "id": "a1_2", "timestamp": "2026-12-17T00:00:02Z", "text": "Turn 2 A", "isStreaming": false, "agentId": "agy", "branchId": "br_a" },
+                    { "type": "assistant_message", "id": "b1_1", "timestamp": "2026-12-17T00:00:03Z", "text": "Turn 1 B", "isStreaming": false, "agentId": "deepseek", "branchId": "br_b" },
+                    { "type": "assistant_message", "id": "b1_2", "timestamp": "2026-12-17T00:00:04Z", "text": "Turn 2 B", "isStreaming": false, "agentId": "deepseek", "branchId": "br_b" },
+                    { "type": "assistant_message", "id": "c1_1", "timestamp": "2026-12-17T00:00:05Z", "text": "Turn 1 C", "isStreaming": false, "agentId": "agy", "branchId": "br_c" },
+                    { "type": "assistant_message", "id": "c1_2", "timestamp": "2026-12-17T00:00:06Z", "text": "Turn 2 C", "isStreaming": false, "agentId": "agy", "branchId": "br_c" }
+                ],
+                "sideBranches": [
+                    { "branchId": "br_a", "anchorEntryId": "u1", "agentProfileId": "agy", "status": "active", "mainlineEpoch": 0, "createdAt": "2026-12-17T00:00:01Z" },
+                    { "branchId": "br_b", "anchorEntryId": "u1", "agentProfileId": "deepseek", "status": "active", "mainlineEpoch": 0, "createdAt": "2026-12-17T00:00:03Z" },
+                    { "branchId": "br_c", "anchorEntryId": "u1", "agentProfileId": "agy", "status": "active", "mainlineEpoch": 0, "createdAt": "2026-12-17T00:00:05Z" }
+                ]
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("h-bs")).await;
+
+    // 1. skipSummarization=true skips LLM summarization cleanly!
+    engine
+        .handle_envelope(Envelope::new(
+            "land-skip",
+            "session.branch.land",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-bs",
+                "branchId": "br_c",
+                "skipSummarization": true,
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let skip_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land.result"
+            && e.correlation_id.as_deref() == Some("land-skip")
+    })
+    .await;
+    assert!(
+        !skip_res
+            .payload
+            .get("summarized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "skipSummarization=true must produce summarized=false"
+    );
+    assert_eq!(summary_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. land_batch on multi-turn [br_a, br_b] summarizes BOTH in parallel and converges all 3 siblings onto ONE mergeGroupId!
+    engine
+        .handle_envelope(Envelope::new(
+            "lb-1",
+            "session.branch.land_batch",
+            now_rfc3339(),
+            json!({
+                "sessionId": "s-bs",
+                "branchIds": ["br_a", "br_b"],
+                "disposeUpstream": false
+            }),
+        ))
+        .await;
+    let lb_res = next_matching(&mut rx, |e| {
+        e.message_type == "session.branch.land_batch.result"
+            && e.correlation_id.as_deref() == Some("lb-1")
+    })
+    .await;
+    assert_eq!(summary_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let mg = lb_res.payload["mergeGroupId"]
+        .as_str()
+        .expect("batch land must return shared mergeGroupId");
+    let items = lb_res.payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["summarized"], true);
+    assert_eq!(items[1]["summarized"], true);
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("s-bs").unwrap();
+        // br_c (previously landed) must have been back-stamped with the exact same mergeGroupId!
+        for bid in ["br_a", "br_b", "br_c"] {
+            let br = sess
+                .state
+                .side_branches
+                .iter()
+                .find(|b| b.branch_id == bid)
+                .unwrap();
+            assert_eq!(br.merge_group_id.as_deref(), Some(mg));
+            let eid = br.summary_entry_id.as_deref().unwrap();
+            let entry = sess
+                .state
+                .entries
+                .iter()
+                .find(|e| entry_id_of(e) == eid)
+                .unwrap();
+            if let TranscriptEntry::AssistantMessage {
+                merge_group_id,
+                text,
+                ..
+            } = entry
+            {
+                assert_eq!(merge_group_id.as_deref(), Some(mg));
+                if bid == "br_a" {
+                    assert_eq!(text, "Concise agy batch summary.");
+                } else if bid == "br_b" {
+                    assert_eq!(text, "Concise deepseek batch summary.");
+                }
+            }
+        }
+    }
 
     engine.shutdown().await;
 }
