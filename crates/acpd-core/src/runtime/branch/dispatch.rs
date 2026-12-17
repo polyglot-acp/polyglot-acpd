@@ -914,11 +914,19 @@ impl AcpdEngine {
                     latest_model_label,
                     &now,
                 ));
-                let next_turn_status = if should_err {
-                    BranchTurnStatus::Error
-                } else {
-                    BranchTurnStatus::Idle
-                };
+                let has_assistant_reply = sess.state.has_branch_assistant_reply(&branch_id);
+                let has_failed_tool_only =
+                    !has_assistant_reply && sess.state.has_branch_failed_tool_call(&branch_id);
+                let (next_turn_status, can_auto_land) = resolve_branch_turn_completion(
+                    should_err,
+                    prompt_err.is_some(),
+                    was_cancelled,
+                    is_still_active,
+                    auto_land,
+                    sess.pending_branch_disposals.contains_key(&branch_id),
+                    has_assistant_reply,
+                    has_failed_tool_only,
+                );
                 ops.extend(
                     sess.state
                         .set_branch_turn_status(&branch_id, next_turn_status, &now),
@@ -927,13 +935,6 @@ impl AcpdEngine {
                     self.push_ops_and_maybe_flush(sess, ops);
                 }
                 let pending = sess.pending_branch_disposals.remove(&branch_id);
-                // Never auto-land on failure/cancel, or if the branch already landed (e.g. via
-                // autonomous `polyglot_branch_return`) or was pruned during the turn.
-                let can_auto_land = auto_land
-                    && prompt_err.is_none()
-                    && !was_cancelled
-                    && pending.is_none()
-                    && is_still_active;
                 (should_err, can_auto_land, pending)
             } else {
                 (false, false, None)
@@ -1494,5 +1495,76 @@ fn merge_branch_system_prompt(existing: Option<Value>, directive: &str) -> Value
             }
         }
         Some(_) => Value::String(directive.to_string()),
+    }
+}
+
+/// Resolves terminal `(BranchTurnStatus, should_auto_land)` when a side-branch turn finishes:
+/// - Explicit cancellation (`was_cancelled`) always settles cleanly to `Idle` and never triggers
+///   `Error` even if in-flight tool calls were marked `Failed` during cancellation.
+/// - Non-cancelled turns that produced zero assistant prose while a tool call failed settle to
+///   `Error` and never silently auto-land an empty summary.
+/// - `auto_land` only fires when the turn succeeded without cancellation, the branch is still
+///   active, no disposal is pending, and non-empty assistant prose was produced.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_branch_turn_completion(
+    should_err: bool,
+    has_prompt_err: bool,
+    was_cancelled: bool,
+    is_still_active: bool,
+    auto_land: bool,
+    has_pending_disposal: bool,
+    has_assistant_reply: bool,
+    has_failed_tool_only: bool,
+) -> (BranchTurnStatus, bool) {
+    let next_turn_status = if should_err || (!was_cancelled && is_still_active && has_failed_tool_only) {
+        BranchTurnStatus::Error
+    } else {
+        BranchTurnStatus::Idle
+    };
+    let can_auto_land = auto_land
+        && !has_prompt_err
+        && !was_cancelled
+        && !has_pending_disposal
+        && is_still_active
+        && has_assistant_reply;
+    (next_turn_status, can_auto_land)
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_tool_turn_never_becomes_error_or_auto_lands() {
+        let (status, land) = resolve_branch_turn_completion(
+            false, // should_err
+            false, // has_prompt_err
+            true,  // was_cancelled
+            true,  // is_still_active
+            true,  // auto_land
+            false, // has_pending_disposal
+            false, // has_assistant_reply
+            true,  // has_failed_tool_only (tool marked Failed by cancellation)
+        );
+        assert_eq!(status, BranchTurnStatus::Idle);
+        assert!(!land);
+    }
+
+    #[test]
+    fn denied_tool_without_prose_marks_error_and_blocks_auto_land() {
+        let (status, land) = resolve_branch_turn_completion(
+            false, false, false, true, true, false, false, true,
+        );
+        assert_eq!(status, BranchTurnStatus::Error);
+        assert!(!land);
+    }
+
+    #[test]
+    fn normal_reply_marks_idle_and_auto_lands() {
+        let (status, land) = resolve_branch_turn_completion(
+            false, false, false, true, true, false, true, false,
+        );
+        assert_eq!(status, BranchTurnStatus::Idle);
+        assert!(land);
     }
 }

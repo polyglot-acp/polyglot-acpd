@@ -209,6 +209,7 @@ impl AcpdEngine {
         state.entries = req.entries;
         state.mainline_epoch = req.mainline_epoch;
         state.side_branches = req.side_branches;
+        sanitize_cold_restored_branches(&mut state, &now);
         state.branch_handles = req.branch_handles;
         state.refresh_branch_header_fields();
         state.plan = req.plan;
@@ -1369,6 +1370,19 @@ pub(super) fn build_handoff_summary_for_branch(
     Some(sections.join("\n"))
 }
 
+pub(super) fn sanitize_cold_restored_branches(state: &mut SessionState, now: &str) {
+    let mut orphaned_running_branch_ids = Vec::new();
+    for branch in &mut state.side_branches {
+        if branch.turn_status == Some(crate::hub::BranchTurnStatus::Running) {
+            orphaned_running_branch_ids.push(branch.branch_id.clone());
+            branch.turn_status = Some(crate::hub::BranchTurnStatus::Idle);
+        }
+    }
+    for bid in &orphaned_running_branch_ids {
+        let _ = state.finalize_branch_open_entries(bid, now, crate::acp::ToolCallStatus::Failed);
+    }
+}
+
 pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1376,5 +1390,77 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars).collect();
         out.push_str("...");
         out
+    }
+}
+
+#[cfg(test)]
+mod hydrate_sanitize_tests {
+    use super::*;
+    use crate::hub::{BranchTurnStatus, SideBranchRecord, SideBranchStatus};
+
+    #[test]
+    fn sanitize_cold_restored_branches_resets_orphaned_running_turns() {
+        let mut state = SessionState::new(
+            "s-hydrate".to_string(),
+            None,
+            None,
+            "/tmp/repo".to_string(),
+            "codex".to_string(),
+            "Hydrate Test".to_string(),
+            "2026-12-17T00:00:00Z",
+        );
+        state.side_branches.push(SideBranchRecord {
+            branch_id: "br_orphan".to_string(),
+            anchor_entry_id: "u1".to_string(),
+            agent_profile_id: "custom-deepseek".to_string(),
+            status: SideBranchStatus::Active,
+            mainline_epoch: 0,
+            title: Some("Orphaned".to_string()),
+            worktree_path: None,
+            summary_entry_id: None,
+            merge_group_id: None,
+            detached_at_epoch: None,
+            pinned: false,
+            tags: Vec::new(),
+            return_policy: None,
+            landed_by: None,
+            turn_status: Some(BranchTurnStatus::Running),
+            suppressed_questions_count: 0,
+            has_unlanded_updates: false,
+            created_at: "2026-12-17T00:00:00Z".to_string(),
+            updated_at: None,
+        });
+        state.entries.push(TranscriptEntry::AssistantMessage {
+            id: "br_msg_1".to_string(),
+            timestamp: "2026-12-17T00:00:01Z".to_string(),
+            text: "partial".to_string(),
+            is_streaming: true,
+            message_id: None,
+            agent_id: Some("custom-deepseek".to_string()),
+            model_id: None,
+            model_label: None,
+            turn_usage: None,
+            turn_duration_ms: None,
+            summary_of_branch_id: None,
+            landed_by: None,
+            merge_group_id: None,
+            landed_trace: Vec::new(),
+            branch_id: Some("br_orphan".to_string()),
+            detached: false,
+            detached_at_epoch: None,
+        });
+
+        sanitize_cold_restored_branches(&mut state, "2026-12-17T00:05:00Z");
+
+        assert_eq!(
+            state.side_branches[0].turn_status,
+            Some(BranchTurnStatus::Idle)
+        );
+        match &state.entries[0] {
+            TranscriptEntry::AssistantMessage { is_streaming, .. } => {
+                assert!(!*is_streaming);
+            }
+            other => panic!("unexpected entry: {other:?}"),
+        }
     }
 }

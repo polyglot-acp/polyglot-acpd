@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::acp::TokenUsage;
+use crate::acp::{TokenUsage, ToolCallStatus};
 use crate::config::BranchLimits;
 use crate::hub::{
     BranchHandleStatus, BranchLandedBy, SideBranchStatus, TranscriptDeltaOp, TranscriptEntry,
@@ -175,6 +175,56 @@ pub(super) fn truncate_clean_boundary(text: &str, max_chars: usize) -> String {
 }
 
 impl SessionState {
+    /// Returns the index in `self.entries` immediately after the latest non-detached
+    /// `UserPrompt` belonging to `branch_id` (or `0` for initial broadcast turns that
+    /// have no branch-local follow-up prompt yet).
+    fn latest_branch_turn_start(&self, branch_id: &str) -> usize {
+        self.entries
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e,
+                    TranscriptEntry::UserPrompt {
+                        branch_id: Some(bid),
+                        detached: false,
+                        ..
+                    } if bid == branch_id
+                )
+            })
+            .map(|idx| idx + 1)
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when the latest turn in `branch_id` has at least one non-detached
+    /// `AssistantMessage` with non-empty prose text.
+    pub fn has_branch_assistant_reply(&self, branch_id: &str) -> bool {
+        let start = self.latest_branch_turn_start(branch_id);
+        self.entries[start..].iter().any(|e| match e {
+            TranscriptEntry::AssistantMessage {
+                text,
+                branch_id: Some(bid),
+                detached: false,
+                ..
+            } if bid == branch_id => !text.trim().is_empty(),
+            _ => false,
+        })
+    }
+
+    /// Returns `true` when the latest turn in `branch_id` has at least one non-detached
+    /// `ToolCall` in `Failed` state.
+    pub fn has_branch_failed_tool_call(&self, branch_id: &str) -> bool {
+        let start = self.latest_branch_turn_start(branch_id);
+        self.entries[start..].iter().any(|e| match e {
+            TranscriptEntry::ToolCall {
+                status: ToolCallStatus::Failed,
+                branch_id: Some(bid),
+                detached: false,
+                ..
+            } if bid == branch_id => true,
+            _ => false,
+        })
+    }
+
     /// Returns `true` when `branch_id` has any executed non-detached turn activity (a non-empty
     /// `AssistantMessage`, a `Thought`, or a `ToolCall`; `ADR 0003 §2.3`).
     pub fn has_branch_turn_activity(&self, branch_id: &str) -> bool {
