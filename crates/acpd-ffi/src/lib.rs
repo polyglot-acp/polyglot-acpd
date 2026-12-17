@@ -214,6 +214,7 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
         coalesce_window_ms: cfg
             .coalesce_window_ms
             .unwrap_or(acpd_core::DEFAULT_DELTA_COALESCE_WINDOW_MS),
+        ..EngineConfig::default()
     };
 
     let engine = runtime

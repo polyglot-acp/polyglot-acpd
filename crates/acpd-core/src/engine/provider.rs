@@ -161,7 +161,9 @@ impl AcpdEngine {
         } else {
             Some(manifest.capabilities.client_initialize_meta.clone())
         };
-        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(10));
+        let timeouts = &self.inner.config.runtime.timeouts;
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
+            .max(timeouts.provider_probe_min);
         let init_res = tokio::time::timeout(
             timeout,
             client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
@@ -221,7 +223,7 @@ impl AcpdEngine {
                                         continue;
                                     }
                                     if let Ok(Ok(updated)) = tokio::time::timeout(
-                                        Duration::from_secs(5),
+                                        timeouts.provider_probe_model_config,
                                         client.set_config_option(
                                             &sess.session_id,
                                             &model_opt.id,
@@ -250,7 +252,7 @@ impl AcpdEngine {
                             }
                         }
 
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::time::sleep(timeouts.provider_probe_commands_drain).await;
                         let cmds = collected_commands.lock().await.clone();
                         extra.insert("commands".to_string(), json!(cmds));
                         probed_caps = Some((
@@ -358,7 +360,9 @@ impl AcpdEngine {
         } else {
             Some(manifest.capabilities.client_initialize_meta.clone())
         };
-        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(15));
+        let timeouts = &self.inner.config.runtime.timeouts;
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
+            .max(timeouts.provider_auth_min);
         let mut extra = BTreeMap::new();
         let res = tokio::select! {
             _ = &mut cancel_rx => Err(AcpdError::Transport("Sign-in cancelled.".to_string())),
@@ -378,7 +382,7 @@ impl AcpdEngine {
                     .and_then(|a| a.get("logout"))
                     .is_some_and(|v| !v.is_null() && v != &Value::Bool(false));
                 if req.logout_first && supports_logout {
-                    let _ = tokio::time::timeout(Duration::from_secs(15), client.logout()).await;
+                    let _ = tokio::time::timeout(timeouts.provider_auth_min, client.logout()).await;
                 }
                 client.authenticate(&req.method_id, req.meta).await
             } => outcome,
@@ -429,7 +433,8 @@ impl AcpdEngine {
         let mut child = connected.child;
         let client = AcpClient::new(connected.peer);
 
-        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(10));
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
+            .max(self.inner.config.runtime.timeouts.provider_probe_min);
         let res = match tokio::time::timeout(
             timeout,
             client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), None),
@@ -513,7 +518,9 @@ impl AcpdEngine {
         } else {
             Some(manifest.capabilities.client_initialize_meta.clone())
         };
-        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs.max(15));
+        let timeouts = &self.inner.config.runtime.timeouts;
+        let timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
+            .max(timeouts.provider_auth_min);
         let mut extra = BTreeMap::new();
 
         let res: Result<()> = async {
@@ -528,7 +535,7 @@ impl AcpdEngine {
                 let mut ext_results = serde_json::Map::new();
                 for method in &req.extension_methods {
                     let val = tokio::time::timeout(
-                        Duration::from_secs(15),
+                        timeouts.provider_query_rpc,
                         client.send_extension_request(method, json!({})),
                     )
                     .await
@@ -537,7 +544,7 @@ impl AcpdEngine {
                 }
                 for method in &req.optional_extension_methods {
                     if let Ok(Ok(val)) = tokio::time::timeout(
-                        Duration::from_secs(6),
+                        timeouts.provider_query_optional_rpc,
                         client.send_extension_request(method, json!({})),
                     )
                     .await
@@ -550,13 +557,13 @@ impl AcpdEngine {
 
             if let Some(prompt_text) = req.prompt_text.filter(|s| !s.trim().is_empty()) {
                 let sess = tokio::time::timeout(
-                    Duration::from_secs(25),
+                    timeouts.provider_query_prompt,
                     client.new_session(&cwd, Vec::new(), None),
                 )
                 .await
                 .map_err(|_| AcpdError::Timeout("session/new timed out".to_string()))??;
                 let _ = tokio::time::timeout(
-                    Duration::from_secs(25),
+                    timeouts.provider_query_prompt,
                     client.prompt(
                         &sess.session_id,
                         vec![ContentBlock::Text { text: prompt_text }],
@@ -574,7 +581,7 @@ impl AcpdEngine {
             c.kill_tree().await;
         }
         if want_prompt {
-            let _ = tokio::time::timeout(Duration::from_millis(150), collector).await;
+            let _ = tokio::time::timeout(timeouts.provider_query_drain, collector).await;
             let text = collected_text.lock().await.clone();
             extra.insert("text".to_string(), json!(text));
         } else {

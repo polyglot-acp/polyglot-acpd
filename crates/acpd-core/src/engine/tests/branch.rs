@@ -1233,8 +1233,10 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
 
     // Mainline handoff summary must exclude un-landed side-branch entries (codex_br),
     // while keeping landed mainline entries and isolating sibling branches.
-    let main_handoff = crate::engine::session::build_handoff_summary(&sess.state.entries, false)
-        .unwrap_or_default();
+    let policy = crate::config::HostPolicy::polyglot();
+    let main_handoff =
+        crate::engine::session::build_handoff_summary(&sess.state.entries, false, &policy)
+            .unwrap_or_default();
     assert!(
         !main_handoff.contains("codex reply"),
         "mainline handoff must not include un-landed side-branch entries: {main_handoff}"
@@ -1243,6 +1245,7 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
         &sess.state.entries,
         false,
         Some(&codex_br),
+        &policy,
     )
     .unwrap_or_default();
     assert!(
@@ -1284,8 +1287,11 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
         json!({ "name": "polyglot_app", "type": "http", "url": "http://127.0.0.1:4200/mcp/sessions/s1?k=v" }),
     ];
 
+    let policy = crate::config::HostPolicy::polyglot();
+
     // Read-only branch with HTTP MCP allowed: third-party `/mcp` stays untouched while `polyglot_app` is rewritten.
-    let ro_allowed = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_1", true, true);
+    let ro_allowed =
+        prepare_side_branch_mcp_servers(servers.clone(), "br_ro_1", true, true, &policy);
     assert_eq!(ro_allowed.len(), 2);
     assert_eq!(ro_allowed[0]["name"], "acme_docs");
     assert_eq!(ro_allowed[0]["url"], "https://api.example.com/mcp");
@@ -1296,11 +1302,12 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
     );
 
     // Provider without HTTP MCP capability: HTTP servers are filtered cleanly.
-    let no_http = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_2", true, false);
+    let no_http = prepare_side_branch_mcp_servers(servers.clone(), "br_ro_2", true, false, &policy);
     assert!(no_http.is_empty());
 
     // Worktree writable branch: still strips `polyglot_plan`, keeps `polyglot_browser`, `polyglot_computer_use`, `acme_docs`, and rewritten `polyglot_app`.
-    let rw_allowed = prepare_side_branch_mcp_servers(servers, "br_wt_1", false, true);
+    let rw_allowed =
+        prepare_side_branch_mcp_servers(servers.clone(), "br_wt_1", false, true, &policy);
     assert_eq!(rw_allowed.len(), 4);
     assert!(!rw_allowed.iter().any(|s| s["name"] == "polyglot_plan"));
     assert_eq!(
@@ -1309,6 +1316,19 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
             .find(|s| s["name"] == "acme_docs")
             .unwrap()["url"],
         "https://api.example.com/mcp"
+    );
+
+    // Minimal host policy: zero Polyglot-specific stripping or URL rewriting (SDK-ready decoupling).
+    let minimal_policy = crate::config::HostPolicy::minimal();
+    let minimal_allowed =
+        prepare_side_branch_mcp_servers(servers, "br_min_1", true, true, &minimal_policy);
+    assert_eq!(minimal_allowed.len(), 5);
+    assert_eq!(
+        minimal_allowed
+            .iter()
+            .find(|s| s["name"] == "polyglot_app")
+            .unwrap()["url"],
+        "http://127.0.0.1:4200/mcp/sessions/s1?k=v"
     );
 
     // Permission allowlist: `polyglot_branch_return` & `polyglot_branch_peek` allowed in read-only
@@ -1336,6 +1356,7 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
             "other",
         ),
         true,
+        &policy,
     );
     assert_eq!(ret_ok["outcome"]["outcome"], "selected");
 
@@ -1346,27 +1367,33 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
             "",
         ),
         true,
+        &policy,
     );
     assert_eq!(peek_ok["outcome"]["outcome"], "selected");
 
     let fanout_blocked = decide_side_branch_permission(
         make_perm("Fanout", "polyglot_app__polyglot_branch_fanout", "read"),
         false,
+        &policy,
     );
     assert_eq!(fanout_blocked["outcome"]["outcome"], "cancelled");
 
     let plan_blocked = decide_side_branch_permission(
         make_perm("Update plan", "polyglot_plan__update_plan", "read"),
         false,
+        &policy,
     );
     assert_eq!(plan_blocked["outcome"]["outcome"], "cancelled");
 
-    let send_blocked_ro =
-        decide_side_branch_permission(make_perm("Send", "polyglot_send_to_session", "other"), true);
+    let send_blocked_ro = decide_side_branch_permission(
+        make_perm("Send", "polyglot_send_to_session", "other"),
+        true,
+        &policy,
+    );
     assert_eq!(send_blocked_ro["outcome"]["outcome"], "cancelled");
 
     let edit_blocked_ro =
-        decide_side_branch_permission(make_perm("Edit file", "edit_file", "edit"), true);
+        decide_side_branch_permission(make_perm("Edit file", "edit_file", "edit"), true, &policy);
     assert_eq!(edit_blocked_ro["outcome"]["outcome"], "cancelled");
 
     // Read-only Polyglot inspection MCP tools (reported as `kind: "execute"` by agy acp
@@ -1398,7 +1425,7 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
                 { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
             ]
         }));
-        let res = decide_side_branch_permission(req, true);
+        let res = decide_side_branch_permission(req, true, &policy);
         assert_eq!(res["outcome"]["outcome"], "selected", "{ro_tool}");
         assert_eq!(res["outcome"]["optionId"], "allow_once", "{ro_tool}");
     }
@@ -1419,7 +1446,7 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
             { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
         ]
     }));
-    let denied = decide_side_branch_permission(mutating_with_reject, true);
+    let denied = decide_side_branch_permission(mutating_with_reject, true, &policy);
     assert_eq!(denied["outcome"]["outcome"], "selected");
     assert_eq!(denied["outcome"]["optionId"], "reject_once");
 
@@ -1428,6 +1455,7 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
         "br_agy_001",
         BranchReturnPolicy::AgentDecided,
         true,
+        &policy,
     );
     assert!(directive.contains("branch_id=\"br_agy_001\""));
     assert!(directive.contains("return_policy=\"agent_decided\""));
@@ -3105,10 +3133,11 @@ fn v2_01_09_converged_merge_groups_and_two_mode_branch_guidance() {
     use crate::hub::{BranchLandedBy, BranchReturnPolicy, SideBranchStatus, TranscriptDeltaOp};
     use crate::reducer::{entry_id_of, SessionState};
 
+    let host_policy = crate::config::HostPolicy::polyglot();
     // #9: Both `Manual` and legacy `AgentDecided` (`auto_land == false`) inject unified
     // side-branch identity + `polyglot_branch_peek` + `polyglot_branch_return` guidance.
     for policy in [BranchReturnPolicy::Manual, BranchReturnPolicy::AgentDecided] {
-        let dir = build_branch_context_directive("sess-v2", "br-v2-1", policy, true);
+        let dir = build_branch_context_directive("sess-v2", "br-v2-1", policy, true, &host_policy);
         assert!(dir.contains("session_id=\"sess-v2\""), "{dir}");
         assert!(dir.contains("branch_id=\"br-v2-1\""), "{dir}");
         assert!(dir.contains("polyglot_branch_peek"), "{dir}");
@@ -3118,8 +3147,13 @@ fn v2_01_09_converged_merge_groups_and_two_mode_branch_guidance() {
             "side branch policy {policy:?} must permit autonomous landing: {dir}"
         );
     }
-    let direct_dir =
-        build_branch_context_directive("sess-v2", "br-direct", BranchReturnPolicy::Direct, true);
+    let direct_dir = build_branch_context_directive(
+        "sess-v2",
+        "br-direct",
+        BranchReturnPolicy::Direct,
+        true,
+        &host_policy,
+    );
     assert!(direct_dir.contains("do not call `polyglot_branch_return` redundantly"));
 
     // #1: Additive sequential landing converges siblings at the same anchor onto ONE mergeGroupId

@@ -555,6 +555,7 @@ async fn engine_executes_golden_web_image_prompt_and_emits_schema_valid_envelope
             providers_dir: None,
             manifests: vec![manifest],
             coalesce_window_ms: 1,
+            ..EngineConfig::default()
         },
         factory,
     )
@@ -685,6 +686,7 @@ async fn cross_turn_bound_quote_prompt_and_summary_conform_to_schema() {
             providers_dir: None,
             manifests: vec![manifest],
             coalesce_window_ms: 1,
+            ..EngineConfig::default()
         },
         factory,
     )
