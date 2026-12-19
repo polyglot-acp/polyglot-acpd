@@ -123,9 +123,34 @@ jobs:
           name: acpd-linux-x64
           path: dist/*
 
+  build-linux-arm64:
+    name: Build Linux arm64 (acpd-daemon for AgentCore / ARM64 containers)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release daemon binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p acpd-daemon
+          mkdir -p dist
+          cp -f target/release/polyglot-acpd dist/polyglot-acpd-linux-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acpd-linux-arm64
+          path: dist/*
+
   publish:
     name: Publish GitHub Release
-    needs: [verify, build-windows, build-macos, build-linux]
+    needs: [verify, build-windows, build-macos, build-linux, build-linux-arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

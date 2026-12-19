@@ -2,34 +2,61 @@
 //! exposing [`AcpdEngine`] over Polyglot Node/Hub Protocol v1.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acpd_core::engine::AcpdEngine;
 use acpd_core::hub::Envelope;
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, warn};
 
 /// Runs the Hub Protocol v1 session bridge for one connected peer over arbitrary framed channels.
 pub async fn serve_hub_peer(
     engine: AcpdEngine,
+    inbound_rx: mpsc::Receiver<Envelope>,
+    outbound_tx: mpsc::Sender<String>,
+    heartbeat_interval: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    serve_hub_peer_with_node_id(
+        engine,
+        inbound_rx,
+        outbound_tx,
+        heartbeat_interval,
+        shutdown_rx,
+        None,
+    )
+    .await;
+}
+
+/// Runs the Hub Protocol v1 session bridge for one connected peer, optionally overriding the
+/// announced `nodeId` on outbound envelopes (used by managed runtimes such as AWS Bedrock
+/// AgentCore Runtime where each session binds dynamically via request headers).
+pub async fn serve_hub_peer_with_node_id(
+    engine: AcpdEngine,
     mut inbound_rx: mpsc::Receiver<Envelope>,
     outbound_tx: mpsc::Sender<String>,
     heartbeat_interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
+    node_id_override: Option<String>,
 ) {
     let mut engine_events = engine.subscribe_events();
+    let override_ref = node_id_override.as_deref();
 
     // Immediately announce node.register and initial node.inventory on connect.
-    let reg = engine.build_node_register_envelope().await;
+    let reg = apply_node_id_override(&engine.build_node_register_envelope().await, override_ref);
     if send_envelope(&outbound_tx, &reg).await.is_err() {
         return;
     }
-    let inv = engine.build_node_inventory_envelope().await;
+    let inv = apply_node_id_override(&engine.build_node_inventory_envelope().await, override_ref);
     if send_envelope(&outbound_tx, &inv).await.is_err() {
         return;
     }
@@ -60,7 +87,8 @@ pub async fn serve_hub_peer(
             event = engine_events.recv() => {
                 match event {
                     Ok(env) => {
-                        if send_envelope(&outbound_tx, &env).await.is_err() {
+                        let out_env = apply_node_id_override(&env, override_ref);
+                        if send_envelope(&outbound_tx, &out_env).await.is_err() {
                             break;
                         }
                     }
@@ -71,7 +99,10 @@ pub async fn serve_hub_peer(
                 }
             }
             _ = heartbeat.tick() => {
-                let hb = engine.build_node_heartbeat_envelope().await;
+                let hb = apply_node_id_override(
+                    &engine.build_node_heartbeat_envelope().await,
+                    override_ref,
+                );
                 if send_envelope(&outbound_tx, &hb).await.is_err() {
                     break;
                 }
@@ -80,19 +111,149 @@ pub async fn serve_hub_peer(
     }
 }
 
+fn apply_node_id_override(env: &Envelope, node_id_override: Option<&str>) -> Envelope {
+    let Some(override_id) = node_id_override else {
+        return env.clone();
+    };
+    let mut cloned = env.clone();
+    if cloned.node_id.is_some() {
+        cloned.node_id = Some(override_id.to_string());
+    }
+    if let Some(obj) = cloned.payload.as_object_mut() {
+        if obj.contains_key("nodeId") {
+            obj.insert(
+                "nodeId".to_string(),
+                serde_json::Value::String(override_id.to_string()),
+            );
+        }
+    }
+    cloned
+}
+
 async fn send_envelope(tx: &mpsc::Sender<String>, env: &Envelope) -> Result<(), ()> {
     let encoded = serde_json::to_string(env).map_err(|_| ())?;
     tx.send(encoded).await.map_err(|_| ())
 }
 
-/// Runs a loopback WebSocket listener speaking Hub Protocol v1 JSON envelopes.
+fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let query = query?;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k == key {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_node_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_ws_node_id_override(req: &Request) -> Option<String> {
+    let query = req.uri().query();
+    if let Some(val) = extract_query_param(query, "nodeId").and_then(|v| sanitize_node_id(&v)) {
+        return Some(val);
+    }
+    if let Some(val) = req
+        .headers()
+        .get("x-amzn-bedrock-agentcore-runtime-session-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_node_id)
+    {
+        return Some(val);
+    }
+    extract_query_param(query, "runtimeSessionId").and_then(|v| sanitize_node_id(&v))
+}
+
+async fn try_handle_http_ping(stream: &mut TcpStream) -> std::io::Result<bool> {
+    let mut peek_buf = [0u8; 256];
+    let n = match tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut peek_buf)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => return Ok(false),
+    };
+    if n == 0 {
+        return Ok(false);
+    }
+    let head = String::from_utf8_lossy(&peek_buf[..n]);
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or("");
+
+    if !matches!(method, "GET" | "HEAD") || path != "/ping" {
+        return Ok(false);
+    }
+
+    // Drain request headers cleanly before sending the HTTP response.
+    let mut drain_buf = [0u8; 4096];
+    let mut total_read = 0usize;
+    let mut seen = Vec::with_capacity(512);
+    while total_read < 8192 {
+        match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut drain_buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(read_n)) => {
+                total_read += read_n;
+                seen.extend_from_slice(&drain_buf[..read_n]);
+                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let body = format!(r#"{{"status":"Healthy","time_of_last_update":{now_secs}}}"#);
+    let response = if method == "HEAD" {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    };
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(true)
+}
+
+/// Runs a WebSocket listener speaking Hub Protocol v1 JSON envelopes on `/`, `/ws`, and `/v1/ws`,
+/// while also serving `GET /ping` JSON health checks for managed container runtimes (such as AWS
+/// Bedrock AgentCore Runtime).
 pub async fn serve_ws(
     listener: TcpListener,
     engine: AcpdEngine,
     heartbeat_interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    info!(addr = %listener.local_addr()?, "Listening on loopback WebSocket (Node/Hub Protocol v1)");
+    info!(addr = %listener.local_addr()?, "Listening on HTTP/WebSocket (Node/Hub Protocol v1 + /ping)");
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -103,13 +264,54 @@ pub async fn serve_ws(
             }
             accept_res = listener.accept() => {
                 match accept_res {
-                    Ok((stream, peer_addr)) => {
-                        info!(peer = %peer_addr, "Accepted loopback WebSocket connection");
+                    Ok((mut stream, peer_addr)) => {
                         let eng = engine.clone();
                         let peer_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            match tokio_tungstenite::accept_async(stream).await {
+                            match try_handle_http_ping(&mut stream).await {
+                                Ok(true) => {
+                                    debug!(peer = %peer_addr, "Served HTTP /ping health check");
+                                    return;
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    debug!(peer = %peer_addr, error = %err, "Failed peeking incoming HTTP connection");
+                                    return;
+                                }
+                            }
+
+                            info!(peer = %peer_addr, "Accepted WebSocket connection");
+                            let captured_node_id: Arc<Mutex<Option<String>>> =
+                                Arc::new(Mutex::new(None));
+                            let capture_slot = Arc::clone(&captured_node_id);
+
+                            let handshake = tokio_tungstenite::accept_hdr_async(
+                                stream,
+                                move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                                    let path = req.uri().path();
+                                    if !matches!(path, "/" | "/ws" | "/v1/ws") {
+                                        let mut err_resp = ErrorResponse::new(Some(
+                                            "Not Found".to_string(),
+                                        ));
+                                        *err_resp.status_mut() = StatusCode::NOT_FOUND;
+                                        return Err(err_resp);
+                                    }
+                                    if let Some(nid) = extract_ws_node_id_override(req) {
+                                        if let Ok(mut guard) = capture_slot.lock() {
+                                            *guard = Some(nid);
+                                        }
+                                    }
+                                    Ok(resp)
+                                },
+                            )
+                            .await;
+
+                            match handshake {
                                 Ok(ws_stream) => {
+                                    let node_id_override = captured_node_id
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.clone());
                                     let (mut ws_sink, mut ws_read) = ws_stream.split();
                                     let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
                                     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
@@ -148,7 +350,15 @@ pub async fn serve_ws(
                                         let _ = ws_sink.close().await;
                                     });
 
-                                    serve_hub_peer(eng, in_rx, out_tx, heartbeat_interval, peer_shutdown).await;
+                                    serve_hub_peer_with_node_id(
+                                        eng,
+                                        in_rx,
+                                        out_tx,
+                                        heartbeat_interval,
+                                        peer_shutdown,
+                                        node_id_override,
+                                    )
+                                    .await;
                                     reader_task.abort();
                                     writer_task.abort();
                                 }
@@ -676,6 +886,71 @@ mod tests {
         let reg: Envelope = serde_json::from_str(first.to_text().unwrap()).unwrap();
         assert_eq!(reg.message_type, "node.register");
         assert_eq!(reg.payload["nodeId"], "acpd-ws-test");
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn http_ping_and_ws_agentcore_session_header_override_node_id() {
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "acpd-default".to_string(),
+            node_name: "AgentCore Sandbox".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let srv_engine = engine.clone();
+        let server_handle = tokio::spawn(async move {
+            serve_ws(listener, srv_engine, Duration::from_secs(30), shutdown_rx)
+                .await
+                .expect("serve_ws");
+        });
+
+        // 1. Verify GET /ping returns 200 OK JSON matching AgentCore health contract.
+        let mut ping_stream = TcpStream::connect(addr).await.expect("connect ping");
+        ping_stream
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write ping");
+        let mut raw_resp = String::new();
+        ping_stream
+            .read_to_string(&mut raw_resp)
+            .await
+            .expect("read ping");
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected /ping response: {raw_resp}"
+        );
+        let (_, body) = raw_resp.split_once("\r\n\r\n").expect("http body");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(parsed["status"], "Healthy");
+        assert!(parsed["time_of_last_update"].as_u64().unwrap_or(0) > 0);
+
+        // 2. Verify GET /ws with AgentCore session header overrides nodeId in node.register.
+        let session_id = "pgw-agentcore-session-1234567890abcdef";
+        let mut req = format!("ws://{addr}/ws")
+            .into_client_request()
+            .expect("ws req");
+        req.headers_mut().insert(
+            "x-amzn-bedrock-agentcore-runtime-session-id",
+            HeaderValue::from_str(session_id).unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("connect /ws");
+        let first = ws.next().await.unwrap().unwrap();
+        let reg: Envelope = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(reg.message_type, "node.register");
+        assert_eq!(reg.payload["nodeId"], session_id);
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
