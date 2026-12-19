@@ -259,6 +259,10 @@ pub struct SessionUsage {
     /// True while a manual or automatic compaction pass is actively running.
     #[serde(default, skip_serializing_if = "is_false")]
     pub compaction_in_progress: bool,
+    /// True after a compaction completed without a post-compaction `usage_update` (e.g.
+    /// `/compact` prompt fallback), until the next turn reports fresh context occupancy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub context_usage_pending_refresh: bool,
     /// Most recent settled turn token usage breakdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_usage: Option<TokenUsage>,

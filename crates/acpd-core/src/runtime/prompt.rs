@@ -1265,6 +1265,7 @@ impl AcpdEngine {
             sess.compacting = true;
             let before =
                 (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
+            sess.compaction_tokens_before = before;
             let cid = sess.state.next_entry_id("compact");
             let now = now_rfc3339();
             let ops = sess.state.apply_compaction_transition(
@@ -1362,22 +1363,33 @@ impl AcpdEngine {
         let mut map = self.inner.sessions.lock().await;
         if let Some(sess) = map.get_mut(session_id) {
             sess.compacting = false;
+            let baseline_before = sess.compaction_tokens_before.take().or(tokens_before);
             let now = now_rfc3339();
             let raw_after =
                 (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
-            // Advance the anti-loop watermark to the post-compaction `context_used` (even if an
-            // upstream summarization call temporarily reported a higher intermediate `usage_update`)
-            // so the very next turn cannot immediately re-trigger back-to-back auto-compaction.
-            if let Some(cur) = raw_after {
-                sess.last_auto_compacted_context_used = Some(cur);
-            }
             // When synthesizing completion after a `/compact` fallback without a native upstream
             // `compaction_update`, omit `tokens_after` if the observed `usage_update` did not shrink
             // (typically the summarization prompt itself), avoiding a misleading "X -> larger Y" delta.
-            let display_after = match (tokens_before, raw_after) {
+            let display_after = match (baseline_before, raw_after) {
                 (Some(before), Some(after)) if after >= before => None,
                 (_, after) => after,
             };
+            // When compaction completed cleanly on a provider that does not emit a post-compaction
+            // shrunk `usage_update` until the next prompt turn (e.g. `/compact` prompt fallback),
+            // clear the stale pre-compaction occupancy and mark it pending refresh so the status
+            // bar does not stay glowing red at the pre-compaction level.
+            let needs_pending_refresh = matches!(outcome, CompactionOutcome::Completed(_))
+                && baseline_before.is_some()
+                && display_after.is_none();
+            if needs_pending_refresh {
+                sess.state.usage.context_used = 0;
+                sess.state.usage.context_usage_pending_refresh = true;
+                sess.last_auto_compacted_context_used = None;
+            } else if let Some(cur) = raw_after {
+                // Advance the anti-loop watermark to the post-compaction `context_used` so the
+                // very next turn cannot immediately re-trigger back-to-back auto-compaction.
+                sess.last_auto_compacted_context_used = Some(cur);
+            }
             // If upstream already emitted a terminal CompactionUpdate, only reconcile flag/usage.
             let still_in_progress = sess.state.entries.iter().rev().any(|e| {
                 matches!(
@@ -1396,7 +1408,7 @@ impl AcpdEngine {
                         crate::acp::CompactionStatus::Completed,
                         trigger,
                         summary.clone(),
-                        tokens_before,
+                        baseline_before,
                         display_after,
                         None,
                         &now,
@@ -1408,7 +1420,7 @@ impl AcpdEngine {
                         crate::acp::CompactionStatus::Cancelled,
                         trigger,
                         None,
-                        tokens_before,
+                        baseline_before,
                         display_after,
                         None,
                         &now,
@@ -1420,14 +1432,14 @@ impl AcpdEngine {
                         crate::acp::CompactionStatus::Failed,
                         trigger,
                         None,
-                        tokens_before,
+                        baseline_before,
                         display_after,
                         Some(err.to_string()),
                         &now,
                     )
                 }
                 _ => {
-                    if sess.state.usage.compaction_in_progress {
+                    if sess.state.usage.compaction_in_progress || needs_pending_refresh {
                         sess.state.usage.compaction_in_progress = false;
                         vec![TranscriptDeltaOp::UsageUpdate {
                             usage: sess.state.usage.clone(),

@@ -338,6 +338,9 @@ pub(super) struct ManagedSession {
     pub(super) telemetry: TurnTelemetryTracker,
     /// Guard preventing concurrent manual/automatic compaction passes on this session.
     pub(super) compacting: bool,
+    /// Pre-compaction `context_used` baseline captured at compaction start so inflated
+    /// summarization-turn `usage_update` frames do not overwrite live occupancy upward.
+    pub(super) compaction_tokens_before: Option<u64>,
     /// Context token count at the last post-turn auto-compaction trigger (anti-loop guard).
     pub(super) last_auto_compacted_context_used: Option<u64>,
     /// Upstream-advertised effective compaction ceiling, if provided via `usage_update` metadata.
@@ -393,6 +396,7 @@ impl ManagedSession {
             compaction_policy: CompactionPolicy::default(),
             telemetry: TurnTelemetryTracker::default(),
             compacting: false,
+            compaction_tokens_before: None,
             last_auto_compacted_context_used: None,
             upstream_effective_compact_limit: None,
         }

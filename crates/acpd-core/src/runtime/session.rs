@@ -222,6 +222,12 @@ impl AcpdEngine {
         state.config_options = req.config_options;
         state.refresh_header_config_fields();
         state.available_commands = req.available_commands;
+        if let Some(usage) = req.usage {
+            let mut usage = *usage;
+            usage.compaction_in_progress = false;
+            usage.live_tps = None;
+            state.usage = usage;
+        }
         state.seq = req.initial_seq;
         state.sync_entry_counter_from_hydrated();
 
@@ -384,6 +390,10 @@ impl AcpdEngine {
             }
             sess.state.header.updated_at = Some(now_rfc3339());
             self.push_ops_and_maybe_flush(sess, ops);
+            if let Some(batch) = sess.coalescer.flush(&req.session_id, sess.state.next_seq()) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
             sess.state.header.clone()
         };
 

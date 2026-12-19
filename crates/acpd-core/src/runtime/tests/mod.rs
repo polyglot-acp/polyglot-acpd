@@ -2273,3 +2273,336 @@ async fn compaction_queues_concurrent_prompts_prevents_inflated_reloop_and_recor
     .await
     .expect("cancelled manual compaction recorded Cancelled status");
 }
+
+#[tokio::test]
+async fn compaction_ignores_inflated_summarization_usage_and_marks_pending_refresh_until_next_turn()
+{
+    struct PendingRefreshMockFactory;
+
+    impl AgentTransportFactory for PendingRefreshMockFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut lines = tokio::io::BufReader::new(server_read).lines();
+                    let mut turn = 0u32;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(frame) = serde_json::from_str::<crate::acp::JsonRpcFrame>(&line)
+                        else {
+                            continue;
+                        };
+                        match frame.method.as_deref() {
+                            Some("initialize") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "protocolVersion": 1 }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            Some("session/new") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": "acp-pending-refresh" }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            Some("session/prompt") => {
+                                turn += 1;
+                                let text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p["prompt"][0]["text"].as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let (used, reply) = if text == "/compact" {
+                                    (415_154u64, "Compacted.")
+                                } else if turn == 1 {
+                                    (409_994u64, "Heavy reply.")
+                                } else {
+                                    (34_323u64, "Post-compaction reply.")
+                                };
+                                let usage = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-pending-refresh",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "used": used,
+                                            "size": 1_000_000
+                                        }
+                                    }
+                                });
+                                let _ = server_write
+                                    .write_all(format!("{usage}\n").as_bytes())
+                                    .await;
+                                let chunk = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-pending-refresh",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": reply }
+                                        }
+                                    }
+                                });
+                                let _ = server_write
+                                    .write_all(format!("{chunk}\n").as_bytes())
+                                    .await;
+                                let done = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{done}\n").as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                        let _ = server_write.flush().await;
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let yaml = include_str!("../../../../../spec/providers/antigravity.yaml");
+    let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-pending-refresh".to_string(),
+            node_name: "Pending Refresh Test".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        },
+        Arc::new(PendingRefreshMockFactory),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-pending",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 200000,
+                    "forwardNativeEnv": true
+                }
+            }),
+        ))
+        .await;
+    let session_id = loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("create-pending") {
+            break ev.payload["session"]["id"].as_str().unwrap().to_string();
+        }
+    };
+
+    engine
+        .handle_envelope(Envelope::new(
+            "p-heavy",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "prompt": "Heavy turn" }),
+        ))
+        .await;
+
+    // Wait for auto-compaction to complete cleanly.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let map = engine.inner.sessions.lock().await;
+                let s = map.get(&session_id).unwrap();
+                !s.compacting
+                    && s.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::Compaction {
+                                status: crate::acp::CompactionStatus::Completed,
+                                ..
+                            }
+                        )
+                    })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("auto-compaction settled");
+
+    // Context usage must NOT stay inflated at 415,154; it resets to 0 with pending-refresh flag.
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get(&session_id).unwrap();
+        assert_eq!(s.state.usage.context_used, 0);
+        assert!(s.state.usage.context_usage_pending_refresh);
+        assert_eq!(s.state.usage.effective_compact_limit, Some(200_000));
+    }
+
+    // Next normal turn clears pending-refresh and restores the real post-compaction token count.
+    engine
+        .handle_envelope(Envelope::new(
+            "p-next",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "prompt": "Next turn" }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let map = engine.inner.sessions.lock().await;
+                let s = map.get(&session_id).unwrap();
+                s.state.header.status == SessionStatus::Idle
+                    && s.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage { text, .. }
+                                if text.contains("Post-compaction reply.")
+                        )
+                    })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("post-compaction turn completed");
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get(&session_id).unwrap();
+        assert_eq!(s.state.usage.context_used, 34_323);
+        assert!(!s.state.usage.context_usage_pending_refresh);
+    }
+}
+
+#[tokio::test]
+async fn hydrate_with_usage_and_update_compaction_policy_updates_effective_limit_immediately() {
+    struct UnusedFactory;
+
+    impl AgentTransportFactory for UnusedFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            Box::pin(async move { Err(crate::error::AcpdError::Protocol("unused".to_string())) })
+        }
+    }
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-hydrate-usage".to_string(),
+            node_name: "Hydrate Usage Test".to_string(),
+            manifests: vec![fake_manifest("agy")],
+            ..Default::default()
+        },
+        Arc::new(UnusedFactory),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "hyd-1",
+            "session.hydrate",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-hydrate-usage",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "title": "Hydrated usage",
+                "usage": {
+                    "contextUsed": 116000,
+                    "contextSize": 1000000,
+                    "effectiveCompactLimit": 200000
+                },
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetPercent": 25,
+                    "forwardNativeEnv": true
+                }
+            }),
+        ))
+        .await;
+    loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("hyd-1") {
+            break;
+        }
+    }
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get("sess-hydrate-usage").unwrap();
+        assert_eq!(s.state.usage.context_size, 1_000_000);
+        assert_eq!(s.state.usage.effective_compact_limit, Some(250_000));
+    }
+
+    // Switching back to native default must clear effective_compact_limit and emit UsageUpdate immediately.
+    engine
+        .handle_envelope(Envelope::new(
+            "upd-native",
+            "session.update",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-hydrate-usage",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": false,
+                    "forwardNativeEnv": false
+                }
+            }),
+        ))
+        .await;
+    let mut saw_cleared_usage = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta" {
+                if let Some(ops) = ev.payload["ops"].as_array() {
+                    if ops.iter().any(|op| {
+                        op["op"] == "usage_update" && op["usage"]["effectiveCompactLimit"].is_null()
+                    }) {
+                        saw_cleared_usage = true;
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("received immediate UsageUpdate delta clearing effectiveCompactLimit");
+    assert!(saw_cleared_usage);
+}

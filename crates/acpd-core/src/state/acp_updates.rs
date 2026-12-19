@@ -108,6 +108,7 @@ impl SessionState {
                 ..
             } => {
                 self.usage.context_used = *used;
+                self.usage.context_usage_pending_refresh = false;
                 if *size > 0 {
                     self.usage.context_size = *size;
                 }
@@ -933,6 +934,7 @@ impl SessionState {
         self.usage.compaction_in_progress = next_in_progress;
         if let Some(after) = tokens_after {
             self.usage.context_used = after;
+            self.usage.context_usage_pending_refresh = false;
         }
 
         // Update matching compaction entry by ID, or the latest in-progress compaction boundary.

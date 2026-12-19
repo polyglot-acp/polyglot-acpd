@@ -211,6 +211,10 @@ pub struct SessionHydrateRequest {
     /// Optional dual-track auto-compaction policy restored with the session (`ADR 0004`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
+    /// Optional persisted session usage snapshot restored with the session so percentage-based
+    /// compaction budgets resolve accurately before the next live `usage_update`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<crate::hub::SessionUsage>>,
 }
 
 /// `session.update` request payload.

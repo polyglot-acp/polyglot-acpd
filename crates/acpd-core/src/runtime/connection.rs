@@ -623,7 +623,63 @@ impl AcpdEngine {
                                             last_stop_reason: None,
                                         });
                                     }
-                                    ops.extend(sess.state.apply_update(&parsed, &now));
+                                    let is_inflated_compaction_usage = sess.compacting
+                                        && matches!(
+                                            &parsed,
+                                            crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                                used,
+                                                ..
+                                            } if {
+                                                let baseline = sess
+                                                    .compaction_tokens_before
+                                                    .unwrap_or(sess.state.usage.context_used);
+                                                baseline > 0 && *used >= baseline
+                                            }
+                                        );
+                                    if is_inflated_compaction_usage {
+                                        if let crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                            size,
+                                            cost_amount,
+                                            cost_currency,
+                                            effective_limit,
+                                            ..
+                                        } = &parsed
+                                        {
+                                            let mut meta_changed = false;
+                                            if *size > 0 && sess.state.usage.context_size != *size {
+                                                sess.state.usage.context_size = *size;
+                                                meta_changed = true;
+                                            }
+                                            if cost_amount.is_some()
+                                                && sess.state.usage.cost_amount != *cost_amount
+                                            {
+                                                sess.state.usage.cost_amount = *cost_amount;
+                                                meta_changed = true;
+                                            }
+                                            if cost_currency.is_some()
+                                                && sess.state.usage.cost_currency != *cost_currency
+                                            {
+                                                sess.state.usage.cost_currency =
+                                                    cost_currency.clone();
+                                                meta_changed = true;
+                                            }
+                                            if effective_limit.is_some()
+                                                && sess.state.usage.effective_compact_limit
+                                                    != *effective_limit
+                                            {
+                                                sess.state.usage.effective_compact_limit =
+                                                    *effective_limit;
+                                                meta_changed = true;
+                                            }
+                                            if meta_changed {
+                                                ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                    usage: sess.state.usage.clone(),
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        ops.extend(sess.state.apply_update(&parsed, &now));
+                                    }
                                     if matches!(
                                         parsed,
                                         crate::acp::ParsedSessionUpdate::UsageUpdate { .. }
