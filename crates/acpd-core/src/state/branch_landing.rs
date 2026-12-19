@@ -214,14 +214,16 @@ impl SessionState {
     /// `ToolCall` in `Failed` state.
     pub fn has_branch_failed_tool_call(&self, branch_id: &str) -> bool {
         let start = self.latest_branch_turn_start(branch_id);
-        self.entries[start..].iter().any(|e| match e {
-            TranscriptEntry::ToolCall {
-                status: ToolCallStatus::Failed,
-                branch_id: Some(bid),
-                detached: false,
-                ..
-            } if bid == branch_id => true,
-            _ => false,
+        self.entries[start..].iter().any(|e| {
+            matches!(
+                e,
+                TranscriptEntry::ToolCall {
+                    status: ToolCallStatus::Failed,
+                    branch_id: Some(bid),
+                    detached: false,
+                    ..
+                } if bid == branch_id
+            )
         })
     }
 

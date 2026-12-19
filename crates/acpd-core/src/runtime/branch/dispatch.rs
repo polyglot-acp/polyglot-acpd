@@ -1516,11 +1516,12 @@ pub(crate) fn resolve_branch_turn_completion(
     has_assistant_reply: bool,
     has_failed_tool_only: bool,
 ) -> (BranchTurnStatus, bool) {
-    let next_turn_status = if should_err || (!was_cancelled && is_still_active && has_failed_tool_only) {
-        BranchTurnStatus::Error
-    } else {
-        BranchTurnStatus::Idle
-    };
+    let next_turn_status =
+        if should_err || (!was_cancelled && is_still_active && has_failed_tool_only) {
+            BranchTurnStatus::Error
+        } else {
+            BranchTurnStatus::Idle
+        };
     let can_auto_land = auto_land
         && !has_prompt_err
         && !was_cancelled
@@ -1552,18 +1553,16 @@ mod completion_tests {
 
     #[test]
     fn denied_tool_without_prose_marks_error_and_blocks_auto_land() {
-        let (status, land) = resolve_branch_turn_completion(
-            false, false, false, true, true, false, false, true,
-        );
+        let (status, land) =
+            resolve_branch_turn_completion(false, false, false, true, true, false, false, true);
         assert_eq!(status, BranchTurnStatus::Error);
         assert!(!land);
     }
 
     #[test]
     fn normal_reply_marks_idle_and_auto_lands() {
-        let (status, land) = resolve_branch_turn_completion(
-            false, false, false, true, true, false, true, false,
-        );
+        let (status, land) =
+            resolve_branch_turn_completion(false, false, false, true, true, false, true, false);
         assert_eq!(status, BranchTurnStatus::Idle);
         assert!(land);
     }
