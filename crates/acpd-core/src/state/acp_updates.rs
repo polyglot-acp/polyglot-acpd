@@ -168,9 +168,23 @@ impl SessionState {
                     let is_fallback_title = first_prompt_fallback
                         .as_deref()
                         .is_some_and(|fb| fb == self.header.title);
+                    let is_referenced_session_title = self.entries.iter().any(|e| match e {
+                        TranscriptEntry::UserPrompt {
+                            text, attachments, ..
+                        } => {
+                            let prompt_matches = text.trim().eq_ignore_ascii_case(t);
+                            !prompt_matches
+                                && attachments.iter().any(|att| {
+                                    att.kind == crate::hub::ComposerAttachmentKind::Session
+                                        && att.display_name.trim().eq_ignore_ascii_case(t)
+                                })
+                        }
+                        _ => false,
+                    });
                     let can_accept_auto_title = self.header.custom_title.is_none()
                         && !is_multi_provider
                         && !is_polluted_handoff_title(t)
+                        && !is_referenced_session_title
                         && (is_placeholder_title(&self.header.title)
                             || is_fallback_title
                             || user_prompt_count <= 1);
@@ -759,8 +773,43 @@ impl SessionState {
                         terminal_exit_code: None,
                     });
                 }
+                TranscriptEntry::Compaction {
+                    id,
+                    status,
+                    tokens_before,
+                    tokens_after,
+                    error,
+                    ..
+                } if *status == CompactionStatus::InProgress => {
+                    if tool_terminal_status == ToolCallStatus::Failed {
+                        *status = CompactionStatus::Failed;
+                        if error.is_none() {
+                            *error = Some("Compaction interrupted before completion.".to_string());
+                        }
+                    } else {
+                        *status = CompactionStatus::Completed;
+                        if tokens_after.is_none()
+                            && self.usage.context_used > 0
+                            && tokens_before.map_or(true, |before| self.usage.context_used < before)
+                        {
+                            *tokens_after = Some(self.usage.context_used);
+                        }
+                    }
+                    let entry_id = id.clone();
+                    let updated = entry.clone();
+                    ops.push(TranscriptDeltaOp::EntryUpdate {
+                        entry_id,
+                        entry: updated,
+                    });
+                }
                 _ => {}
             }
+        }
+        if self.usage.compaction_in_progress {
+            self.usage.compaction_in_progress = false;
+            ops.push(TranscriptDeltaOp::UsageUpdate {
+                usage: self.usage.clone(),
+            });
         }
         ops
     }

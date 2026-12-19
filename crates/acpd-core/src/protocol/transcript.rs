@@ -211,7 +211,11 @@ impl CompactionPolicy {
     }
 
     /// Formats this policy for a provider's native auto-compact environment variable (`ADR 0004`).
-    pub fn to_provider_env_value(&self, env_supports_percent: bool, context_size: u64) -> Option<String> {
+    pub fn to_provider_env_value(
+        &self,
+        env_supports_percent: bool,
+        context_size: u64,
+    ) -> Option<String> {
         if !self.forward_native_env {
             return None;
         }

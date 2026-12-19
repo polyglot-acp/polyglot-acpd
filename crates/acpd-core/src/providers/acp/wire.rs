@@ -474,7 +474,12 @@ pub enum CompactionStatus {
 
 impl CompactionStatus {
     pub fn from_wire(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        match raw
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "in_progress" | "inprogress" | "running" | "started" | "starting" => Self::InProgress,
             "failed" | "error" => Self::Failed,
             "cancelled" | "canceled" => Self::Cancelled,
@@ -500,7 +505,12 @@ pub enum CompactionTrigger {
 
 impl CompactionTrigger {
     pub fn from_wire(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        match raw
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "manual" | "user" | "command" => Self::Manual,
             "auto" | "automatic" | "threshold" | "post_turn" => Self::Auto,
             "idle" | "cache_expiry" => Self::Idle,
@@ -774,7 +784,9 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
             let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
             let cost_obj = update.get("cost").and_then(Value::as_object);
-            let cost_amount = cost_obj.and_then(|c| c.get("amount")).and_then(Value::as_f64);
+            let cost_amount = cost_obj
+                .and_then(|c| c.get("amount"))
+                .and_then(Value::as_f64);
             let cost_currency = cost_obj
                 .and_then(|c| c.get("currency"))
                 .and_then(Value::as_str)
@@ -795,8 +807,10 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                             .or_else(|| m.get("autoCompactLimit"))
                             .or_else(|| m.get("auto_compact_limit"))
                             .or_else(|| {
-                                m.get("antigravity")
-                                    .and_then(|a| a.get("autoCompactLimit").or_else(|| a.get("effectiveLimit")))
+                                m.get("antigravity").and_then(|a| {
+                                    a.get("autoCompactLimit")
+                                        .or_else(|| a.get("effectiveLimit"))
+                                })
                             })
                     })
                 })

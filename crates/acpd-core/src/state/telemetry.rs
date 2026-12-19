@@ -35,29 +35,27 @@ pub fn compute_cache_breakdown(usage: &TokenUsage) -> Option<CacheBreakdown> {
     let output = usage.output_tokens.unwrap_or(0);
     let reported_total = usage.total_tokens.unwrap_or(0);
 
-    let input_includes_cached = if reported_total > 0 && cached_total > 0 && raw_input >= cached_total
-    {
-        // Check both conventions with and without thought tokens counted in totalTokens.
-        let excl_no_thought = raw_input
-            .saturating_add(cached_total)
-            .saturating_add(output)
-            .abs_diff(reported_total);
-        let excl_with_thought = raw_input
-            .saturating_add(cached_total)
-            .saturating_add(thought)
-            .saturating_add(output)
-            .abs_diff(reported_total);
-        let incl_no_thought = raw_input
-            .saturating_add(output)
-            .abs_diff(reported_total);
-        let incl_with_thought = raw_input
-            .saturating_add(thought)
-            .saturating_add(output)
-            .abs_diff(reported_total);
-        incl_no_thought.min(incl_with_thought) < excl_no_thought.min(excl_with_thought)
-    } else {
-        false
-    };
+    let input_includes_cached =
+        if reported_total > 0 && cached_total > 0 && raw_input >= cached_total {
+            // Check both conventions with and without thought tokens counted in totalTokens.
+            let excl_no_thought = raw_input
+                .saturating_add(cached_total)
+                .saturating_add(output)
+                .abs_diff(reported_total);
+            let excl_with_thought = raw_input
+                .saturating_add(cached_total)
+                .saturating_add(thought)
+                .saturating_add(output)
+                .abs_diff(reported_total);
+            let incl_no_thought = raw_input.saturating_add(output).abs_diff(reported_total);
+            let incl_with_thought = raw_input
+                .saturating_add(thought)
+                .saturating_add(output)
+                .abs_diff(reported_total);
+            incl_no_thought.min(incl_with_thought) < excl_no_thought.min(excl_with_thought)
+        } else {
+            false
+        };
 
     let uncached_input = if input_includes_cached {
         raw_input.saturating_sub(cached_total)
@@ -226,9 +224,8 @@ impl TurnTelemetryTracker {
                 let sum = out.saturating_add(thought);
                 (sum > 0).then_some(sum as f64)
             });
-            let tokens = exact_tokens.or_else(|| {
-                (self.streamed_est_tokens >= 1.0).then_some(self.streamed_est_tokens)
-            });
+            let tokens = exact_tokens
+                .or_else(|| (self.streamed_est_tokens >= 1.0).then_some(self.streamed_est_tokens));
             tokens.map(|t| ((t / gen_secs) * 10.0).round() / 10.0)
         } else {
             None

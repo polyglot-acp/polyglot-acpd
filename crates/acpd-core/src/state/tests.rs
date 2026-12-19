@@ -946,9 +946,9 @@ fn compaction_update_and_cache_rollup_track_lifecycle_and_budget() {
     let done_ops = st.apply_update(&parse_session_update(&c_done), now);
     assert!(!st.usage.compaction_in_progress);
     assert_eq!(st.usage.context_used, 24_000);
-    assert!(done_ops
-        .iter()
-        .any(|o| matches!(o, TranscriptDeltaOp::EntryUpdate { entry_id, .. } if entry_id == "cmp-1")));
+    assert!(done_ops.iter().any(
+        |o| matches!(o, TranscriptDeltaOp::EntryUpdate { entry_id, .. } if entry_id == "cmp-1")
+    ));
     assert_eq!(st.entries.len(), 1);
 
     // 3. CompactionPolicy resolves absolute & percentage limits + native env format.
@@ -975,7 +975,118 @@ fn compaction_update_and_cache_rollup_track_lifecycle_and_budget() {
         Some("25%")
     );
     assert_eq!(
-        policy_pct.to_provider_env_value(false, 1_000_000).as_deref(),
+        policy_pct
+            .to_provider_env_value(false, 1_000_000)
+            .as_deref(),
         Some("250000")
     );
+}
+
+#[test]
+fn session_info_update_ignores_parroted_referenced_session_title_and_accepts_distinct_title() {
+    let now = "2026-12-20T01:20:00Z";
+    let mut state = SessionState::new(
+        "s-ref-title",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Untitled session",
+        now,
+    );
+    state.apply_user_prompt_rich(
+        "Inspect why compaction stalled".to_string(),
+        now,
+        false,
+        vec![crate::hub::PromptAttachmentSummary {
+            kind: crate::hub::ComposerAttachmentKind::Session,
+            display_name: "IaC Architecture Overhaul".to_string(),
+            path: None,
+            size_label: None,
+            source_session_id: Some("sess-orig".to_string()),
+            source_entry_id: None,
+            source_entry_ids: Vec::new(),
+            turn_index: None,
+            end_turn_index: None,
+            quoted_text: None,
+            comment: None,
+            project_name: Some("demo-app".to_string()),
+            workspace_path: None,
+        }],
+        None,
+        None,
+        None,
+        None,
+        Some(0),
+        None,
+    );
+    assert_eq!(state.header.title, "Inspect why compaction stalled");
+
+    // Upstream auto-title parroting the referenced session's title MUST be rejected.
+    let parroted = state.apply_update(
+        &ParsedSessionUpdate::SessionInfoUpdate {
+            title: Some("IaC Architecture Overhaul".to_string()),
+            thread_status: None,
+            goal: None,
+        },
+        now,
+    );
+    assert!(parroted.is_empty());
+    assert_eq!(state.header.title, "Inspect why compaction stalled");
+
+    // A genuinely distinct AI-generated title still upgrades the fallback title cleanly.
+    let distinct = state.apply_update(
+        &ParsedSessionUpdate::SessionInfoUpdate {
+            title: Some("Compaction Stall Diagnosis".to_string()),
+            thread_status: None,
+            goal: None,
+        },
+        now,
+    );
+    assert_eq!(state.header.title, "Compaction Stall Diagnosis");
+    assert!(distinct.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::TitleUpdate { title } if title == "Compaction Stall Diagnosis"
+    )));
+}
+
+#[test]
+fn finalize_open_entries_settles_lingering_in_progress_compaction() {
+    let now = "2026-12-20T01:20:00Z";
+    let mut state = SessionState::new(
+        "s-compact-finalize",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Compact Finalize",
+        now,
+    );
+    state.apply_compaction_transition(
+        Some("compact_1"),
+        crate::acp::CompactionStatus::InProgress,
+        crate::acp::CompactionTrigger::Auto,
+        None,
+        Some(230_000),
+        None,
+        None,
+        now,
+    );
+    assert!(state.usage.compaction_in_progress);
+
+    let ops = state.finalize_all_open_entries(now, crate::acp::ToolCallStatus::Failed);
+    assert!(!state.usage.compaction_in_progress);
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::EntryUpdate {
+            entry_id,
+            entry: TranscriptEntry::Compaction {
+                status: crate::acp::CompactionStatus::Failed,
+                ..
+            }
+        } if entry_id == "compact_1"
+    )));
+    assert!(ops.iter().any(
+        |op| matches!(op, TranscriptDeltaOp::UsageUpdate { usage } if !usage.compaction_in_progress)
+    ));
 }

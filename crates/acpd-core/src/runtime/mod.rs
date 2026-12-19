@@ -625,9 +625,7 @@ impl AcpdEngine {
             InboundCommand::SessionSwitchProvider(req) => {
                 self.handle_session_switch_provider(corr_id, req).await
             }
-            InboundCommand::SessionCompact(req) => {
-                self.handle_session_compact(corr_id, req).await
-            }
+            InboundCommand::SessionCompact(req) => self.handle_session_compact(corr_id, req).await,
             InboundCommand::SessionGoalControl(req) => {
                 self.handle_session_goal_control(corr_id, req).await
             }

@@ -1626,7 +1626,8 @@ fn cross_turn_quote_attachment_preserves_comment_and_turn_range() {
 }
 
 #[tokio::test]
-async fn dual_track_compaction_forwards_native_env_runs_post_turn_auto_compact_and_manual_compact() {
+async fn dual_track_compaction_forwards_native_env_runs_post_turn_auto_compact_and_manual_compact()
+{
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1685,9 +1686,8 @@ async fn dual_track_compaction_forwards_native_env_runs_post_turn_auto_compact_a
                                         "agentInfo": { "name": "Mock AGY", "version": "1.6.0" }
                                     }
                                 });
-                                let _ = server_write
-                                    .write_all(format!("{resp}\n").as_bytes())
-                                    .await;
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
                             }
                             Some("session/new") => {
                                 let resp = json!({
@@ -1695,9 +1695,8 @@ async fn dual_track_compaction_forwards_native_env_runs_post_turn_auto_compact_a
                                     "id": frame.id,
                                     "result": { "sessionId": "acp-compact-1" }
                                 });
-                                let _ = server_write
-                                    .write_all(format!("{resp}\n").as_bytes())
-                                    .await;
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
                             }
                             Some("session/prompt") => {
                                 let prompt_text = frame
@@ -1913,4 +1912,364 @@ async fn dual_track_compaction_forwards_native_env_runs_post_turn_auto_compact_a
             }
         )));
     }
+}
+
+#[tokio::test]
+async fn compaction_queues_concurrent_prompts_prevents_inflated_reloop_and_records_cancelled() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let captured_prompts: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let release_compact = Arc::new(tokio::sync::Notify::new());
+
+    struct SerializedCompactMockFactory {
+        prompts_out: Arc<StdMutex<Vec<String>>>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        compact_started: Arc<tokio::sync::Notify>,
+        release_compact: Arc<tokio::sync::Notify>,
+    }
+
+    impl AgentTransportFactory for SerializedCompactMockFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            let prompts_out = self.prompts_out.clone();
+            let in_flight = self.in_flight.clone();
+            let max_in_flight = self.max_in_flight.clone();
+            let compact_started = self.compact_started.clone();
+            let release_compact = self.release_compact.clone();
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (client_write, server_read) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_read);
+                    let mut line = String::new();
+                    let mut compact_count = 0usize;
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                            Ok(f) => f,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        match frame.method.as_deref() {
+                            Some("initialize") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {},
+                                        "agentInfo": { "name": "Mock AGY", "version": "1.6.0" }
+                                    }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            Some("session/new") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": "acp-compact-serial" }
+                                });
+                                let _ =
+                                    server_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            Some("session/prompt") => {
+                                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+
+                                let prompt_text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("prompt"))
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|b| b.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                prompts_out.lock().unwrap().push(prompt_text.clone());
+
+                                if prompt_text.starts_with("/compact") {
+                                    compact_count += 1;
+                                    if compact_count == 1 {
+                                        compact_started.notify_one();
+                                        release_compact.notified().await;
+                                        // Simulate upstream emitting an inflated summarization-call usage_update
+                                        // (231,591 -> 238,090) without shrinking before returning.
+                                        let inflated = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-compact-serial",
+                                                "update": {
+                                                    "sessionUpdate": "usage_update",
+                                                    "used": 238090,
+                                                    "size": 1048576
+                                                }
+                                            }
+                                        });
+                                        let _ = server_write
+                                            .write_all(format!("{inflated}\n").as_bytes())
+                                            .await;
+                                        let done = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": frame.id,
+                                            "result": { "stopReason": "end_turn" }
+                                        });
+                                        let _ = server_write
+                                            .write_all(format!("{done}\n").as_bytes())
+                                            .await;
+                                    } else {
+                                        let done = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": frame.id,
+                                            "result": { "stopReason": "cancelled" }
+                                        });
+                                        let _ = server_write
+                                            .write_all(format!("{done}\n").as_bytes())
+                                            .await;
+                                    }
+                                } else if prompt_text == "Heavy turn" {
+                                    let usage = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-compact-serial",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 231591,
+                                                "size": 1048576
+                                            }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{usage}\n").as_bytes())
+                                        .await;
+                                    let done = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "stopReason": "end_turn" }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{done}\n").as_bytes())
+                                        .await;
+                                } else {
+                                    // Follow-up prompt runs strictly after compaction finishes;
+                                    // usage remains at 238090 and MUST NOT re-trigger auto-compact.
+                                    let chunk = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-compact-serial",
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Follow-up handled cleanly." }
+                                            }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{chunk}\n").as_bytes())
+                                        .await;
+                                    let done = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "stopReason": "end_turn" }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{done}\n").as_bytes())
+                                        .await;
+                                }
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            _ => {}
+                        }
+                        let _ = server_write.flush().await;
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let yaml = include_str!("../../../../../spec/providers/antigravity.yaml");
+    let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-compact-serial".to_string(),
+            node_name: "Compact Serial Test".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        },
+        Arc::new(SerializedCompactMockFactory {
+            prompts_out: captured_prompts.clone(),
+            in_flight: in_flight.clone(),
+            max_in_flight: max_in_flight.clone(),
+            compact_started: compact_started.clone(),
+            release_compact: release_compact.clone(),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-serial",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 200000,
+                    "forwardNativeEnv": true
+                }
+            }),
+        ))
+        .await;
+    let session_id = loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("create-serial") {
+            break ev.payload["session"]["id"].as_str().unwrap().to_string();
+        }
+    };
+
+    engine
+        .handle_envelope(Envelope::new(
+            "p1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "prompt": "Heavy turn" }),
+        ))
+        .await;
+
+    // Wait until post-turn auto-compaction is actively in-flight on the upstream session.
+    tokio::time::timeout(Duration::from_secs(5), compact_started.notified())
+        .await
+        .expect("auto-compaction started");
+
+    // Send a follow-up prompt WHILE compaction is active; it MUST queue rather than collide.
+    engine
+        .handle_envelope(Envelope::new(
+            "p2",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "prompt": "Follow-up during compact" }),
+        ))
+        .await;
+    let p2_ack = loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("p2") {
+            break ev;
+        }
+    };
+    assert_eq!(p2_ack.payload["detail"].as_str(), Some("queued"));
+
+    // Release compaction; queued follow-up must automatically drain and finish with zero re-compact.
+    release_compact.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let map = engine.inner.sessions.lock().await;
+                let s = map.get(&session_id).unwrap();
+                !s.compacting
+                    && s.state.header.status == SessionStatus::Idle
+                    && s.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage { text, .. }
+                                if text.contains("Follow-up handled cleanly.")
+                        )
+                    })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queued follow-up drained cleanly after compaction");
+
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(
+            *prompts,
+            vec!["Heavy turn", "/compact", "Follow-up during compact"]
+        );
+    }
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get(&session_id).unwrap();
+        // Inflated intermediate usage_update (238,090 > 231,591) must NOT be recorded as tokens_after.
+        assert!(s.state.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Compaction {
+                status: crate::acp::CompactionStatus::Completed,
+                trigger: crate::acp::CompactionTrigger::Auto,
+                tokens_before: Some(231_591),
+                tokens_after: None,
+                ..
+            }
+        )));
+    }
+
+    // Trigger manual compaction that upstream returns with StopReason::Cancelled;
+    // entry MUST record CompactionStatus::Cancelled rather than Completed.
+    engine
+        .handle_envelope(Envelope::new(
+            "manual-cancel",
+            "session.compact",
+            now_rfc3339(),
+            json!({ "sessionId": session_id }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let map = engine.inner.sessions.lock().await;
+                let s = map.get(&session_id).unwrap();
+                !s.compacting
+                    && s.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::Compaction {
+                                status: crate::acp::CompactionStatus::Cancelled,
+                                trigger: crate::acp::CompactionTrigger::Manual,
+                                ..
+                            }
+                        )
+                    })
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cancelled manual compaction recorded Cancelled status");
 }

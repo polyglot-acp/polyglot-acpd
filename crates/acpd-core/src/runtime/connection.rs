@@ -543,10 +543,11 @@ impl AcpdEngine {
                                             text,
                                             ..
                                         } => {
-                                            if let Some(live_tps) = sess
-                                                .telemetry
-                                                .on_stream_chunk(now_inst, text, telemetry_cfg)
-                                            {
+                                            if let Some(live_tps) = sess.telemetry.on_stream_chunk(
+                                                now_inst,
+                                                text,
+                                                telemetry_cfg,
+                                            ) {
                                                 sess.state.usage.live_tps = Some(live_tps);
                                                 ops.push(TranscriptDeltaOp::UsageUpdate {
                                                     usage: sess.state.usage.clone(),
@@ -584,13 +585,10 @@ impl AcpdEngine {
                                             }
                                         }
                                         crate::acp::ParsedSessionUpdate::UsageUpdate {
-                                            effective_limit,
+                                            effective_limit: Some(limit),
                                             ..
                                         } => {
-                                            if effective_limit.is_some() {
-                                                sess.upstream_effective_compact_limit =
-                                                    *effective_limit;
-                                            }
+                                            sess.upstream_effective_compact_limit = Some(*limit);
                                         }
                                         _ => {}
                                     }
@@ -727,6 +725,8 @@ impl AcpdEngine {
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
                             let was_live = sess.live.take().is_some();
+                            let was_compacting =
+                                sess.compacting || sess.state.usage.compaction_in_progress;
                             sess.telemetry.reset();
                             sess.compacting = false;
                             sess.state.usage.compaction_in_progress = false;
@@ -765,6 +765,11 @@ impl AcpdEngine {
                                     ),
                                     last_stop_reason: None,
                                 });
+                                if was_compacting {
+                                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                                        usage: sess.state.usage.clone(),
+                                    });
+                                }
                                 if bg_dirty {
                                     ops.push(sess.background_tasks_replace_op());
                                 }
@@ -772,8 +777,18 @@ impl AcpdEngine {
                                     ops.push(sess.steer_state_update_op());
                                 }
                                 engine.push_ops_and_maybe_flush(sess, ops);
-                            } else if bg_dirty || steer_was_active {
+                            } else if was_compacting || bg_dirty || steer_was_active {
                                 let mut ops = Vec::new();
+                                if was_compacting {
+                                    let now = now_rfc3339();
+                                    ops.extend(sess.state.finalize_all_open_entries(
+                                        &now,
+                                        crate::acp::ToolCallStatus::Failed,
+                                    ));
+                                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                                        usage: sess.state.usage.clone(),
+                                    });
+                                }
                                 if bg_dirty {
                                     ops.push(sess.background_tasks_replace_op());
                                 }
