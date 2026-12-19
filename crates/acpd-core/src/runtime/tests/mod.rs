@@ -1624,3 +1624,293 @@ fn cross_turn_quote_attachment_preserves_comment_and_turn_range() {
         Some("Please unify these two steps")
     );
 }
+
+#[tokio::test]
+async fn dual_track_compaction_forwards_native_env_runs_post_turn_auto_compact_and_manual_compact() {
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let captured_env: Arc<StdMutex<BTreeMap<String, String>>> =
+        Arc::new(StdMutex::new(BTreeMap::new()));
+    let captured_prompts: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let captured_init_caps: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
+
+    struct CompactMockFactory {
+        env_out: Arc<StdMutex<BTreeMap<String, String>>>,
+        prompts_out: Arc<StdMutex<Vec<String>>>,
+        caps_out: Arc<StdMutex<Option<Value>>>,
+    }
+
+    impl AgentTransportFactory for CompactMockFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+            *self.env_out.lock().unwrap() = env_overrides.clone();
+            let prompts_out = self.prompts_out.clone();
+            let caps_out = self.caps_out.clone();
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (client_write, server_read) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(server_read);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                            Ok(f) => f,
+                            Err(_) => {
+                                line.clear();
+                                continue;
+                            }
+                        };
+                        line.clear();
+                        match frame.method.as_deref() {
+                            Some("initialize") => {
+                                *caps_out.lock().unwrap() = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("clientCapabilities"))
+                                    .cloned();
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {},
+                                        "agentInfo": { "name": "Mock AGY", "version": "1.6.0" }
+                                    }
+                                });
+                                let _ = server_write
+                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .await;
+                            }
+                            Some("session/new") => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": "acp-compact-1" }
+                                });
+                                let _ = server_write
+                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .await;
+                            }
+                            Some("session/prompt") => {
+                                let prompt_text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("prompt"))
+                                    .and_then(Value::as_array)
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|b| b.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                prompts_out.lock().unwrap().push(prompt_text.clone());
+
+                                if prompt_text.starts_with("/compact") {
+                                    let reduced = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-compact-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 32000,
+                                                "size": 1048576
+                                            }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{reduced}\n").as_bytes())
+                                        .await;
+                                    let done = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": { "stopReason": "end_turn" }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{done}\n").as_bytes())
+                                        .await;
+                                } else {
+                                    let chunk = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-compact-1",
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Heavy reply." }
+                                            }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{chunk}\n").as_bytes())
+                                        .await;
+                                    // Usage crosses 200K policy threshold!
+                                    let usage = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-compact-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 215000,
+                                                "size": 1048576
+                                            }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{usage}\n").as_bytes())
+                                        .await;
+                                    let done = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": frame.id,
+                                        "result": {
+                                            "stopReason": "end_turn",
+                                            "usage": {
+                                                "inputTokens": 20000,
+                                                "cachedReadTokens": 180000,
+                                                "cachedWriteTokens": 0,
+                                                "outputTokens": 150,
+                                                "thoughtTokens": 50,
+                                                "totalTokens": 200150
+                                            }
+                                        }
+                                    });
+                                    let _ = server_write
+                                        .write_all(format!("{done}\n").as_bytes())
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                        let _ = server_write.flush().await;
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    stderr: None,
+                    child: None,
+                })
+            })
+        }
+    }
+
+    let yaml = include_str!("../../../../../spec/providers/antigravity.yaml");
+    let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-compact-test".to_string(),
+            node_name: "Compact Test".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        },
+        Arc::new(CompactMockFactory {
+            env_out: captured_env.clone(),
+            prompts_out: captured_prompts.clone(),
+            caps_out: captured_init_caps.clone(),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-compact",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "agentId": "agy",
+                "workspacePath": "/workspace/demo",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 200000,
+                    "forwardNativeEnv": true
+                }
+            }),
+        ))
+        .await;
+    let session_id = loop {
+        let ev = rx.recv().await.unwrap();
+        if ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("create-compact") {
+            break ev.payload["session"]["id"].as_str().unwrap().to_string();
+        }
+    };
+
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-heavy",
+            "prompt.send",
+            now_rfc3339(),
+            json!({ "sessionId": session_id, "prompt": "Analyze repository" }),
+        ))
+        .await;
+
+    // Wait for post-turn auto-compaction to complete and shrink context back to 32K.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let map = engine.inner.sessions.lock().await;
+                let s = map.get(&session_id).unwrap();
+                s.state.usage.context_used == 32_000
+                    && !s.compacting
+                    && !s.state.usage.compaction_in_progress
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("post-turn auto-compaction settled");
+
+    // Verify Track 1 native env passthrough & ACP v1 compaction capability opt-in.
+    assert_eq!(
+        captured_env
+            .lock()
+            .unwrap()
+            .get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+            .map(String::as_str),
+        Some("200000")
+    );
+    assert!(captured_init_caps
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.get("session"))
+        .and_then(|s| s.get("compaction"))
+        .is_some());
+
+    // Verify Track 2 sent `/compact` automatically after the heavy turn + computed 90% cache hit.
+    {
+        let prompts = captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1], "/compact");
+    }
+    {
+        let map = engine.inner.sessions.lock().await;
+        let s = map.get(&session_id).unwrap();
+        assert_eq!(s.state.usage.effective_compact_limit, Some(200_000));
+        assert!((s.state.usage.last_turn_cache_hit_ratio.unwrap() - 0.9).abs() < 1e-6);
+        assert!((s.state.usage.session_cache_hit_ratio.unwrap() - 0.9).abs() < 1e-6);
+        assert!(s.state.entries.iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Compaction {
+                status: crate::acp::CompactionStatus::Completed,
+                trigger: crate::acp::CompactionTrigger::Auto,
+                tokens_before: Some(215_000),
+                tokens_after: Some(32_000),
+                ..
+            }
+        )));
+    }
+}

@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::acp::{
-    AvailableCommand, ConfigOption, ContentBlock, GoalSnapshot, PlanEntry, StopReason, TokenUsage,
-    ToolCallContent, ToolCallLocation, ToolCallStatus,
+    AvailableCommand, CompactionStatus, CompactionTrigger, ConfigOption, ContentBlock,
+    GoalSnapshot, PlanEntry, StopReason, TokenUsage, ToolCallContent, ToolCallLocation,
+    ToolCallStatus,
 };
 
 use super::{
@@ -161,16 +162,126 @@ impl PromptAttachmentInput {
     }
 }
 
-/// Context window and token usage metrics for a session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Host-configurable dual-track auto-compaction policy for a session (`ADR 0004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionPolicy {
+    /// Enables deterministic post-turn auto-compaction in `acpd-core` once `context_used` reaches the resolved budget.
+    #[serde(default)]
+    pub post_turn_auto_compact: bool,
+    /// Optional absolute token budget (e.g. `200_000`); takes precedence over `budget_percent` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// Optional percentage (`1..=99`) of reported `context_size` used when `budget_tokens` is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_percent: Option<u8>,
+    /// When `true` (default), forwards the configured budget into the provider's native auto-compact env var if declared.
+    #[serde(default = "default_true")]
+    pub forward_native_env: bool,
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        Self {
+            post_turn_auto_compact: false,
+            budget_tokens: None,
+            budget_percent: None,
+            forward_native_env: true,
+        }
+    }
+}
+
+impl CompactionPolicy {
+    /// Resolves the concrete token budget against `context_size` (`None` if no budget is configured).
+    pub fn resolve_effective_limit(&self, context_size: u64) -> Option<u64> {
+        if let Some(tokens) = self.budget_tokens.filter(|&t| t > 0) {
+            return Some(if context_size > 0 {
+                tokens.min(context_size)
+            } else {
+                tokens
+            });
+        }
+        if let Some(pct) = self.budget_percent.filter(|&p| (1..=99).contains(&p)) {
+            if context_size > 0 {
+                let computed = ((context_size as u128) * (pct as u128) / 100) as u64;
+                return (computed > 0).then_some(computed);
+            }
+        }
+        None
+    }
+
+    /// Formats this policy for a provider's native auto-compact environment variable (`ADR 0004`).
+    pub fn to_provider_env_value(&self, env_supports_percent: bool, context_size: u64) -> Option<String> {
+        if !self.forward_native_env {
+            return None;
+        }
+        if let Some(tokens) = self.budget_tokens.filter(|&t| t > 0) {
+            return Some(tokens.to_string());
+        }
+        if let Some(pct) = self.budget_percent.filter(|&p| (1..=99).contains(&p)) {
+            if env_supports_percent {
+                return Some(format!("{pct}%"));
+            }
+            if context_size > 0 {
+                let computed = ((context_size as u128) * (pct as u128) / 100) as u64;
+                if computed > 0 {
+                    return Some(computed.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Context window, compaction state, throughput, and cache-hit telemetry for a session (`ADR 0004`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUsage {
+    /// Tokens currently occupying the active session context window.
     #[serde(default)]
     pub context_used: u64,
+    /// Raw model context window capacity reported by upstream `usage_update`.
     #[serde(default)]
     pub context_size: u64,
+    /// Active auto-compaction ceiling (resolved from `CompactionPolicy` or upstream metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_compact_limit: Option<u64>,
+    /// Optional cumulative monetary cost reported by upstream `usage_update.cost.amount`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_amount: Option<f64>,
+    /// Optional ISO-4217 currency code reported by upstream `usage_update.cost.currency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_currency: Option<String>,
+    /// True while a manual or automatic compaction pass is actively running.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compaction_in_progress: bool,
+    /// Most recent settled turn token usage breakdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_usage: Option<TokenUsage>,
+    /// Time-to-first-token (ms) measured on the most recent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_ttft_ms: Option<u64>,
+    /// Cumulative active LLM generation duration (ms) excluding tool pauses on the most recent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_generation_ms: Option<u64>,
+    /// Smoothed live streaming output throughput estimate (tokens/s) while a turn is actively streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_tps: Option<f64>,
+    /// Settled decoding throughput (tokens/s) computed at turn completion from exact output+thought tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_tps: Option<f64>,
+    /// Deterministic prompt cache hit ratio (`0.0..=1.0`) for the most recent turn (`None` when unreported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_cache_hit_ratio: Option<f64>,
+    /// Cumulative prompt cache read tokens across all settled turns in this session.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub session_cache_read_tokens: u64,
+    /// Cumulative total prompt input tokens across all settled turns with cache reporting.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub session_prompt_tokens: u64,
+    /// Cumulative session prompt cache hit ratio (`0.0..=1.0`, `None` when no turns reported cache metrics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cache_hit_ratio: Option<f64>,
 }
 
 /// Lazy header-only session metadata transmitted in `node.inventory` and `session.list`.
@@ -385,6 +496,34 @@ pub enum TranscriptEntry {
         raw_output: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        detached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detached_at_epoch: Option<u64>,
+    },
+    /// Session compaction boundary recorded in the mainline transcript (`ADR 0004`).
+    Compaction {
+        id: String,
+        timestamp: String,
+        /// Lifecycle status (`in_progress`, `completed`, `failed`, `cancelled`).
+        status: CompactionStatus,
+        /// Trigger origin (`manual`, `auto`, `idle`, `unknown`).
+        #[serde(default)]
+        trigger: CompactionTrigger,
+        /// Optional retained summary supplied by the upstream agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Context token count observed immediately prior to compaction, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<u64>,
+        /// Context token count observed after compaction completed, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
+        /// Optional error message if compaction failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]

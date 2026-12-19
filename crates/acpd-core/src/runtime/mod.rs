@@ -40,14 +40,14 @@ use crate::coalescer::DeltaCoalescer;
 use crate::config::{HostPolicy, RuntimeConfig};
 use crate::error::{AcpdError, Result};
 use crate::hub::{
-    AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, Envelope,
-    ErrorPayload, InboundCommand, InboundParseError, NodeKind, PlatformKind, ProjectRecord,
-    PromptAttachmentSummary, ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase,
-    TranscriptDeltaOp,
+    AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, CompactionPolicy,
+    Envelope, ErrorPayload, InboundCommand, InboundParseError, NodeKind, PlatformKind,
+    ProjectRecord, PromptAttachmentSummary, ProviderAffinityRecord, QueuedPromptRecord,
+    SessionHeader, SteerPhase, TranscriptDeltaOp,
 };
 use crate::process::{ManagedChild, SpawnConfig};
 use crate::provider::{load_providers_from_dir, ProviderManifest};
-use crate::reducer::SessionState;
+use crate::reducer::{telemetry::TurnTelemetryTracker, SessionState};
 use crate::semantic::SemanticEventAggregator;
 use crate::sync::{DeltaRingBuffer, IdempotencyWindow};
 use crate::transfer::FileTransferManager;
@@ -332,6 +332,16 @@ pub(super) struct ManagedSession {
     pub(super) hydrated_fallback_summary: Option<String>,
     pub(super) replaying_load: bool,
     pub(super) subscribers: u32,
+    /// Active dual-track auto-compaction policy for this session (`ADR 0004`).
+    pub(super) compaction_policy: CompactionPolicy,
+    /// Segment-level generation stopwatch computing TTFT, live TPS, and settled TPS (`ADR 0004`).
+    pub(super) telemetry: TurnTelemetryTracker,
+    /// Guard preventing concurrent manual/automatic compaction passes on this session.
+    pub(super) compacting: bool,
+    /// Context token count at the last post-turn auto-compaction trigger (anti-loop guard).
+    pub(super) last_auto_compacted_context_used: Option<u64>,
+    /// Upstream-advertised effective compaction ceiling, if provided via `usage_update` metadata.
+    pub(super) upstream_effective_compact_limit: Option<u64>,
 }
 
 impl ManagedSession {
@@ -380,6 +390,11 @@ impl ManagedSession {
             hydrated_fallback_summary: None,
             replaying_load: false,
             subscribers: 0,
+            compaction_policy: CompactionPolicy::default(),
+            telemetry: TurnTelemetryTracker::default(),
+            compacting: false,
+            last_auto_compacted_context_used: None,
+            upstream_effective_compact_limit: None,
         }
     }
 
@@ -609,6 +624,9 @@ impl AcpdEngine {
             InboundCommand::SessionFork(req) => self.handle_session_fork(corr_id, req).await,
             InboundCommand::SessionSwitchProvider(req) => {
                 self.handle_session_switch_provider(corr_id, req).await
+            }
+            InboundCommand::SessionCompact(req) => {
+                self.handle_session_compact(corr_id, req).await
             }
             InboundCommand::SessionGoalControl(req) => {
                 self.handle_session_goal_control(corr_id, req).await

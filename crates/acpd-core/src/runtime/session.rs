@@ -167,6 +167,12 @@ impl AcpdEngine {
             managed.preferred_model_id = preferred_model_id;
             managed.preferred_thought_level = preferred_thought_level;
             managed.preferred_mode_id = preferred_mode_id;
+            if let Some(policy) = req.compaction_policy {
+                managed.compaction_policy = policy;
+                managed.state.usage.effective_compact_limit = managed
+                    .compaction_policy
+                    .resolve_effective_limit(managed.state.usage.context_size);
+            }
             let mut map = self.inner.sessions.lock().await;
             map.insert(session_id, managed);
         }
@@ -236,6 +242,12 @@ impl AcpdEngine {
             .collect();
         managed.is_queue_paused = req.is_queue_paused;
         managed.queue_pause_reason = req.queue_pause_reason;
+        if let Some(policy) = req.compaction_policy {
+            managed.compaction_policy = policy;
+            managed.state.usage.effective_compact_limit = managed
+                .compaction_policy
+                .resolve_effective_limit(managed.state.usage.context_size);
+        }
         managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
         if let Some(manifest) = self.find_manifest(&req.agent_id).await {
             managed
@@ -333,6 +345,24 @@ impl AcpdEngine {
             }
             if let Some(bypass) = req.bypass_permissions {
                 sess.bypass_permissions = bypass;
+            }
+            if let Some(policy) = req.compaction_policy {
+                let prev_policy = sess.compaction_policy.clone();
+                if prev_policy != policy {
+                    sess.compaction_policy = policy;
+                    let resolved = sess
+                        .compaction_policy
+                        .resolve_effective_limit(sess.state.usage.context_size)
+                        .or(sess.upstream_effective_compact_limit);
+                    if sess.state.usage.effective_compact_limit != resolved {
+                        sess.state.usage.effective_compact_limit = resolved;
+                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        });
+                    }
+                    // Reset anti-loop guard when user intentionally changes budget policy.
+                    sess.last_auto_compacted_context_used = None;
+                }
             }
             sess.state.header.updated_at = Some(now_rfc3339());
             self.push_ops_and_maybe_flush(sess, ops);

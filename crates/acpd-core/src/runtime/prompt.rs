@@ -755,6 +755,12 @@ impl AcpdEngine {
                 };
 
                 let turn_start = Instant::now();
+                {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(&session_id) {
+                        sess.telemetry.on_turn_start(turn_start);
+                    }
+                }
                 let prompt_client = client.clone();
                 let prompt_sid = acp_sid.clone();
                 let mut prompt_task =
@@ -901,7 +907,8 @@ impl AcpdEngine {
                 match prompt_res {
                     Ok(res) => {
                         let duration_ms = turn_start.elapsed().as_millis() as u64;
-                        let (queued_next, deferred_flush) = {
+                        let settle_now = Instant::now();
+                        let (queued_next, deferred_flush, should_auto_compact) = {
                             let mut map = self.inner.sessions.lock().await;
                             let Some(sess) = map.get_mut(&session_id) else {
                                 return;
@@ -913,6 +920,23 @@ impl AcpdEngine {
                                 Some(duration_ms),
                                 &bg_ids,
                             );
+                            let settled_tel = sess.telemetry.on_turn_settle(
+                                settle_now,
+                                res.usage.as_ref(),
+                                &self.inner.config.runtime.telemetry,
+                            );
+                            let resolved_limit = sess
+                                .compaction_policy
+                                .resolve_effective_limit(sess.state.usage.context_size)
+                                .or(sess.upstream_effective_compact_limit);
+                            let limit_changed =
+                                sess.state.usage.effective_compact_limit != resolved_limit;
+                            sess.state.usage.effective_compact_limit = resolved_limit;
+                            if sess.state.apply_turn_telemetry(settled_tel) || limit_changed {
+                                ops.push(TranscriptDeltaOp::UsageUpdate {
+                                    usage: sess.state.usage.clone(),
+                                });
+                            }
                             let _ = sess.semantic.on_turn_settled(res.stop_reason);
                             if sess.semantic.take_background_dirty() {
                                 ops.push(sess.background_tasks_replace_op());
@@ -972,6 +996,25 @@ impl AcpdEngine {
                                 None
                             };
 
+                            // Track 2 deterministic post-turn auto-compaction (`ADR 0004`):
+                            // Evaluates strictly at clean `EndTurn` idle boundaries with anti-loop guard.
+                            let auto_compact_trigger = popped.is_none()
+                                && res.stop_reason == crate::acp::StopReason::EndTurn
+                                && !sess.compacting
+                                && sess.compaction_policy.post_turn_auto_compact
+                                && sess
+                                    .compaction_policy
+                                    .resolve_effective_limit(sess.state.usage.context_size)
+                                    .is_some_and(|limit| {
+                                        sess.state.usage.context_used >= limit
+                                            && sess.last_auto_compacted_context_used
+                                                != Some(sess.state.usage.context_used)
+                                    });
+                            if auto_compact_trigger {
+                                sess.last_auto_compacted_context_used =
+                                    Some(sess.state.usage.context_used);
+                            }
+
                             // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
                             if popped.is_none()
                                 && res.stop_reason != crate::acp::StopReason::Cancelled
@@ -1000,7 +1043,7 @@ impl AcpdEngine {
                                 sess.delta_ring.push(batch.clone());
                                 self.emit_delta(batch);
                             }
-                            (popped, deferred_to_apply)
+                            (popped, deferred_to_apply, auto_compact_trigger)
                         };
                         if !deferred_flush.is_empty() {
                             self.apply_config_map_for_turn(
@@ -1011,6 +1054,15 @@ impl AcpdEngine {
                             )
                             .await;
                         }
+                        if should_auto_compact {
+                            let _ = self
+                                .execute_session_compaction(
+                                    &session_id,
+                                    None,
+                                    crate::acp::CompactionTrigger::Auto,
+                                )
+                                .await;
+                        }
                         next_item = queued_next;
                     }
                     Err(err) => {
@@ -1020,6 +1072,221 @@ impl AcpdEngine {
                 }
             }
         })
+    }
+
+    /// Handles inbound `session.compact` requests from hosts/clients (`ADR 0004`).
+    pub(super) async fn handle_session_compact(
+        &self,
+        corr_id: String,
+        req: crate::hub::SessionCompactRequest,
+    ) {
+        let trigger = req.trigger.unwrap_or(crate::acp::CompactionTrigger::Manual);
+        {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            if sess.compacting {
+                self.emit_error(
+                    corr_id,
+                    "already_compacting",
+                    "session compaction is already in progress".to_string(),
+                );
+                return;
+            }
+            if matches!(
+                sess.state.header.status,
+                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
+            ) {
+                self.emit_error(
+                    corr_id,
+                    "session_busy",
+                    "cannot compact while a turn is actively running".to_string(),
+                );
+                return;
+            }
+        }
+
+        let engine = self.clone();
+        let sid = req.session_id.clone();
+        let instructions = req.instructions.clone();
+        self.emit_ack(corr_id, Some("compaction_started".to_string()), None);
+        tokio::spawn(async move {
+            let _ = engine
+                .execute_session_compaction(&sid, instructions, trigger)
+                .await;
+        });
+    }
+
+    /// Executes unified session compaction via native RPC (when advertised/configured) with
+    /// automatic `-32601` fallback to the provider's `/compact` slash command (`ADR 0004`).
+    pub(super) async fn execute_session_compaction(
+        &self,
+        session_id: &str,
+        instructions: Option<String>,
+        trigger: crate::acp::CompactionTrigger,
+    ) -> crate::error::Result<()> {
+        let (agent_id, tokens_before, compact_entry_id) = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(session_id) else {
+                return Err(AcpdError::NotFound(format!("session \"{session_id}\"")));
+            };
+            if sess.compacting {
+                return Ok(());
+            }
+            sess.compacting = true;
+            let before = (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
+            let cid = sess.state.next_entry_id("compact");
+            let now = now_rfc3339();
+            let ops = sess.state.apply_compaction_transition(
+                Some(&cid),
+                crate::acp::CompactionStatus::InProgress,
+                trigger,
+                None,
+                before,
+                None,
+                None,
+                &now,
+            );
+            self.push_ops_and_maybe_flush(sess, ops);
+            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
+            (sess.state.header.agent_id.clone(), before, cid)
+        };
+
+        let manifest = self.find_manifest(&agent_id).await;
+        let slash_cmd = manifest
+            .as_ref()
+            .map(|m| m.extensions.compaction.slash_command.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/compact".to_string());
+        let manifest_rpc = manifest
+            .as_ref()
+            .and_then(|m| m.extensions.compaction.rpc_method.clone());
+
+        let connect_res = self.ensure_connected(session_id).await;
+        let outcome: crate::error::Result<Option<String>> = match connect_res {
+            Err(err) => Err(err),
+            Ok((client, acp_sid)) => {
+                let advertised_rpc = {
+                    let map = self.inner.sessions.lock().await;
+                    map.get(session_id)
+                        .and_then(|s| s.live.as_ref())
+                        .and_then(|l| l.init_result.resolved_compact_method())
+                };
+                let rpc_method = advertised_rpc.or(manifest_rpc);
+                let mut rpc_completed = false;
+                let mut summary_from_rpc: Option<String> = None;
+                let mut rpc_hard_err: Option<AcpdError> = None;
+
+                if let Some(method) = rpc_method {
+                    match client
+                        .compact_session(&method, &acp_sid, instructions.as_deref())
+                        .await
+                    {
+                        Ok(val) => {
+                            rpc_completed = true;
+                            summary_from_rpc = val
+                                .get("summary")
+                                .or_else(|| val.get("retainedSummary"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                        }
+                        Err(err) if err.is_method_not_found() => {
+                            rpc_completed = false;
+                        }
+                        Err(err) => {
+                            rpc_hard_err = Some(err);
+                        }
+                    }
+                }
+
+                if let Some(err) = rpc_hard_err {
+                    Err(err)
+                } else if rpc_completed {
+                    Ok(summary_from_rpc)
+                } else {
+                    let prompt_text = match instructions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(instr) => format!("{slash_cmd} {instr}"),
+                        None => slash_cmd,
+                    };
+                    let blocks = vec![ContentBlock::Text { text: prompt_text }];
+                    match client.prompt(&acp_sid, blocks).await {
+                        Ok(_) => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+        };
+
+        let mut map = self.inner.sessions.lock().await;
+        if let Some(sess) = map.get_mut(session_id) {
+            sess.compacting = false;
+            let now = now_rfc3339();
+            let after = (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
+            // If upstream already emitted a terminal CompactionUpdate, only reconcile flag/usage.
+            let still_in_progress = sess.state.entries.iter().rev().any(|e| {
+                matches!(
+                    e,
+                    crate::hub::TranscriptEntry::Compaction {
+                        id,
+                        status: crate::acp::CompactionStatus::InProgress,
+                        ..
+                    } if id == &compact_entry_id
+                )
+            });
+            let ops = match &outcome {
+                Ok(summary) if still_in_progress => sess.state.apply_compaction_transition(
+                    Some(&compact_entry_id),
+                    crate::acp::CompactionStatus::Completed,
+                    trigger,
+                    summary.clone(),
+                    tokens_before,
+                    after,
+                    None,
+                    &now,
+                ),
+                Err(err) if still_in_progress => sess.state.apply_compaction_transition(
+                    Some(&compact_entry_id),
+                    crate::acp::CompactionStatus::Failed,
+                    trigger,
+                    None,
+                    tokens_before,
+                    after,
+                    Some(err.to_string()),
+                    &now,
+                ),
+                _ => {
+                    if sess.state.usage.compaction_in_progress {
+                        sess.state.usage.compaction_in_progress = false;
+                        vec![TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            self.push_ops_and_maybe_flush(sess, ops);
+            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
+        }
+        outcome.map(|_| ())
     }
 
     /// Applies a map of `(configId -> value)` overrides onto a live ACP session cleanly

@@ -37,6 +37,8 @@ impl AcpdEngine {
             mcp_servers,
             system_prompt,
             env_overrides,
+            compaction_policy,
+            known_context_size,
         ) = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map
@@ -156,6 +158,8 @@ impl AcpdEngine {
                 sess.mcp_servers.clone(),
                 sess.system_prompt.clone(),
                 sess.env_overrides.clone(),
+                sess.compaction_policy.clone(),
+                sess.state.usage.context_size,
             )
         };
 
@@ -163,10 +167,28 @@ impl AcpdEngine {
             AcpdError::NotFound(format!("provider manifest \"{agent_id}\" not loaded"))
         })?;
 
+        let mut effective_env = env_overrides;
+        if let Some(env_key) = manifest
+            .extensions
+            .compaction
+            .auto_compact_env_var
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            if !effective_env.contains_key(env_key) {
+                if let Some(val) = compaction_policy.to_provider_env_value(
+                    manifest.extensions.compaction.env_supports_percent,
+                    known_context_size,
+                ) {
+                    effective_env.insert(env_key.to_string(), val);
+                }
+            }
+        }
+
         let connected = self
             .inner
             .transport_factory
-            .connect(&manifest, &workspace_path, &env_overrides)
+            .connect(&manifest, &workspace_path, &effective_env)
             .await?;
         let client = AcpClient::new(connected.peer);
 
@@ -508,7 +530,70 @@ impl AcpdEngine {
                                         sess.last_step_turn_usage = Some(tu.clone());
                                     }
                                     let now = now_rfc3339();
+                                    let now_inst = std::time::Instant::now();
                                     let mut ops = Vec::new();
+                                    // Track segment-level streaming TPS & tool pauses prior to coalescer (`ADR 0004`).
+                                    let telemetry_cfg = &engine.inner.config.runtime.telemetry;
+                                    match &parsed {
+                                        crate::acp::ParsedSessionUpdate::AgentThoughtChunk {
+                                            text,
+                                            ..
+                                        }
+                                        | crate::acp::ParsedSessionUpdate::AgentMessageChunk {
+                                            text,
+                                            ..
+                                        } => {
+                                            if let Some(live_tps) = sess
+                                                .telemetry
+                                                .on_stream_chunk(now_inst, text, telemetry_cfg)
+                                            {
+                                                sess.state.usage.live_tps = Some(live_tps);
+                                                ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                    usage: sess.state.usage.clone(),
+                                                });
+                                            }
+                                        }
+                                        crate::acp::ParsedSessionUpdate::ToolCall {
+                                            status,
+                                            is_background_meta,
+                                            ..
+                                        } => {
+                                            if !*is_background_meta
+                                                && matches!(
+                                                    status,
+                                                    crate::acp::ToolCallStatus::Pending
+                                                        | crate::acp::ToolCallStatus::InProgress
+                                                )
+                                            {
+                                                sess.telemetry.on_tool_start(now_inst);
+                                            }
+                                        }
+                                        crate::acp::ParsedSessionUpdate::ToolCallUpdate {
+                                            status: Some(status),
+                                            is_background_meta,
+                                            ..
+                                        } => {
+                                            if !*is_background_meta
+                                                && matches!(
+                                                    status,
+                                                    crate::acp::ToolCallStatus::Completed
+                                                        | crate::acp::ToolCallStatus::Failed
+                                                )
+                                            {
+                                                sess.telemetry.on_tool_end(now_inst);
+                                            }
+                                        }
+                                        crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                            effective_limit,
+                                            ..
+                                        } => {
+                                            if effective_limit.is_some() {
+                                                sess.upstream_effective_compact_limit =
+                                                    *effective_limit;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
                                     // Proactive background-timer wakeup: if the foreground turn had
                                     // yielded cleanly to `Idle` while a detached `session/prompt`
                                     // waited on background tasks, wake the session cleanly back to
@@ -541,6 +626,21 @@ impl AcpdEngine {
                                         });
                                     }
                                     ops.extend(sess.state.apply_update(&parsed, &now));
+                                    if matches!(
+                                        parsed,
+                                        crate::acp::ParsedSessionUpdate::UsageUpdate { .. }
+                                    ) {
+                                        let resolved = sess
+                                            .compaction_policy
+                                            .resolve_effective_limit(sess.state.usage.context_size)
+                                            .or(sess.upstream_effective_compact_limit);
+                                        if sess.state.usage.effective_compact_limit != resolved {
+                                            sess.state.usage.effective_compact_limit = resolved;
+                                            ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                usage: sess.state.usage.clone(),
+                                            });
+                                        }
+                                    }
                                     let semantic_events =
                                         sess.semantic.observe_update(&parsed, &now);
                                     if sess.semantic.take_background_dirty() {
@@ -627,6 +727,10 @@ impl AcpdEngine {
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
                             let was_live = sess.live.take().is_some();
+                            sess.telemetry.reset();
+                            sess.compacting = false;
+                            sess.state.usage.compaction_in_progress = false;
+                            sess.state.usage.live_tps = None;
                             sess.live_synced_up_to_entry_id = None;
                             sess.foreground_yield_tx = None;
                             sess.detached_bg_wait_gen = None;

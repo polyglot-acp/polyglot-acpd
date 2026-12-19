@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::acp::{AvailableCommand, ConfigOption, ContentBlock, GoalSnapshot, PlanEntry};
+use crate::acp::{
+    AvailableCommand, CompactionTrigger, ConfigOption, ContentBlock, GoalSnapshot, PlanEntry,
+};
 
 use super::{
     default_true, is_false, is_zero_u64, ApprovalRequestedEvent, BackgroundTaskRecord,
-    BranchHandleRecord, PromptAttachmentInput, ProviderAffinityRecord, QueuedPromptRecord,
-    SessionHeader, SessionUsage, SideBranchRecord, SteerPhase, TranscriptEntry,
+    BranchHandleRecord, CompactionPolicy, PromptAttachmentInput, ProviderAffinityRecord,
+    QueuedPromptRecord, SessionHeader, SessionUsage, SideBranchRecord, SteerPhase, TranscriptEntry,
 };
 
 /// Prompt dispatch mode (`prompt.send`).
@@ -67,6 +69,9 @@ pub struct PromptSendRequest {
     pub restore_config_after_turn: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_interrupt: bool,
+    /// Optional updated dual-track auto-compaction policy (`ADR 0004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_policy: Option<CompactionPolicy>,
 }
 
 /// `orchestration.send_to_session` cross-session/cross-device dispatch request.
@@ -140,6 +145,9 @@ pub struct SessionCreateRequest {
     pub config_options: Vec<ConfigOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<AvailableCommand>,
+    /// Optional dual-track auto-compaction policy for this session (`ADR 0004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_policy: Option<CompactionPolicy>,
 }
 
 /// `session.hydrate` stateless cold-resume hydration payload supplied by the Control Plane / Host.
@@ -200,6 +208,9 @@ pub struct SessionHydrateRequest {
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Optional dual-track auto-compaction policy restored with the session (`ADR 0004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_policy: Option<CompactionPolicy>,
 }
 
 /// `session.update` request payload.
@@ -227,6 +238,9 @@ pub struct SessionUpdateRequest {
     pub restore_config_after_turn: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_interrupt: bool,
+    /// Optional updated dual-track auto-compaction policy (`ADR 0004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_policy: Option<CompactionPolicy>,
 }
 
 /// `session.delete` request payload.
@@ -292,6 +306,19 @@ pub struct SessionSwitchProviderRequest {
     pub system_prompt: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_overrides: Option<BTreeMap<String, String>>,
+}
+
+/// `session.compact` request payload invoking unified provider compaction (`ADR 0004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactRequest {
+    pub session_id: String,
+    /// Optional focus instructions passed to `/compact <instructions>` or native RPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Trigger classification (defaults to `Manual`).
+    #[serde(default)]
+    pub trigger: Option<CompactionTrigger>,
 }
 
 /// `session.goal.control` request payload.

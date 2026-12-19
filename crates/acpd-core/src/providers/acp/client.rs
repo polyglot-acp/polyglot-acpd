@@ -48,7 +48,8 @@ impl AcpClient {
         client_meta: Option<Value>,
     ) -> Result<InitializeResult> {
         let mut caps = json!({
-            "elicitation": { "form": {}, "url": {} }
+            "elicitation": { "form": {}, "url": {} },
+            "session": { "compaction": {} }
         });
         if let Some(meta) = client_meta {
             if !meta.is_null() {
@@ -71,6 +72,20 @@ impl AcpClient {
             )
             .await?;
         Ok(serde_json::from_value(raw)?)
+    }
+
+    /// Requests native upstream session compaction (`session/compact` or vendor method, `ADR 0004`).
+    pub async fn compact_session(
+        &self,
+        method: &str,
+        session_id: &str,
+        instructions: Option<&str>,
+    ) -> Result<Value> {
+        let mut params = json!({ "sessionId": session_id });
+        if let Some(instr) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            params["instructions"] = Value::String(instr.to_string());
+        }
+        self.peer.send_request(method, Some(params)).await
     }
 
     /// Triggers an agent-offered authentication method (`authenticate`).

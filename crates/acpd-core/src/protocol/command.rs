@@ -12,7 +12,7 @@ use super::{
     SessionBranchDisposeRequest, SessionBranchForkRequest, SessionBranchLandBatchRequest,
     SessionBranchLandRequest, SessionBranchPeekRequest, SessionBranchPruneRequest,
     SessionBranchRestoreRequest, SessionBranchSendRequest, SessionBranchUpdateRequest,
-    SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
+    SessionCompactRequest, SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
     SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
     SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
     SessionMainlineResetRequest, SessionMainlineUndoResetRequest, SessionSearchRequest,
@@ -48,6 +48,7 @@ pub enum InboundCommand {
     SessionDisconnect(SessionDisconnectRequest),
     SessionFork(SessionForkRequest),
     SessionSwitchProvider(SessionSwitchProviderRequest),
+    SessionCompact(SessionCompactRequest),
     SessionGoalControl(SessionGoalControlRequest),
     SessionMainlineReset(SessionMainlineResetRequest),
     SessionMainlineUndoReset(SessionMainlineUndoResetRequest),
@@ -125,6 +126,9 @@ impl InboundCommand {
                 .map_err(decode),
             "session.switch_provider" => serde_json::from_value(payload)
                 .map(Self::SessionSwitchProvider)
+                .map_err(decode),
+            "session.compact" => serde_json::from_value(payload)
+                .map(Self::SessionCompact)
                 .map_err(decode),
             "session.goal.control" => serde_json::from_value(payload)
                 .map(Self::SessionGoalControl)

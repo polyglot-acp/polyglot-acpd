@@ -302,6 +302,60 @@ impl InitializeResult {
         self.resolved_steer_method().is_some()
     }
 
+    /// Resolves a native ACP session compaction RPC method advertised during `initialize` (`ADR 0004`).
+    pub fn resolved_compact_method(&self) -> Option<String> {
+        let extract = |val: &Value| -> Option<String> {
+            if val.is_null() || val.as_bool() == Some(false) {
+                return None;
+            }
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+            if let Some(obj) = val.as_object() {
+                if obj.get("supported").and_then(Value::as_bool) == Some(false) {
+                    return None;
+                }
+                if let Some(m) = obj
+                    .get("method")
+                    .or_else(|| obj.get("rpcMethod"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(m.to_string());
+                }
+                return Some("session/compact".to_string());
+            }
+            if val.as_bool() == Some(true) {
+                return Some("session/compact".to_string());
+            }
+            None
+        };
+        if let Some(sc) = self
+            .agent_capabilities
+            .get("sessionCapabilities")
+            .or_else(|| self.agent_capabilities.get("session_capabilities"))
+        {
+            for key in ["compact", "compaction"] {
+                if let Some(val) = sc.get(key) {
+                    if let Some(m) = extract(val) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        if let Some(meta) = self.agent_capabilities.get("_meta").or(self.meta.as_ref()) {
+            for key in ["compact", "compaction"] {
+                if let Some(val) = meta.get(key) {
+                    if let Some(m) = extract(val) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn prompt_capabilities(&self) -> PromptCapabilities {
         self.agent_capabilities
             .get("promptCapabilities")
@@ -403,6 +457,58 @@ pub struct AcpBackgroundWorkItem {
     pub title: Option<String>,
 }
 
+/// Lifecycle status of an ACP session compaction milestone (`compaction_update`, `ADR 0004`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStatus {
+    /// Compaction is currently summarizing earlier transcript turns.
+    InProgress,
+    /// Compaction finished cleanly and reduced active context.
+    #[default]
+    Completed,
+    /// Compaction failed; active session remains usable.
+    Failed,
+    /// Compaction was cancelled before completion.
+    Cancelled,
+}
+
+impl CompactionStatus {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+            "in_progress" | "inprogress" | "running" | "started" | "starting" => Self::InProgress,
+            "failed" | "error" => Self::Failed,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Completed,
+        }
+    }
+}
+
+/// Origin trigger of a session compaction event (`ADR 0004`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// Explicit user or host-requested compaction (`session.compact` / `/compact`).
+    Manual,
+    /// Automatic compaction triggered by provider ceiling or Polyglot post-turn budget.
+    Auto,
+    /// Idle prompt-cache pre-expiry compaction.
+    Idle,
+    /// Upstream did not specify the trigger origin.
+    #[default]
+    Unknown,
+}
+
+impl CompactionTrigger {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+            "manual" | "user" | "command" => Self::Manual,
+            "auto" | "automatic" | "threshold" | "post_turn" => Self::Auto,
+            "idle" | "cache_expiry" => Self::Idle,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Typed normalized ACP `session/update` variant (including Antigravity, Codex AIR, and Grok Build extensions).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -419,6 +525,27 @@ pub enum ParsedSessionUpdate {
         size: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_usage: Option<TokenUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_amount: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_currency: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_limit: Option<u64>,
+    },
+    CompactionUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_id: Option<String>,
+        status: CompactionStatus,
+        #[serde(default)]
+        trigger: CompactionTrigger,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SessionInfoUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,17 +773,98 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
         "usage_update" => {
             let used = update.get("used").and_then(Value::as_u64).unwrap_or(0);
             let size = update.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let turn_usage = update
-                .get("_meta")
+            let cost_obj = update.get("cost").and_then(Value::as_object);
+            let cost_amount = cost_obj.and_then(|c| c.get("amount")).and_then(Value::as_f64);
+            let cost_currency = cost_obj
+                .and_then(|c| c.get("currency"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let meta = update.get("_meta");
+            let turn_usage = meta
                 .and_then(|m| {
                     m.get("turnUsage")
                         .or_else(|| m.get("antigravity").and_then(|a| a.get("turnUsage")))
                 })
                 .and_then(|v| serde_json::from_value::<TokenUsage>(v.clone()).ok());
+            let effective_limit = update
+                .get("effectiveLimit")
+                .or_else(|| update.get("autoCompactLimit"))
+                .or_else(|| {
+                    meta.and_then(|m| {
+                        m.get("effectiveLimit")
+                            .or_else(|| m.get("autoCompactLimit"))
+                            .or_else(|| m.get("auto_compact_limit"))
+                            .or_else(|| {
+                                m.get("antigravity")
+                                    .and_then(|a| a.get("autoCompactLimit").or_else(|| a.get("effectiveLimit")))
+                            })
+                    })
+                })
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0);
             ParsedSessionUpdate::UsageUpdate {
                 used,
                 size,
                 turn_usage,
+                cost_amount,
+                cost_currency,
+                effective_limit,
+            }
+        }
+        "compaction_update" | "context_compaction" | "compaction" => {
+            let compaction_id = update
+                .get("compactionId")
+                .or_else(|| update.get("compaction_id"))
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let status = CompactionStatus::from_wire(
+                update
+                    .get("status")
+                    .or_else(|| update.get("state"))
+                    .and_then(Value::as_str),
+            );
+            let trigger = CompactionTrigger::from_wire(
+                update
+                    .get("trigger")
+                    .or_else(|| update.get("reason"))
+                    .and_then(Value::as_str),
+            );
+            let summary = update
+                .get("summary")
+                .or_else(|| update.get("retainedSummary"))
+                .or_else(|| update.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let tokens_before = update
+                .get("tokensBefore")
+                .or_else(|| update.get("tokens_before"))
+                .or_else(|| update.get("beforeTokens"))
+                .and_then(Value::as_u64);
+            let tokens_after = update
+                .get("tokensAfter")
+                .or_else(|| update.get("tokens_after"))
+                .or_else(|| update.get("afterTokens"))
+                .and_then(Value::as_u64);
+            let error = update
+                .get("error")
+                .or_else(|| update.get("errorMessage"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            ParsedSessionUpdate::CompactionUpdate {
+                compaction_id,
+                status,
+                trigger,
+                summary,
+                tokens_before,
+                tokens_after,
+                error,
             }
         }
         "session_info_update" => {

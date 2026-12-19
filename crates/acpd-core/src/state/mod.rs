@@ -13,6 +13,7 @@ mod branch_lifecycle;
 mod mainline_reset;
 pub mod semantic;
 mod session;
+pub mod telemetry;
 #[cfg(test)]
 mod tests;
 
@@ -103,7 +104,8 @@ pub fn entry_id_of(entry: &TranscriptEntry) -> &str {
         | TranscriptEntry::ProviderHandoff { id, .. }
         | TranscriptEntry::Thought { id, .. }
         | TranscriptEntry::AssistantMessage { id, .. }
-        | TranscriptEntry::ToolCall { id, .. } => id,
+        | TranscriptEntry::ToolCall { id, .. }
+        | TranscriptEntry::Compaction { id, .. } => id,
     }
 }
 
@@ -115,7 +117,8 @@ pub fn entry_is_detached(entry: &TranscriptEntry) -> bool {
         | TranscriptEntry::ProviderHandoff { detached, .. }
         | TranscriptEntry::Thought { detached, .. }
         | TranscriptEntry::AssistantMessage { detached, .. }
-        | TranscriptEntry::ToolCall { detached, .. } => *detached,
+        | TranscriptEntry::ToolCall { detached, .. }
+        | TranscriptEntry::Compaction { detached, .. } => *detached,
     }
 }
 
@@ -127,7 +130,8 @@ pub fn entry_branch_id(entry: &TranscriptEntry) -> Option<&str> {
         | TranscriptEntry::ProviderHandoff { branch_id, .. }
         | TranscriptEntry::Thought { branch_id, .. }
         | TranscriptEntry::AssistantMessage { branch_id, .. }
-        | TranscriptEntry::ToolCall { branch_id, .. } => branch_id.as_deref(),
+        | TranscriptEntry::ToolCall { branch_id, .. }
+        | TranscriptEntry::Compaction { branch_id, .. } => branch_id.as_deref(),
     }
 }
 
@@ -163,6 +167,11 @@ pub fn set_entry_detached(entry: &mut TranscriptEntry, is_detached: bool, at_epo
             detached,
             detached_at_epoch,
             ..
+        }
+        | TranscriptEntry::Compaction {
+            detached,
+            detached_at_epoch,
+            ..
         } => {
             *detached = is_detached;
             *detached_at_epoch = at_epoch;
@@ -187,6 +196,11 @@ pub fn entry_searchable_text(entry: &TranscriptEntry) -> String {
             summary_note,
             ..
         } => format!("{to_agent_name} {}", summary_note.as_deref().unwrap_or("")),
+        TranscriptEntry::Compaction { summary, error, .. } => format!(
+            "{} {}",
+            summary.as_deref().unwrap_or(""),
+            error.as_deref().unwrap_or("")
+        ),
         TranscriptEntry::ToolCall { title, content, .. } => {
             let mut out = title.clone();
             for item in content {

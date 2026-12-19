@@ -86,6 +86,10 @@ extensions:
     - antigravity.tier.name
     - tier.name
     - tier
+  compaction:
+    auto_compact_env_var: AGY_CLI_AUTO_COMPACT_OVERRIDE
+    env_supports_percent: true
+    slash_command: /compact
 
 auth:
   acp_method_ids:
