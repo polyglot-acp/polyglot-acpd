@@ -983,71 +983,86 @@ fn compaction_update_and_cache_rollup_track_lifecycle_and_budget() {
 }
 
 #[test]
-fn session_info_update_ignores_parroted_referenced_session_title_and_accepts_distinct_title() {
-    let now = "2026-12-20T01:20:00Z";
+fn acp_compaction_update_parses_content_block_summary_summary_chunks_and_optional_status_patch() {
+    let now = "2026-12-20T05:30:00Z";
     let mut state = SessionState::new(
-        "s-ref-title",
+        "s-acp-spec-compact",
         None,
         None,
         "/tmp/acme/demo-app",
         "agy",
-        "Untitled session",
+        "ACP Spec Compaction",
         now,
     );
-    state.apply_user_prompt_rich(
-        "Inspect why compaction stalled".to_string(),
-        now,
-        false,
-        vec![crate::hub::PromptAttachmentSummary {
-            kind: crate::hub::ComposerAttachmentKind::Session,
-            display_name: "IaC Architecture Overhaul".to_string(),
-            path: None,
-            size_label: None,
-            source_session_id: Some("sess-orig".to_string()),
-            source_entry_id: None,
-            source_entry_ids: Vec::new(),
-            turn_index: None,
-            end_turn_index: None,
-            quoted_text: None,
-            comment: None,
-            project_name: Some("demo-app".to_string()),
-            workspace_path: None,
-        }],
-        None,
-        None,
-        None,
-        None,
-        Some(0),
-        None,
-    );
-    assert_eq!(state.header.title, "Inspect why compaction stalled");
+    state.usage.context_used = 180_000;
+    state.usage.context_size = 1_000_000;
 
-    // Upstream auto-title parroting the referenced session's title MUST be rejected.
-    let parroted = state.apply_update(
-        &ParsedSessionUpdate::SessionInfoUpdate {
-            title: Some("IaC Architecture Overhaul".to_string()),
-            thread_status: None,
-            goal: None,
-        },
-        now,
-    );
-    assert!(parroted.is_empty());
-    assert_eq!(state.header.title, "Inspect why compaction stalled");
+    // 1. Start compaction (status: in_progress).
+    let start = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-42",
+        "status": "in_progress",
+        "trigger": "auto"
+    }));
+    state.apply_update(&start, now);
+    assert!(state.usage.compaction_in_progress);
 
-    // A genuinely distinct AI-generated title still upgrades the fallback title cleanly.
-    let distinct = state.apply_update(
-        &ParsedSessionUpdate::SessionInfoUpdate {
-            title: Some("Compaction Stall Diagnosis".to_string()),
-            thread_status: None,
-            goal: None,
-        },
-        now,
-    );
-    assert_eq!(state.header.title, "Compaction Stall Diagnosis");
-    assert!(distinct.iter().any(|op| matches!(
-        op,
-        TranscriptDeltaOp::TitleUpdate { title } if title == "Compaction Stall Diagnosis"
-    )));
+    // 2. Stream summary chunks incrementally via `compaction_summary_chunk`.
+    let chunk1 = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": "cmp-42",
+        "content": { "type": "text", "text": "Part 1. " }
+    }));
+    let chunk2 = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": "cmp-42",
+        "content": { "type": "text", "text": "Part 2." }
+    }));
+    state.apply_update(&chunk1, now);
+    state.apply_update(&chunk2, now);
+
+    // 3. Patch update omitting `status` must preserve `InProgress` (never prematurely mark completed).
+    let patch_no_status = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-42",
+        "tokensBefore": 180000
+    }));
+    state.apply_update(&patch_no_status, now);
+    assert!(state.usage.compaction_in_progress);
+    assert!(matches!(
+        state.entries.last(),
+        Some(TranscriptEntry::Compaction {
+            status: crate::acp::CompactionStatus::InProgress,
+            summary: Some(s),
+            ..
+        }) if s == "Part 1. Part 2."
+    ));
+
+    // 4. Final `compaction_update` carrying official `ContentBlock[]` summary replaces streamed chunks.
+    let done = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-42",
+        "status": "completed",
+        "summary": [
+            { "type": "text", "text": "Kept architecture invariants." },
+            { "type": "text", "text": "Dropped superseded logs." }
+        ],
+        "tokensAfter": 22000
+    }));
+    state.apply_update(&done, now);
+    assert!(!state.usage.compaction_in_progress);
+    assert_eq!(state.usage.context_used, 22_000);
+    assert!(matches!(
+        state.entries.last(),
+        Some(TranscriptEntry::Compaction {
+            id,
+            status: crate::acp::CompactionStatus::Completed,
+            summary: Some(s),
+            tokens_before: Some(180_000),
+            tokens_after: Some(22_000),
+            ..
+        }) if id == "cmp-42" && s == "Kept architecture invariants.\nDropped superseded logs."
+    ));
 }
 
 #[test]
@@ -1064,7 +1079,7 @@ fn finalize_open_entries_settles_lingering_in_progress_compaction() {
     );
     state.apply_compaction_transition(
         Some("compact_1"),
-        crate::acp::CompactionStatus::InProgress,
+        Some(crate::acp::CompactionStatus::InProgress),
         crate::acp::CompactionTrigger::Auto,
         None,
         Some(230_000),

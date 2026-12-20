@@ -69,9 +69,6 @@ pub struct PromptSendRequest {
     pub restore_config_after_turn: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_interrupt: bool,
-    /// Optional updated dual-track auto-compaction policy (`ADR 0004`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction_policy: Option<CompactionPolicy>,
 }
 
 /// `orchestration.send_to_session` cross-session/cross-device dispatch request.
@@ -310,6 +307,9 @@ pub struct SessionSwitchProviderRequest {
     pub system_prompt: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_overrides: Option<BTreeMap<String, String>>,
+    /// Optional updated dual-track auto-compaction policy for the target provider (`ADR 0004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_policy: Option<CompactionPolicy>,
 }
 
 /// `session.compact` request payload invoking unified provider compaction (`ADR 0004`).

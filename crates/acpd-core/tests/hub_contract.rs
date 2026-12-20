@@ -453,6 +453,27 @@ fn inbound_golden_fixtures_decode_without_dropping_fields() {
         }
         other => panic!("expected ApprovalDecide, got {other:?}"),
     }
+
+    // 8. ADR 0004 session.compact and CompactionEntry + extended SessionUsage delta round-trip.
+    let compact_env: Envelope =
+        serde_json::from_value(cases["session_compact_manual"].clone()).expect("env");
+    match InboundCommand::parse(&compact_env.message_type, compact_env.payload)
+        .expect("parse session.compact")
+    {
+        InboundCommand::SessionCompact(req) => {
+            assert_eq!(req.session_id, "sess-golden-1");
+            assert_eq!(
+                req.instructions.as_deref(),
+                Some("Keep open TODOs and protocol decisions.")
+            );
+            assert_eq!(req.trigger, Some(acpd_core::acp::CompactionTrigger::Manual));
+        }
+        other => panic!("expected SessionCompact, got {other:?}"),
+    }
+    let compact_delta: acpd_core::hub::SessionDelta =
+        serde_json::from_value(cases["session_delta_compaction_and_usage"]["payload"].clone())
+            .expect("decode compaction delta");
+    assert_eq!(compact_delta.ops.len(), 2);
 }
 
 struct RecordingMockTransportFactory {

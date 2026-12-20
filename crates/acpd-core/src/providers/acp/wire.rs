@@ -344,7 +344,10 @@ impl InitializeResult {
                 }
             }
         }
-        if let Some(meta) = self.agent_capabilities.get("_meta").or(self.meta.as_ref()) {
+        for meta in [self.agent_capabilities.get("_meta"), self.meta.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             for key in ["compact", "compaction"] {
                 if let Some(val) = meta.get(key) {
                     if let Some(m) = extract(val) {
@@ -473,18 +476,62 @@ pub enum CompactionStatus {
 }
 
 impl CompactionStatus {
-    pub fn from_wire(raw: Option<&str>) -> Self {
-        match raw
+    pub fn from_wire(raw: Option<&str>) -> Option<Self> {
+        let normalized = raw
             .map(str::trim)
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "in_progress" | "inprogress" | "running" | "started" | "starting" => Self::InProgress,
-            "failed" | "error" => Self::Failed,
-            "cancelled" | "canceled" => Self::Cancelled,
-            _ => Self::Completed,
+            .filter(|s| !s.is_empty())?
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "in_progress" | "inprogress" | "running" | "started" | "starting" => {
+                Some(Self::InProgress)
+            }
+            "completed" | "complete" | "done" | "finished" | "succeeded" => Some(Self::Completed),
+            "failed" | "error" => Some(Self::Failed),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
         }
+    }
+}
+
+/// Extracts retained summary text from official ACP `ContentBlock[]`, single `ContentBlock`,
+/// or legacy string payloads (`ADR 0004 v2`).
+pub(crate) fn extract_compaction_summary_value(val: &Value, trim_output: bool) -> Option<String> {
+    fn block_text(v: &Value) -> Option<&str> {
+        if let Some(s) = v.as_str() {
+            return Some(s);
+        }
+        let obj = v.as_object()?;
+        if let Some(s) = obj.get("text").and_then(Value::as_str) {
+            return Some(s);
+        }
+        if let Some(inner) = obj.get("content") {
+            return block_text(inner);
+        }
+        None
+    }
+
+    let raw = match val {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => block_text(val)?.to_string(),
+        Value::Array(items) => {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(block_text)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            parts.join("\n")
+        }
+        _ => return None,
+    };
+
+    if trim_output {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        (!raw.is_empty()).then_some(raw)
     }
 }
 
@@ -545,7 +592,8 @@ pub enum ParsedSessionUpdate {
     CompactionUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compaction_id: Option<String>,
-        status: CompactionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<CompactionStatus>,
         #[serde(default)]
         trigger: CompactionTrigger,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,6 +604,11 @@ pub enum ParsedSessionUpdate {
         tokens_after: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    CompactionSummaryChunk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction_id: Option<String>,
+        text: String,
     },
     SessionInfoUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -850,10 +903,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .get("summary")
                 .or_else(|| update.get("retainedSummary"))
                 .or_else(|| update.get("text"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .and_then(|v| extract_compaction_summary_value(v, true));
             let tokens_before = update
                 .get("tokensBefore")
                 .or_else(|| update.get("tokens_before"))
@@ -879,6 +929,26 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 tokens_before,
                 tokens_after,
                 error,
+            }
+        }
+        "compaction_summary_chunk" => {
+            let compaction_id = update
+                .get("compactionId")
+                .or_else(|| update.get("compaction_id"))
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let text = update
+                .get("content")
+                .or_else(|| update.get("text"))
+                .or_else(|| update.get("delta"))
+                .and_then(|v| extract_compaction_summary_value(v, false))
+                .unwrap_or_default();
+            ParsedSessionUpdate::CompactionSummaryChunk {
+                compaction_id,
+                text,
             }
         }
         "session_info_update" => {

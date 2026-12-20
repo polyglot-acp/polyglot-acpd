@@ -70,3 +70,29 @@ Track LLM generation segments directly inside `acpd-core` prior to coalescing (`
 - **Additive wire compatibility**: Every new field on `SessionUsage`, `SessionCreateRequest`, `SessionUpdateRequest`, `SessionHydrateRequest`, and `TranscriptEntry::Compaction` is optional with safe defaults; existing Hub Protocol v1 clients ignore unknown fields safely.
 - **Zero magic thresholds in core logic**: Compaction budgets come strictly from host/user policy or explicit provider metadata, satisfying `AGENTS.md` configuration hygiene.
 - **Deterministic observability**: Clients receive accurate, coalescer-free `ttftMs`, `generationMs`, `tps` (live/settled), and `cacheHitRatio` directly from `acpd-core`, enabling thin UI rendering without brittle heuristics.
+
+---
+
+## v2 Review Amendments (2026-12-20)
+
+Holistic cross-repo requirements and spec review identified four structural gaps addressed in v2:
+
+1. **Official ACP Compaction Spec Compliance**:
+   - `compaction_update.summary` accepts both official ACP `ContentBlock[]` arrays and plain string fallbacks.
+   - `compaction_summary_chunk` (`{ compactionId, content: ContentBlock }`) incrementally appends streamed summary text to the matching compaction milestone; a subsequent `compaction_update` carrying a full `summary` replaces prior chunk text.
+   - `compaction_update.status` is optional on incremental patch frames (omitted preserves the current entry's status instead of coercing to `completed`).
+2. **Session-Exclusive Compaction Lock (Default-Deny Whitelist) & Clean `/compact` Fallback**:
+   - Compaction acts as a high-priority exclusive session lock enforced centrally at `AcpdEngine::handle_envelope` via an exhaustive `InboundCommand::compaction_lock_policy()` match (zero wildcards — any new command must opt in explicitly). Only read-only observation (`subscribe`/`unsubscribe`/`search`/`diffs`/`branch.peek`), `prompt.send` (queue/force-interrupt only), `prompt.cancel`, non-`resume` queue edits, `approval.decide`, and explicit `disconnect`/`delete` are whitelisted; all other session-mutating commands (`config.set`, `update`, `switch_provider`, `mainline.reset`, `fork`, `branch.*`, `resume`, `send_to_session`, etc.) are rejected centrally with `session_busy` (or `already_compacting`).
+   - While `sess.compacting` is active, upstream `agent_message_chunk` / `agent_thought_chunk` frames from a `/compact` fallback turn are captured into a dedicated compaction summary buffer rather than emitted as orphan `AssistantMessage` / `Thought` mainline entries or fed into `TurnTelemetryTracker` / `SemanticEventAggregator`.
+   - Each engine-owned compaction pass carries a monotonic `compaction_gen` so `PeerEvent::Closed` cannot race with unwinding teardown, and cold-session `session.compact` settles `Connecting -> Idle` cleanly.
+   - When compaction finishes without a shrunk `usage_update` (`context_usage_pending_refresh = true`), `last_auto_compacted_context_used` retains the pre-compaction baseline watermark (not `None`) so a non-shrinking provider cannot loop back-to-back auto-compactions on the next turn.
+   - Changing `compactionPolicy` on an idle session updates `effectiveCompactLimit` immediately (enforced by Track 2 post-turn auto-compact) without killing the live agent subprocess; Track 1 native env overrides take effect on the next fresh connection.
+   - `queued_prompts` remain queued (not prematurely popped) until `execute_session_compaction` finishes.
+3. **Accurate Segment Stopwatch (`state/telemetry.rs`)**:
+   - Foreground tool execution pauses are tracked by a deduplicated `HashSet<String>` of `tool_call_id`s (handling `completed`, `failed`, and `cancelled` terminals cleanly).
+   - Active decoding segments flush using the timestamp of the last received thought/message chunk rather than `session/prompt` return time, preventing post-stream idle/MCP pauses from skewing `settled_tps`.
+   - `ttft_ms` records first-response latency even when a turn opens directly with a `ToolCall`.
+4. **Hub Protocol v1 SoT & Cross-Repo Contract Fidelity**:
+   - `spec/hub-protocol-v1.schema.json` and `spec/fixtures/hub_protocol_v1_golden.json` define `session.compact`, `CompactionPolicy`, `CompactionEntry`, extended `SessionUsage`, and `AgentDescriptor` native auto-compact capability fields (`nativeAutoCompactEnvVar`, `nativeAutoCompactSupportsPercent`) so thin clients never hardcode provider YAML quirks.
+   - `TranscriptEntry::Compaction.status` carries `#[serde(default)]`, and `polyglot-server` forwards `session.compact` while preserving compaction entry and usage fields across SQLite persistence and `session.hydrate`.
+   - Unrelated referenced-session title collision checks are decoupled out of this compaction PR.

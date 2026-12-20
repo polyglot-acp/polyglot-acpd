@@ -288,7 +288,6 @@ impl AcpdEngine {
 
     pub(super) async fn handle_session_update(&self, corr_id: String, req: SessionUpdateRequest) {
         let mut disconnect_live: Option<LiveAgentHandle> = None;
-        let mut maybe_recycle_native_compact_env: Option<String> = None;
         let header = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
@@ -354,13 +353,8 @@ impl AcpdEngine {
                 sess.bypass_permissions = bypass;
             }
             if let Some(policy) = req.compaction_policy {
-                let prev_policy = sess.compaction_policy.clone();
-                if prev_policy != policy {
+                if sess.compaction_policy != policy {
                     let ctx = sess.state.usage.context_size;
-                    let env_value_changed = prev_policy.to_provider_env_value(true, ctx)
-                        != policy.to_provider_env_value(true, ctx)
-                        || prev_policy.to_provider_env_value(false, ctx)
-                            != policy.to_provider_env_value(false, ctx);
                     sess.compaction_policy = policy;
                     let resolved = sess
                         .compaction_policy
@@ -373,19 +367,9 @@ impl AcpdEngine {
                         });
                     }
                     // Reset anti-loop guard when user intentionally changes budget policy.
+                    // Track 2 enforces the updated budget immediately without killing the live
+                    // agent subprocess; Track 1 native env overrides apply on the next fresh spawn.
                     sess.last_auto_compacted_context_used = None;
-                    if env_value_changed
-                        && disconnect_live.is_none()
-                        && !sess.compacting
-                        && !matches!(
-                            sess.state.header.status,
-                            SessionStatus::Running
-                                | SessionStatus::Connecting
-                                | SessionStatus::NeedsPermission
-                        )
-                    {
-                        maybe_recycle_native_compact_env = Some(sess.state.header.agent_id.clone());
-                    }
                 }
             }
             sess.state.header.updated_at = Some(now_rfc3339());
@@ -396,31 +380,6 @@ impl AcpdEngine {
             }
             sess.state.header.clone()
         };
-
-        if let Some(agent_id) = maybe_recycle_native_compact_env {
-            let uses_native_env = self
-                .find_manifest(&agent_id)
-                .await
-                .and_then(|m| m.extensions.compaction.auto_compact_env_var)
-                .is_some_and(|k| !k.trim().is_empty());
-            if uses_native_env {
-                let mut map = self.inner.sessions.lock().await;
-                if let Some(sess) = map.get_mut(&req.session_id) {
-                    if !sess.compacting
-                        && !matches!(
-                            sess.state.header.status,
-                            SessionStatus::Running
-                                | SessionStatus::Connecting
-                                | SessionStatus::NeedsPermission
-                        )
-                    {
-                        disconnect_live = sess.live.take();
-                        sess.live_synced_up_to_entry_id = None;
-                        sess.state.header.is_connected = false;
-                    }
-                }
-            }
-        }
 
         if let Some(mut live) = disconnect_live {
             live.client.close().await;
@@ -602,15 +561,19 @@ impl AcpdEngine {
                 );
                 return;
             };
-            if matches!(
-                sess.state.header.status,
-                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
-            ) {
+            if sess.compacting
+                || matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                )
+            {
                 drop(map);
                 self.emit_error(
                     corr_id,
                     "session_busy",
-                    "cannot switch provider while a turn is running".to_string(),
+                    "cannot switch provider while a turn or compaction is running".to_string(),
                 );
                 return;
             }
@@ -684,6 +647,17 @@ impl AcpdEngine {
             if let Some(env_ov) = req.env_overrides {
                 sess.env_overrides = env_ov;
             }
+            let prev_usage = sess.state.usage.clone();
+            sess.upstream_effective_compact_limit = None;
+            sess.last_auto_compacted_context_used = None;
+            sess.state.usage.context_usage_pending_refresh = false;
+            if let Some(policy) = req.compaction_policy {
+                sess.compaction_policy = policy;
+            }
+            sess.state.usage.effective_compact_limit = sess
+                .compaction_policy
+                .resolve_effective_limit(sess.state.usage.context_size);
+            let usage_changed = sess.state.usage != prev_usage;
 
             let now = now_rfc3339();
             let pending_origin = match sess.state.entries.last() {
@@ -754,6 +728,11 @@ impl AcpdEngine {
                     ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                         config_options: sess.state.config_options.clone(),
                     });
+                    if usage_changed {
+                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        });
+                    }
                     ops.push(sess.affinities_replace_op());
                     self.push_ops_and_maybe_flush(sess, ops);
                 }
@@ -790,6 +769,11 @@ impl AcpdEngine {
                 ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                     config_options: sess.state.config_options.clone(),
                 });
+                if usage_changed {
+                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                        usage: sess.state.usage.clone(),
+                    });
+                }
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }
@@ -1168,10 +1152,13 @@ impl AcpdEngine {
             if req.config_id == "mode" {
                 sess.bypass_permissions = false;
             }
-            let busy = matches!(
-                sess.state.header.status,
-                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
-            );
+            let busy = sess.compacting
+                || matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                );
             if busy {
                 // Defer live ACP `session/set_config_option` until the turn boundary (ADR-0002)
                 // while immediately updating staged session config for UI & upcoming queued prompts.

@@ -516,6 +516,7 @@ pub enum TranscriptEntry {
         id: String,
         timestamp: String,
         /// Lifecycle status (`in_progress`, `completed`, `failed`, `cancelled`).
+        #[serde(default)]
         status: CompactionStatus,
         /// Trigger origin (`manual`, `auto`, `idle`, `unknown`).
         #[serde(default)]

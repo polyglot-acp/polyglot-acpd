@@ -4,6 +4,7 @@
 //! foreground tool execution waits so TPS reflects actual generation speed rather than wall-clock
 //! turn duration.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::acp::TokenUsage;
@@ -109,10 +110,13 @@ pub struct TurnTelemetryTracker {
     ttft_ms: Option<u64>,
     /// Start of the currently active continuous streaming segment (`None` while waiting/in tool).
     active_gen_start: Option<Instant>,
+    /// Timestamp of the most recent streamed chunk within the active segment (prevents post-stream
+    /// RPC return overhead from inflating `generation_ms`).
+    last_chunk_at: Option<Instant>,
     /// Completed generation duration accumulated across earlier segments in this turn (ms).
     accumulated_gen_ms: u64,
-    /// Count of currently executing foreground tool calls pausing generation timing.
-    in_flight_tools: u32,
+    /// Deduplicated set of currently executing foreground tool call IDs pausing generation timing.
+    in_flight_tools: HashSet<String>,
     /// Cumulative heuristic output token estimate across streamed thought/message chunks.
     streamed_est_tokens: f64,
     /// Last smoothed live TPS value computed during this turn.
@@ -128,8 +132,9 @@ impl TurnTelemetryTracker {
         self.segment_wait_start = Some(now);
         self.ttft_ms = None;
         self.active_gen_start = None;
+        self.last_chunk_at = None;
         self.accumulated_gen_ms = 0;
-        self.in_flight_tools = 0;
+        self.in_flight_tools.clear();
         self.streamed_est_tokens = 0.0;
         self.smoothed_live_tps = None;
         self.last_live_emit = None;
@@ -157,6 +162,7 @@ impl TurnTelemetryTracker {
         if self.active_gen_start.is_none() {
             self.active_gen_start = Some(now);
         }
+        self.last_chunk_at = Some(now);
         self.streamed_est_tokens += estimate_chunk_tokens(text, cfg);
 
         let total_gen_ms = self.current_generation_ms(now);
@@ -182,22 +188,31 @@ impl TurnTelemetryTracker {
     }
 
     /// Pauses generation timing when a foreground tool call begins executing.
-    pub fn on_tool_start(&mut self, now: Instant) {
+    pub fn on_tool_start(&mut self, now: Instant, tool_call_id: &str) {
         if !self.active {
             return;
         }
+        if let Some(wait_start) = self.segment_wait_start.take() {
+            if self.ttft_ms.is_none() {
+                self.ttft_ms = Some(now.duration_since(wait_start).as_millis() as u64);
+            }
+        }
         self.flush_active_gen(now);
-        self.segment_wait_start = None;
-        self.in_flight_tools = self.in_flight_tools.saturating_add(1);
+        self.in_flight_tools.insert(tool_call_id.to_string());
     }
 
     /// Marks a foreground tool call terminal; resumes wait-for-model timer once all tools finish.
-    pub fn on_tool_end(&mut self, now: Instant) {
+    pub fn on_tool_end(&mut self, now: Instant, tool_call_id: &str) {
         if !self.active {
             return;
         }
-        self.in_flight_tools = self.in_flight_tools.saturating_sub(1);
-        if self.in_flight_tools == 0 && self.active_gen_start.is_none() {
+        if let Some(wait_start) = self.segment_wait_start.take() {
+            if self.ttft_ms.is_none() {
+                self.ttft_ms = Some(now.duration_since(wait_start).as_millis() as u64);
+            }
+        }
+        self.in_flight_tools.remove(tool_call_id);
+        if self.in_flight_tools.is_empty() && self.active_gen_start.is_none() {
             self.segment_wait_start = Some(now);
         }
     }
@@ -234,7 +249,8 @@ impl TurnTelemetryTracker {
         self.active = false;
         self.segment_wait_start = None;
         self.active_gen_start = None;
-        self.in_flight_tools = 0;
+        self.last_chunk_at = None;
+        self.in_flight_tools.clear();
         self.smoothed_live_tps = None;
         self.last_live_emit = None;
 
@@ -251,10 +267,15 @@ impl TurnTelemetryTracker {
     }
 
     fn flush_active_gen(&mut self, now: Instant) {
+        let last_chunk = self.last_chunk_at.take();
         if let Some(start) = self.active_gen_start.take() {
+            let end = match last_chunk {
+                Some(last) if last > start => last,
+                _ => now,
+            };
             self.accumulated_gen_ms = self
                 .accumulated_gen_ms
-                .saturating_add(now.duration_since(start).as_millis() as u64);
+                .saturating_add(end.duration_since(start).as_millis() as u64);
         }
     }
 
@@ -328,9 +349,13 @@ mod tests {
         assert!(live.is_some());
 
         // 4.0s foreground tool execution pause must NOT count toward generation_ms.
-        tracker.on_tool_start(t2);
+        tracker.on_tool_start(t2, "tool-1");
+        // Duplicate start for the same tool_call_id must be deduplicated.
+        tracker.on_tool_start(t2, "tool-1");
         let t3 = t2 + Duration::from_millis(4000);
-        tracker.on_tool_end(t3);
+        tracker.on_tool_end(t3, "tool-1");
+        // Duplicate terminal update must not underflow or corrupt state.
+        tracker.on_tool_end(t3, "tool-1");
 
         // 0.8s post-tool prefill wait, then 1.0s final generation.
         let t4 = t3 + Duration::from_millis(800);
@@ -349,6 +374,42 @@ mod tests {
         assert_eq!(settled.ttft_ms, Some(1500));
         assert_eq!(settled.generation_ms, Some(2000));
         // (160 + 40) tokens / 2.0s = 100.0 tok/s
+        assert_eq!(settled.settled_tps, Some(100.0));
+    }
+
+    #[test]
+    fn segment_stopwatch_trims_post_stream_tail_delay_and_records_tool_first_ttft() {
+        let cfg = TelemetryConfig::default();
+        let mut tracker = TurnTelemetryTracker::default();
+        let t0 = Instant::now();
+        tracker.on_turn_start(t0);
+
+        // Model immediately invokes a tool after 400ms (before any text chunk).
+        let t1 = t0 + Duration::from_millis(400);
+        tracker.on_tool_start(t1, "call-first");
+        let t2 = t1 + Duration::from_millis(2000);
+        tracker.on_tool_end(t2, "call-first");
+
+        // Model streams 2 chunks across 1.0s, then RPC lags 5.0s before returning.
+        let t3 = t2 + Duration::from_millis(300);
+        let _ = tracker.on_stream_chunk(t3, "Chunk A ", &cfg);
+        let t4 = t3 + Duration::from_millis(1000);
+        let _ = tracker.on_stream_chunk(t4, "Chunk B.", &cfg);
+        let t5 = t4 + Duration::from_millis(5000);
+
+        let usage = TokenUsage {
+            input_tokens: Some(1000),
+            output_tokens: Some(100),
+            cached_read_tokens: None,
+            cached_write_tokens: None,
+            thought_tokens: None,
+            total_tokens: Some(1100),
+        };
+        let settled = tracker.on_turn_settle(t5, Some(&usage), &cfg);
+        // TTFT must reflect initial 400ms tool invocation, not post-tool latency.
+        assert_eq!(settled.ttft_ms, Some(400));
+        // Multi-chunk segment flushes at last_chunk_at (t4), excluding the 5.0s RPC tail delay.
+        assert_eq!(settled.generation_ms, Some(1000));
         assert_eq!(settled.settled_tps, Some(100.0));
     }
 }

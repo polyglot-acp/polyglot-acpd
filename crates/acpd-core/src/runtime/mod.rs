@@ -338,6 +338,13 @@ pub(super) struct ManagedSession {
     pub(super) telemetry: TurnTelemetryTracker,
     /// Guard preventing concurrent manual/automatic compaction passes on this session.
     pub(super) compacting: bool,
+    /// Monotonic generation counter for engine-owned `execute_session_compaction` passes.
+    pub(super) compaction_gen: u64,
+    /// Active engine-owned compaction pass generation (`Some` while `execute_session_compaction` owns teardown).
+    pub(super) active_compaction_gen: Option<u64>,
+    /// Captures streamed `agent_message_chunk` text emitted during a `/compact` prompt fallback
+    /// so it populates the compaction milestone summary instead of leaking an orphan mainline message.
+    pub(super) compaction_summary_buf: String,
     /// Pre-compaction `context_used` baseline captured at compaction start so inflated
     /// summarization-turn `usage_update` frames do not overwrite live occupancy upward.
     pub(super) compaction_tokens_before: Option<u64>,
@@ -396,6 +403,9 @@ impl ManagedSession {
             compaction_policy: CompactionPolicy::default(),
             telemetry: TurnTelemetryTracker::default(),
             compacting: false,
+            compaction_gen: 0,
+            active_compaction_gen: None,
+            compaction_summary_buf: String::new(),
             compaction_tokens_before: None,
             last_auto_compacted_context_used: None,
             upstream_effective_compact_limit: None,
@@ -611,6 +621,31 @@ impl AcpdEngine {
                 return;
             }
         };
+
+        // Central default-deny session-exclusive compaction gate (`ADR 0004 v2`):
+        // rejects any non-whitelisted session-mutating command while that session is compacting.
+        if let crate::protocol::CompactionLockPolicy::RequireNotCompacting {
+            session_id,
+            error_code,
+        } = command.compaction_lock_policy()
+        {
+            let is_compacting = {
+                let map = self.inner.sessions.lock().await;
+                map.get(session_id).is_some_and(|s| s.compacting)
+            };
+            if is_compacting {
+                let msg = if error_code == "already_compacting" {
+                    "session compaction is already in progress".to_string()
+                } else {
+                    format!(
+                        "cannot execute \"{}\" while session compaction is in progress",
+                        env.message_type
+                    )
+                };
+                self.emit_error(corr_id, error_code, msg);
+                return;
+            }
+        }
 
         match command {
             InboundCommand::ProjectsList => self.handle_projects_list(corr_id).await,

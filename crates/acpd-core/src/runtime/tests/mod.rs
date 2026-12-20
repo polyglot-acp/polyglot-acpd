@@ -2606,3 +2606,428 @@ async fn hydrate_with_usage_and_update_compaction_policy_updates_effective_limit
     .expect("received immediate UsageUpdate delta clearing effectiveCompactLimit");
     assert!(saw_cleared_usage);
 }
+
+#[tokio::test]
+async fn slash_compact_captures_streamed_summary_without_orphan_messages_and_idle_policy_keeps_live_handle(
+) {
+    struct SlashCompactStreamFactory;
+
+    impl AgentTransportFactory for SlashCompactStreamFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let (client_read, mut agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        let resp = match method {
+                            "initialize" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": { "loadSession": false },
+                                    "agentInfo": { "name": "mock-slash-compact", "version": "1.0.0" }
+                                }
+                            }),
+                            "session/new" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "acp-slash-compact-1" }
+                            }),
+                            "session/prompt" => {
+                                let text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("prompt"))
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|b| b.get("text"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if text.starts_with("/compact") {
+                                    // Emit thought + message chunks during `/compact` fallback without native `compaction_update`.
+                                    for upd in [
+                                        json!({
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": "internal summarizing..." }
+                                        }),
+                                        json!({
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "Compacted: " }
+                                        }),
+                                        json!({
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "kept key decisions." }
+                                        }),
+                                    ] {
+                                        let notif = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-slash-compact-1",
+                                                "update": upd
+                                            }
+                                        });
+                                        let _ = agent_write
+                                            .write_all(format!("{notif}\n").as_bytes())
+                                            .await;
+                                    }
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "end_turn" }
+                                    })
+                                } else {
+                                    let usage = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-slash-compact-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 180000,
+                                                "size": 1000000
+                                            }
+                                        }
+                                    });
+                                    let msg = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-slash-compact-1",
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Normal reply." }
+                                            }
+                                        }
+                                    });
+                                    let _ = agent_write
+                                        .write_all(format!("{usage}\n{msg}\n").as_bytes())
+                                        .await;
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "end_turn" }
+                                    })
+                                }
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        };
+                        let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/antigravity.yaml"),
+        "antigravity.yaml",
+    )
+    .expect("load agy manifest");
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        Arc::new(SlashCompactStreamFactory),
+    )
+    .await
+    .expect("engine");
+
+    // Verify AgentDescriptor advertises provider compaction env metadata from YAML manifest.
+    let reg = engine.build_node_register_envelope().await;
+    let agy_desc = reg.payload["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "agy")
+        .expect("agy agent descriptor");
+    assert_eq!(
+        agy_desc["nativeAutoCompactEnvVar"],
+        json!("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+    );
+    assert_eq!(agy_desc["nativeAutoCompactSupportsPercent"], json!(true));
+
+    let mut rx = engine.subscribe_events();
+    engine
+        .handle_envelope(Envelope::new(
+            "c-1",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-slash-capture",
+                "agentId": "agy",
+                "workspacePath": "/tmp/acme/demo-app"
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "p-1",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-slash-capture",
+                "prompt": "Hello"
+            }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta"
+                && ev.payload["ops"].as_array().is_some_and(|ops| {
+                    ops.iter()
+                        .any(|op| op["op"] == "status_update" && op["status"] == "idle")
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("normal turn settled");
+
+    // Updating compactionPolicy while idle must NOT tear down the live handle.
+    engine
+        .handle_envelope(Envelope::new(
+            "upd-pol",
+            "session.update",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-slash-capture",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 250000,
+                    "forwardNativeEnv": true
+                }
+            }),
+        ))
+        .await;
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("sess-slash-capture").unwrap();
+        assert!(
+            sess.live.is_some(),
+            "idle policy change must not kill live agent handle"
+        );
+        assert_eq!(sess.state.usage.effective_compact_limit, Some(250_000));
+    }
+
+    // Trigger manual /compact fallback and verify streamed text lands in Compaction.summary ONLY.
+    engine
+        .handle_envelope(Envelope::new(
+            "cmp-1",
+            "session.compact",
+            now_rfc3339(),
+            json!({ "sessionId": "sess-slash-capture" }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta"
+                && ev.payload["ops"].as_array().is_some_and(|ops| {
+                    ops.iter().any(|op| {
+                        op["op"] == "entry_update"
+                            && op["entry"]["type"] == "compaction"
+                            && op["entry"]["status"] == "completed"
+                    })
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("compaction completed");
+
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("sess-slash-capture").unwrap();
+        let assistant_count = sess
+            .state
+            .entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::AssistantMessage { .. }))
+            .count();
+        let thought_count = sess
+            .state
+            .entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Thought { .. }))
+            .count();
+        assert_eq!(
+            assistant_count, 1,
+            "/compact fallback must not leak an orphan AssistantMessage"
+        );
+        assert_eq!(
+            thought_count, 0,
+            "/compact fallback must not leak an orphan Thought"
+        );
+        assert!(sess.state.usage.live_tps.is_none());
+        assert_eq!(sess.last_auto_compacted_context_used, Some(180_000));
+        assert!(matches!(
+            sess.state.entries.last(),
+            Some(TranscriptEntry::Compaction {
+                status: crate::acp::CompactionStatus::Completed,
+                summary: Some(s),
+                ..
+            }) if s == "Compacted: kept key decisions."
+        ));
+    }
+
+    // Cold-session `session.compact` (after disconnect) must transition `Connecting -> Idle`
+    // rather than wedging the session in `SessionStatus::Connecting`.
+    engine
+        .handle_envelope(Envelope::new(
+            "disc-1",
+            "session.disconnect",
+            now_rfc3339(),
+            json!({ "sessionId": "sess-slash-capture" }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "cmp-cold",
+            "session.compact",
+            now_rfc3339(),
+            json!({ "sessionId": "sess-slash-capture" }),
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(ev) = rx.recv().await {
+            if ev.message_type == "session.delta"
+                && ev.payload["ops"].as_array().is_some_and(|ops| {
+                    ops.iter()
+                        .any(|op| op["op"] == "status_update" && op["status"] == "idle")
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("cold-session compaction settles Connecting -> Idle");
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("sess-slash-capture").unwrap();
+        assert_eq!(sess.state.header.status, SessionStatus::Idle);
+        assert!(!sess.compacting);
+    }
+
+    // Default-deny central compaction gate must block all non-whitelisted session mutations
+    // (`config.set`, `update`, `switch_provider`, `mainline.reset`, `branch.fork`, `queue resume`,
+    // duplicate `session.compact`) while allowing read-only subscribe & queue pause.
+    {
+        let mut map = engine.inner.sessions.lock().await;
+        map.get_mut("sess-slash-capture").unwrap().compacting = true;
+    }
+    let blocked_cases: Vec<(&str, &str, Value, &str)> = vec![
+        (
+            "gate-cfg",
+            "session.config.set",
+            json!({ "sessionId": "sess-slash-capture", "configId": "model", "value": "m2" }),
+            "session_busy",
+        ),
+        (
+            "gate-upd",
+            "session.update",
+            json!({ "sessionId": "sess-slash-capture", "title": "Should Block" }),
+            "session_busy",
+        ),
+        (
+            "gate-sw",
+            "session.switch_provider",
+            json!({ "sessionId": "sess-slash-capture", "targetAgentId": "codex" }),
+            "session_busy",
+        ),
+        (
+            "gate-rst",
+            "session.mainline.reset",
+            json!({ "sessionId": "sess-slash-capture", "anchorEntryId": "e1" }),
+            "session_busy",
+        ),
+        (
+            "gate-bf",
+            "session.branch.fork",
+            json!({ "sessionId": "sess-slash-capture", "anchorEntryId": "e1", "agentProfileId": "agy" }),
+            "session_busy",
+        ),
+        (
+            "gate-qres",
+            "prompt.queue.control",
+            json!({ "sessionId": "sess-slash-capture", "action": "resume" }),
+            "session_busy",
+        ),
+        (
+            "gate-dup",
+            "session.compact",
+            json!({ "sessionId": "sess-slash-capture" }),
+            "already_compacting",
+        ),
+    ];
+    for (id, msg_type, payload, expected_code) in blocked_cases {
+        engine
+            .handle_envelope(Envelope::new(id, msg_type, now_rfc3339(), payload))
+            .await;
+        let err_ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev.correlation_id.as_deref() == Some(id) {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("blocked command replied");
+        assert_eq!(err_ev.message_type, "error", "{msg_type} must be rejected");
+        assert_eq!(err_ev.payload["code"], json!(expected_code));
+    }
+
+    // Whitelisted read-only `session.subscribe` and non-resume `prompt.queue.control` pass cleanly.
+    engine
+        .handle_envelope(Envelope::new(
+            "gate-qpause",
+            "prompt.queue.control",
+            now_rfc3339(),
+            json!({ "sessionId": "sess-slash-capture", "action": "pause" }),
+        ))
+        .await;
+    let ok_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.correlation_id.as_deref() == Some("gate-qpause") {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("whitelisted pause replied");
+    assert_eq!(ok_ev.message_type, "ack");
+    {
+        let mut map = engine.inner.sessions.lock().await;
+        map.get_mut("sess-slash-capture").unwrap().compacting = false;
+    }
+}

@@ -54,12 +54,14 @@ impl AcpdEngine {
             if let Some(mcp) = req.mcp_servers {
                 if sess.mcp_servers != mcp {
                     sess.mcp_servers = mcp;
-                    if !matches!(
-                        sess.state.header.status,
-                        SessionStatus::Running
-                            | SessionStatus::Connecting
-                            | SessionStatus::NeedsPermission
-                    ) {
+                    if !sess.compacting
+                        && !matches!(
+                            sess.state.header.status,
+                            SessionStatus::Running
+                                | SessionStatus::Connecting
+                                | SessionStatus::NeedsPermission
+                        )
+                    {
                         disconnect_live = sess.live.take();
                         sess.live_synced_up_to_entry_id = None;
                         sess.state.header.is_connected = false;
@@ -538,12 +540,13 @@ impl AcpdEngine {
                 "resume" => {
                     sess.is_queue_paused = false;
                     sess.queue_pause_reason = None;
-                    let idle = !matches!(
-                        sess.state.header.status,
-                        SessionStatus::Running
-                            | SessionStatus::Connecting
-                            | SessionStatus::NeedsPermission
-                    );
+                    let idle = !sess.compacting
+                        && !matches!(
+                            sess.state.header.status,
+                            SessionStatus::Running
+                                | SessionStatus::Connecting
+                                | SessionStatus::NeedsPermission
+                        );
                     if idle {
                         drain_now = sess.queued_prompts.pop_front();
                     }
@@ -1076,7 +1079,10 @@ impl AcpdEngine {
                             }
 
                             // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
+                            // Defer popping when post-turn auto-compaction is about to run so the
+                            // queued prompt remains visible & editable until compaction settles.
                             if popped.is_none()
+                                && !auto_compact_trigger
                                 && res.stop_reason != crate::acp::StopReason::Cancelled
                                 && !sess.is_queue_paused
                             {
@@ -1254,7 +1260,7 @@ impl AcpdEngine {
             Failed(AcpdError),
         }
 
-        let (agent_id, tokens_before, compact_entry_id) = {
+        let (agent_id, tokens_before, compact_entry_id, my_compact_gen) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(session_id) else {
                 return Err(AcpdError::NotFound(format!("session \"{session_id}\"")));
@@ -1263,6 +1269,10 @@ impl AcpdEngine {
                 return Ok(());
             }
             sess.compacting = true;
+            sess.compaction_gen = sess.compaction_gen.wrapping_add(1);
+            let gen = sess.compaction_gen;
+            sess.active_compaction_gen = Some(gen);
+            sess.compaction_summary_buf.clear();
             let before =
                 (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
             sess.compaction_tokens_before = before;
@@ -1270,7 +1280,7 @@ impl AcpdEngine {
             let now = now_rfc3339();
             let ops = sess.state.apply_compaction_transition(
                 Some(&cid),
-                crate::acp::CompactionStatus::InProgress,
+                Some(crate::acp::CompactionStatus::InProgress),
                 trigger,
                 None,
                 before,
@@ -1283,7 +1293,7 @@ impl AcpdEngine {
                 sess.delta_ring.push(batch.clone());
                 self.emit_delta(batch);
             }
-            (sess.state.header.agent_id.clone(), before, cid)
+            (sess.state.header.agent_id.clone(), before, cid, gen)
         };
 
         let manifest = self.find_manifest(&agent_id).await;
@@ -1321,10 +1331,11 @@ impl AcpdEngine {
                             summary_from_rpc = val
                                 .get("summary")
                                 .or_else(|| val.get("retainedSummary"))
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string);
+                                .and_then(|v| {
+                                    crate::providers::acp::wire::extract_compaction_summary_value(
+                                        v, true,
+                                    )
+                                });
                         }
                         Err(err) if err.is_method_not_found() => {
                             rpc_completed = false;
@@ -1362,7 +1373,19 @@ impl AcpdEngine {
 
         let mut map = self.inner.sessions.lock().await;
         if let Some(sess) = map.get_mut(session_id) {
+            if sess.active_compaction_gen != Some(my_compact_gen) {
+                return match outcome {
+                    CompactionOutcome::Completed(_) | CompactionOutcome::Cancelled => Ok(()),
+                    CompactionOutcome::Failed(err) => Err(err),
+                };
+            }
+            sess.active_compaction_gen = None;
             sess.compacting = false;
+            let captured_fallback_summary = {
+                let raw = std::mem::take(&mut sess.compaction_summary_buf);
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
             let baseline_before = sess.compaction_tokens_before.take().or(tokens_before);
             let now = now_rfc3339();
             let raw_after =
@@ -1378,13 +1401,15 @@ impl AcpdEngine {
             // shrunk `usage_update` until the next prompt turn (e.g. `/compact` prompt fallback),
             // clear the stale pre-compaction occupancy and mark it pending refresh so the status
             // bar does not stay glowing red at the pre-compaction level.
+            // Retain `baseline_before` as the anti-loop watermark so a non-shrinking provider
+            // cannot immediately re-trigger back-to-back auto-compaction on the very next turn.
             let needs_pending_refresh = matches!(outcome, CompactionOutcome::Completed(_))
                 && baseline_before.is_some()
                 && display_after.is_none();
             if needs_pending_refresh {
                 sess.state.usage.context_used = 0;
                 sess.state.usage.context_usage_pending_refresh = true;
-                sess.last_auto_compacted_context_used = None;
+                sess.last_auto_compacted_context_used = baseline_before;
             } else if let Some(cur) = raw_after {
                 // Advance the anti-loop watermark to the post-compaction `context_used` so the
                 // very next turn cannot immediately re-trigger back-to-back auto-compaction.
@@ -1401,13 +1426,13 @@ impl AcpdEngine {
                     } if id == &compact_entry_id
                 )
             });
-            let ops = match &outcome {
+            let mut ops = match &outcome {
                 CompactionOutcome::Completed(summary) if still_in_progress => {
                     sess.state.apply_compaction_transition(
                         Some(&compact_entry_id),
-                        crate::acp::CompactionStatus::Completed,
+                        Some(crate::acp::CompactionStatus::Completed),
                         trigger,
-                        summary.clone(),
+                        summary.clone().or(captured_fallback_summary),
                         baseline_before,
                         display_after,
                         None,
@@ -1417,7 +1442,7 @@ impl AcpdEngine {
                 CompactionOutcome::Cancelled if still_in_progress => {
                     sess.state.apply_compaction_transition(
                         Some(&compact_entry_id),
-                        crate::acp::CompactionStatus::Cancelled,
+                        Some(crate::acp::CompactionStatus::Cancelled),
                         trigger,
                         None,
                         baseline_before,
@@ -1429,7 +1454,7 @@ impl AcpdEngine {
                 CompactionOutcome::Failed(err) if still_in_progress => {
                     sess.state.apply_compaction_transition(
                         Some(&compact_entry_id),
-                        crate::acp::CompactionStatus::Failed,
+                        Some(crate::acp::CompactionStatus::Failed),
                         trigger,
                         None,
                         baseline_before,
@@ -1449,6 +1474,19 @@ impl AcpdEngine {
                     }
                 }
             };
+            // If `ensure_connected` transitioned a cold session into `Connecting`, settle back
+            // to `Idle` so queued prompts and subsequent turns are never wedged.
+            if sess.state.header.status == SessionStatus::Connecting {
+                sess.state.header.status = SessionStatus::Idle;
+                sess.state.header.activity_state = AgentActivityState::Idle;
+                sess.state.header.updated_at = Some(now.clone());
+                ops.push(TranscriptDeltaOp::StatusUpdate {
+                    status: SessionStatus::Idle,
+                    activity_state: AgentActivityState::Idle,
+                    detail: None,
+                    last_stop_reason: None,
+                });
+            }
             self.push_ops_and_maybe_flush(sess, ops);
             if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
                 sess.delta_ring.push(batch.clone());
@@ -1541,6 +1579,12 @@ impl AcpdEngine {
                 sess.steer_buffer.clear();
                 sess.steer_phase = SteerPhase::Idle;
                 ops.push(sess.steer_state_update_op());
+            }
+            sess.telemetry.reset();
+            if sess.state.usage.live_tps.take().is_some() {
+                ops.push(TranscriptDeltaOp::UsageUpdate {
+                    usage: sess.state.usage.clone(),
+                });
             }
             sess.state.header.status = SessionStatus::Error;
             sess.state.header.activity_state = AgentActivityState::Error;

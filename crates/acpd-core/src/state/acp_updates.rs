@@ -143,6 +143,10 @@ impl SessionState {
                 error.clone(),
                 now,
             ),
+            ParsedSessionUpdate::CompactionSummaryChunk {
+                compaction_id,
+                text,
+            } => self.apply_compaction_summary_chunk(compaction_id.as_deref(), text, now),
             ParsedSessionUpdate::SessionInfoUpdate {
                 title,
                 thread_status: _,
@@ -169,23 +173,9 @@ impl SessionState {
                     let is_fallback_title = first_prompt_fallback
                         .as_deref()
                         .is_some_and(|fb| fb == self.header.title);
-                    let is_referenced_session_title = self.entries.iter().any(|e| match e {
-                        TranscriptEntry::UserPrompt {
-                            text, attachments, ..
-                        } => {
-                            let prompt_matches = text.trim().eq_ignore_ascii_case(t);
-                            !prompt_matches
-                                && attachments.iter().any(|att| {
-                                    att.kind == crate::hub::ComposerAttachmentKind::Session
-                                        && att.display_name.trim().eq_ignore_ascii_case(t)
-                                })
-                        }
-                        _ => false,
-                    });
                     let can_accept_auto_title = self.header.custom_title.is_none()
                         && !is_multi_provider
                         && !is_polluted_handoff_title(t)
-                        && !is_referenced_session_title
                         && (is_placeholder_title(&self.header.title)
                             || is_fallback_title
                             || user_prompt_count <= 1);
@@ -915,11 +905,14 @@ impl SessionState {
 
     /// Applies a compaction lifecycle transition (upstream `compaction_update` or synthetic
     /// `session.compact` pass), updating the in-progress entry or appending a new boundary entry.
+    ///
+    /// When `status` is `None` (official ACP incremental patch semantics), an existing entry
+    /// retains its current status while new entries default to `CompactionStatus::InProgress`.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_compaction_transition(
         &mut self,
         compaction_id: Option<&str>,
-        status: CompactionStatus,
+        status: Option<CompactionStatus>,
         trigger: CompactionTrigger,
         summary: Option<String>,
         tokens_before: Option<u64>,
@@ -928,37 +921,36 @@ impl SessionState {
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
         let mut ops = self.finalize_streaming_tail(now);
-        let next_in_progress = status == CompactionStatus::InProgress;
-        let usage_changed = self.usage.compaction_in_progress != next_in_progress
-            || tokens_after.is_some_and(|after| after != self.usage.context_used);
-        self.usage.compaction_in_progress = next_in_progress;
-        if let Some(after) = tokens_after {
-            self.usage.context_used = after;
-            self.usage.context_usage_pending_refresh = false;
-        }
-
-        // Update matching compaction entry by ID, or the latest in-progress compaction boundary.
-        let target_idx = if let Some(cid) = compaction_id {
-            self.entries.iter().rposition(|e| {
-                !entry_is_detached(e)
-                    && entry_branch_id(e).is_none()
-                    && matches!(e, TranscriptEntry::Compaction { id, .. } if id == cid)
+        // Match by explicit ID first; if absent, reconcile onto an active in-progress compaction
+        // milestone (so upstream `compactionId` merges cleanly into a synthetic `session.compact` pass).
+        let target_idx = compaction_id
+            .and_then(|cid| {
+                self.entries.iter().rposition(|e| {
+                    !entry_is_detached(e)
+                        && entry_branch_id(e).is_none()
+                        && matches!(e, TranscriptEntry::Compaction { id, .. } if id == cid)
+                })
             })
-        } else {
-            self.entries.iter().rposition(|e| {
-                !entry_is_detached(e)
-                    && entry_branch_id(e).is_none()
-                    && matches!(
-                        e,
-                        TranscriptEntry::Compaction {
-                            status: CompactionStatus::InProgress,
-                            ..
-                        }
-                    )
-            })
-        };
+            .or_else(|| {
+                self.entries.iter().rposition(|e| {
+                    !entry_is_detached(e)
+                        && entry_branch_id(e).is_none()
+                        && matches!(
+                            e,
+                            TranscriptEntry::Compaction {
+                                status: CompactionStatus::InProgress,
+                                ..
+                            }
+                        )
+                })
+            });
 
-        if let Some(idx) = target_idx {
+        let resolved_status = if let Some(idx) = target_idx {
+            let existing_status = match self.entries.get(idx) {
+                Some(TranscriptEntry::Compaction { status: cur, .. }) => *cur,
+                _ => CompactionStatus::InProgress,
+            };
+            let next_status = status.unwrap_or(existing_status);
             if let Some(TranscriptEntry::Compaction {
                 id,
                 status: cur_status,
@@ -970,7 +962,7 @@ impl SessionState {
                 ..
             }) = self.entries.get_mut(idx)
             {
-                *cur_status = status;
+                *cur_status = next_status;
                 if trigger != CompactionTrigger::Unknown {
                     *cur_trigger = trigger;
                 }
@@ -993,14 +985,16 @@ impl SessionState {
                     entry: updated,
                 });
             }
+            next_status
         } else {
+            let next_status = status.unwrap_or(CompactionStatus::InProgress);
             let entry_id = compaction_id
                 .map(ToString::to_string)
                 .unwrap_or_else(|| self.next_entry_id("compact"));
             let entry = TranscriptEntry::Compaction {
                 id: entry_id,
                 timestamp: now.to_string(),
-                status,
+                status: next_status,
                 trigger,
                 summary,
                 tokens_before: tokens_before
@@ -1014,9 +1008,94 @@ impl SessionState {
             self.entries.push(entry.clone());
             self.refresh_branch_header_fields();
             ops.push(TranscriptDeltaOp::EntryAppend { entry });
+            next_status
+        };
+
+        let next_in_progress = resolved_status == CompactionStatus::InProgress;
+        let usage_changed = self.usage.compaction_in_progress != next_in_progress
+            || tokens_after.is_some_and(|after| after != self.usage.context_used);
+        self.usage.compaction_in_progress = next_in_progress;
+        if let Some(after) = tokens_after {
+            self.usage.context_used = after;
+            self.usage.context_usage_pending_refresh = false;
+        }
+        if usage_changed {
+            ops.push(TranscriptDeltaOp::UsageUpdate {
+                usage: self.usage.clone(),
+            });
+        }
+        ops
+    }
+
+    /// Appends incremental summary text from an ACP `compaction_summary_chunk` notification
+    /// onto the matching (or latest in-progress) compaction milestone (`ADR 0004 v2`).
+    pub fn apply_compaction_summary_chunk(
+        &mut self,
+        compaction_id: Option<&str>,
+        text: &str,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let target_idx = compaction_id
+            .and_then(|cid| {
+                self.entries.iter().rposition(|e| {
+                    !entry_is_detached(e)
+                        && entry_branch_id(e).is_none()
+                        && matches!(e, TranscriptEntry::Compaction { id, .. } if id == cid)
+                })
+            })
+            .or_else(|| {
+                self.entries.iter().rposition(|e| {
+                    !entry_is_detached(e)
+                        && entry_branch_id(e).is_none()
+                        && matches!(
+                            e,
+                            TranscriptEntry::Compaction {
+                                status: CompactionStatus::InProgress,
+                                ..
+                            }
+                        )
+                })
+            });
+
+        if let Some(idx) = target_idx {
+            if let Some(TranscriptEntry::Compaction { id, summary, .. }) = self.entries.get_mut(idx)
+            {
+                let buf = summary.get_or_insert_with(String::new);
+                buf.push_str(text);
+                let entry_id = id.clone();
+                let updated = self.entries[idx].clone();
+                return vec![TranscriptDeltaOp::EntryUpdate {
+                    entry_id,
+                    entry: updated,
+                }];
+            }
         }
 
-        if usage_changed {
+        let mut ops = self.finalize_streaming_tail(now);
+        let entry_id = compaction_id
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.next_entry_id("compact"));
+        let entry = TranscriptEntry::Compaction {
+            id: entry_id,
+            timestamp: now.to_string(),
+            status: CompactionStatus::InProgress,
+            trigger: CompactionTrigger::Unknown,
+            summary: Some(text.to_string()),
+            tokens_before: (self.usage.context_used > 0).then_some(self.usage.context_used),
+            tokens_after: None,
+            error: None,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+        };
+        self.entries.push(entry.clone());
+        self.refresh_branch_header_fields();
+        ops.push(TranscriptDeltaOp::EntryAppend { entry });
+        if !self.usage.compaction_in_progress {
+            self.usage.compaction_in_progress = true;
             ops.push(TranscriptDeltaOp::UsageUpdate {
                 usage: self.usage.clone(),
             });

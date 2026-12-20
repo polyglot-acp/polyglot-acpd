@@ -87,7 +87,174 @@ pub enum InboundCommand {
     NodeFileTransferAbort(NodeFileTransferAbortRequest),
 }
 
+/// Session-exclusive compaction lock policy evaluated centrally before command dispatch (`ADR 0004 v2`).
+///
+/// Compaction acts as a high-priority exclusive session lock with **default-deny** semantics:
+/// every `InboundCommand` variant must explicitly opt into `Allow` (read-only / node-global /
+/// explicitly compaction-safe queue & cancel controls); all other session-targeting commands
+/// return `RequireNotCompacting` and are rejected centrally while compaction is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionLockPolicy<'a> {
+    /// Allowed even while a session compaction pass is active.
+    Allow,
+    /// Rejected centrally while `session_id` holds the exclusive compaction lock.
+    RequireNotCompacting {
+        session_id: &'a str,
+        error_code: &'static str,
+    },
+}
+
 impl InboundCommand {
+    /// Classifies this command under the exhaustive default-deny session compaction gate (`ADR 0004 v2`).
+    ///
+    /// Intentionally uses an exhaustive match without wildcards so any newly added `InboundCommand`
+    /// variant must explicitly declare whether it is safe under an active session compaction lock.
+    pub fn compaction_lock_policy(&self) -> CompactionLockPolicy<'_> {
+        match self {
+            // Node-global / project / provider / file-transfer commands (not scoped to a compacting session).
+            Self::ProjectsList
+            | Self::ProjectsAdd(_)
+            | Self::ProjectsUpdate(_)
+            | Self::ProjectsRemove(_)
+            | Self::SessionList
+            | Self::SessionCreate(_)
+            | Self::ProvidersUpsert(_)
+            | Self::ProvidersRemove(_)
+            | Self::ProviderProbe(_)
+            | Self::ProviderAuth(_)
+            | Self::ProviderAuthCancel(_)
+            | Self::ProviderLogout(_)
+            | Self::ProviderQuery(_)
+            | Self::NodeFileTransferInit(_)
+            | Self::NodeFileTransferChunk(_)
+            | Self::NodeFileTransferCommit(_)
+            | Self::NodeFileTransferAbort(_) => CompactionLockPolicy::Allow,
+
+            // Read-only session observation & inspection.
+            Self::SessionSubscribe(_)
+            | Self::SessionUnsubscribe(_)
+            | Self::SessionSearch(_)
+            | Self::SessionDiffsRead(_)
+            | Self::SessionBranchPeek(_) => CompactionLockPolicy::Allow,
+
+            // Explicitly compaction-safe controls:
+            // - `PromptSend` queues FIFO or cancels on explicit `force_interrupt` (never runs concurrently).
+            // - `PromptCancel` cancels the in-flight compaction pass.
+            // - `ApprovalDecide` resolves any pending approval.
+            // - `SessionDisconnect` / `SessionDelete` explicitly tear down the session.
+            Self::PromptSend(_)
+            | Self::PromptCancel(_)
+            | Self::ApprovalDecide(_)
+            | Self::SessionDisconnect(_)
+            | Self::SessionDelete(_) => CompactionLockPolicy::Allow,
+
+            // Queue edits/pause/remove/clear are safe during compaction; `resume` must NOT drain
+            // a live turn concurrently while compaction holds the session lock.
+            Self::PromptQueueControl(req) => {
+                if req.action.eq_ignore_ascii_case("resume") {
+                    CompactionLockPolicy::RequireNotCompacting {
+                        session_id: &req.session_id,
+                        error_code: "session_busy",
+                    }
+                } else {
+                    CompactionLockPolicy::Allow
+                }
+            }
+
+            // Duplicate compaction request preserves dedicated `already_compacting` error code.
+            Self::SessionCompact(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "already_compacting",
+            },
+
+            // Default-deny for ALL session-mutating commands (config, update, provider switch,
+            // hydrate, fork, goal, mainline reset/undo, side-branch mutations, entry append, delegation).
+            Self::SessionHydrate(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionUpdate(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionFork(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.source_session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionSwitchProvider(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionGoalControl(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionMainlineReset(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionMainlineUndoReset(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchDispose(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchBroadcast(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchFork(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchLand(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchLandBatch(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchCancel(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchPrune(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchSend(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchUpdate(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionBranchRestore(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionEntryAppend(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SessionConfigSet(req) => CompactionLockPolicy::RequireNotCompacting {
+                session_id: &req.session_id,
+                error_code: "session_busy",
+            },
+            Self::SendToSession(req) => match req.session_id.as_deref().map(str::trim) {
+                Some(sid) if !sid.is_empty() => CompactionLockPolicy::RequireNotCompacting {
+                    session_id: sid,
+                    error_code: "session_busy",
+                },
+                _ => CompactionLockPolicy::Allow,
+            },
+        }
+    }
+
     /// Parses a wire `message_type` + `payload` pair into a strongly typed command.
     pub fn parse(message_type: &str, payload: Value) -> Result<Self, InboundParseError> {
         let decode = |err| InboundParseError::InvalidPayload(err);
