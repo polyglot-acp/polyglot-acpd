@@ -2093,7 +2093,8 @@ fn apply_before_prompt_rewrite(
             {
                 *text = p.clone();
             } else {
-                item.blocks.insert(0, ContentBlock::Text { text: p.clone() });
+                item.blocks
+                    .insert(0, ContentBlock::Text { text: p.clone() });
             }
         }
         item.prompt = p;

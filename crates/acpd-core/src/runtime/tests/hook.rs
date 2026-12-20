@@ -238,8 +238,7 @@ async fn before_prompt_rewrites_prompt_when_subscribed() {
             break env;
         }
     };
-    let parsed: HostHookInvokeEvent =
-        serde_json::from_value(invoke.payload).expect("parse invoke");
+    let parsed: HostHookInvokeEvent = serde_json::from_value(invoke.payload).expect("parse invoke");
     assert_eq!(parsed.event, ProtocolHookEvent::BeforePrompt);
     assert_eq!(parsed.prompt.as_deref(), Some("raw user text"));
 
@@ -539,15 +538,14 @@ async fn unsubscribed_session_emits_zero_hook_invocations() {
         );
         if env.message_type == "session.delta"
             && env.payload["sessionId"].as_str() == Some("s-no-hooks")
-        {
-            if env.payload["ops"].as_array().is_some_and(|ops| {
+            && env.payload["ops"].as_array().is_some_and(|ops| {
                 ops.iter().any(|op| {
                     op["op"].as_str() == Some("status_update")
                         && op["status"].as_str() == Some("idle")
                 })
-            }) {
-                break;
-            }
+            })
+        {
+            break;
         }
     }
     assert_eq!(
@@ -556,10 +554,7 @@ async fn unsubscribed_session_emits_zero_hook_invocations() {
     );
 }
 
-async fn next_envelope_of_type(
-    rx: &mut broadcast::Receiver<Envelope>,
-    msg_type: &str,
-) -> Envelope {
+async fn next_envelope_of_type(rx: &mut broadcast::Receiver<Envelope>, msg_type: &str) -> Envelope {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let env = tokio::time::timeout_at(deadline, rx.recv())
@@ -573,7 +568,8 @@ async fn next_envelope_of_type(
 }
 
 #[tokio::test]
-async fn before_prompt_rewrites_non_empty_blocks_queues_concurrent_prompt_and_ignores_wrong_session_reply() {
+async fn before_prompt_rewrites_non_empty_blocks_queues_concurrent_prompt_and_ignores_wrong_session_reply(
+) {
     let recorded = Arc::new(RecordedUpstream::default());
     let engine = make_hook_test_engine(Arc::clone(&recorded), false).await;
     let mut rx = engine.subscribe_events();

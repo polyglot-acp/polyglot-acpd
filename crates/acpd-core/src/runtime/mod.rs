@@ -803,9 +803,7 @@ impl AcpdEngine {
                 self.handle_prompt_queue_control(corr_id, req).await
             }
             InboundCommand::ApprovalDecide(req) => self.handle_approval_decide(corr_id, req).await,
-            InboundCommand::HostHookResult(req) => {
-                self.handle_host_hook_result(corr_id, req).await
-            }
+            InboundCommand::HostHookResult(req) => self.handle_host_hook_result(corr_id, req).await,
             InboundCommand::SendToSession(req) => self.handle_send_to_session(corr_id, req).await,
             InboundCommand::ProvidersUpsert(req) => self.handle_provider_upsert(corr_id, req).await,
             InboundCommand::ProvidersRemove(req) => self.handle_provider_remove(corr_id, req).await,

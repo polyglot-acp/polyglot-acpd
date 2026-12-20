@@ -878,7 +878,9 @@ impl AcpdEngine {
                         let engine_req = engine.clone();
                         let sid_req = session_id.clone();
                         tokio::spawn(async move {
-                            engine_req.handle_agent_incoming_request(&sid_req, req).await;
+                            engine_req
+                                .handle_agent_incoming_request(&sid_req, req)
+                                .await;
                         });
                     }
                     PeerEvent::ProtocolError(msg) => {
