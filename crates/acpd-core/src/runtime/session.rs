@@ -173,6 +173,7 @@ impl AcpdEngine {
                     .compaction_policy
                     .resolve_effective_limit(managed.state.usage.context_size);
             }
+            managed.hook_subscriptions = req.hook_subscriptions;
             let mut map = self.inner.sessions.lock().await;
             map.insert(session_id, managed);
         }
@@ -254,6 +255,7 @@ impl AcpdEngine {
                 .compaction_policy
                 .resolve_effective_limit(managed.state.usage.context_size);
         }
+        managed.hook_subscriptions = req.hook_subscriptions;
         managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
         if let Some(manifest) = self.find_manifest(&req.agent_id).await {
             managed
@@ -380,6 +382,9 @@ impl AcpdEngine {
                     sess.mid_turn_auto_compact_streak = 0;
                 }
             }
+            if let Some(subs) = req.hook_subscriptions {
+                sess.hook_subscriptions = subs;
+            }
             sess.state.header.updated_at = Some(now_rfc3339());
             self.push_ops_and_maybe_flush(sess, ops);
             if let Some(batch) = sess.coalescer.flush(&req.session_id, sess.state.next_seq()) {
@@ -403,6 +408,7 @@ impl AcpdEngine {
     pub(super) async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
         self.cancel_pending_approvals_for_session(&req.session_id)
             .await;
+        self.cancel_pending_hooks_for_session(&req.session_id).await;
         let removed = { self.inner.sessions.lock().await.remove(&req.session_id) };
         if let Some(mut sess) = removed {
             if let Some(mut live) = sess.live.take() {
@@ -430,6 +436,7 @@ impl AcpdEngine {
     ) {
         self.cancel_pending_approvals_for_session(&req.session_id)
             .await;
+        self.cancel_pending_hooks_for_session(&req.session_id).await;
         let to_close = {
             let mut map = self.inner.sessions.lock().await;
             let mut handles = Vec::new();

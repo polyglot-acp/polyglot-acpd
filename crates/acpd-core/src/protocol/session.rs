@@ -11,8 +11,9 @@ use crate::acp::{
 
 use super::{
     default_true, is_false, is_zero_u64, ApprovalRequestedEvent, BackgroundTaskRecord,
-    BranchHandleRecord, CompactionPolicy, PromptAttachmentInput, ProviderAffinityRecord,
-    QueuedPromptRecord, SessionHeader, SessionUsage, SideBranchRecord, SteerPhase, TranscriptEntry,
+    BranchHandleRecord, CompactionPolicy, HookSubscription, PromptAttachmentInput,
+    ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SessionUsage, SideBranchRecord,
+    SteerPhase, TranscriptEntry,
 };
 
 /// Prompt dispatch mode (`prompt.send`).
@@ -145,6 +146,9 @@ pub struct SessionCreateRequest {
     /// Optional dual-track auto-compaction policy for this session (`ADR 0004`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
+    /// Optional opt-in protocol-boundary blocking hook subscriptions (`ADR 0008`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_subscriptions: Vec<HookSubscription>,
 }
 
 /// `session.hydrate` stateless cold-resume hydration payload supplied by the Control Plane / Host.
@@ -212,6 +216,9 @@ pub struct SessionHydrateRequest {
     /// compaction budgets resolve accurately before the next live `usage_update`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Box<crate::hub::SessionUsage>>,
+    /// Optional opt-in protocol-boundary blocking hook subscriptions (`ADR 0008`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_subscriptions: Vec<HookSubscription>,
 }
 
 /// `session.update` request payload.
@@ -242,6 +249,9 @@ pub struct SessionUpdateRequest {
     /// Optional updated dual-track auto-compaction policy (`ADR 0004`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
+    /// Optional updated protocol-boundary hook subscriptions (`ADR 0008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_subscriptions: Option<Vec<HookSubscription>>,
 }
 
 /// `session.delete` request payload.

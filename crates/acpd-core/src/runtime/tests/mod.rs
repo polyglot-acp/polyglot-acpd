@@ -1,4 +1,5 @@
 mod branch;
+mod hook;
 mod steering;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

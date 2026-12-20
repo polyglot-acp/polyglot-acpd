@@ -12,6 +12,7 @@
 mod approval;
 mod branch;
 mod connection;
+mod hook;
 mod inventory;
 mod prompt;
 mod provider;
@@ -41,9 +42,9 @@ use crate::config::{HostPolicy, RuntimeConfig};
 use crate::error::{AcpdError, Result};
 use crate::hub::{
     AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, CompactionPolicy,
-    Envelope, ErrorPayload, InboundCommand, InboundParseError, NodeKind, PlatformKind,
-    ProjectRecord, PromptAttachmentSummary, ProviderAffinityRecord, QueuedPromptRecord,
-    SessionHeader, SteerPhase, TranscriptDeltaOp,
+    Envelope, ErrorPayload, HookSubscription, InboundCommand, InboundParseError, NodeKind,
+    PlatformKind, ProjectRecord, PromptAttachmentSummary, ProtocolHookEvent,
+    ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase, TranscriptDeltaOp,
 };
 use crate::process::{ManagedChild, SpawnConfig};
 use crate::provider::{load_providers_from_dir, ProviderManifest};
@@ -196,6 +197,10 @@ pub(super) struct QueuedPrompt {
     /// appending a synthetic `UserPrompt` bubble to the mainline transcript
     /// (used for deterministic mid-turn auto-compaction continuations).
     pub(super) suppress_user_entry: bool,
+    /// Tracks whether the `before_prompt` lifecycle hook has already evaluated
+    /// this item (prevents double-evaluation if Tier-1 steering falls back to
+    /// `run_prompt_turn` or `steer_buffer`).
+    pub(super) before_prompt_evaluated: bool,
 }
 
 impl QueuedPrompt {
@@ -235,6 +240,7 @@ impl QueuedPrompt {
             restore_config_after_turn: rec.restore_config_after_turn,
             created_at: rec.created_at.unwrap_or_else(now_rfc3339),
             suppress_user_entry: false,
+            before_prompt_evaluated: false,
         }
     }
 
@@ -258,6 +264,7 @@ impl QueuedPrompt {
             restore_config_after_turn: BTreeMap::new(),
             created_at: now_rfc3339(),
             suppress_user_entry: true,
+            before_prompt_evaluated: true,
         }
     }
 }
@@ -401,6 +408,8 @@ pub(super) struct ManagedSession {
     pub(super) native_auto_compact_env_injected: bool,
     /// Consecutive Track 2 mid-turn auto-compact + auto-continue count (anti-loop guard).
     pub(super) mid_turn_auto_compact_streak: u8,
+    /// Opt-in protocol-boundary blocking hook subscriptions for this session (`ADR 0008`).
+    pub(super) hook_subscriptions: Vec<HookSubscription>,
 }
 
 impl ManagedSession {
@@ -461,7 +470,18 @@ impl ManagedSession {
             pending_compaction: None,
             native_auto_compact_env_injected: false,
             mid_turn_auto_compact_streak: 0,
+            hook_subscriptions: Vec::new(),
         }
+    }
+
+    pub(super) fn hook_subscription_for(
+        &self,
+        event: ProtocolHookEvent,
+    ) -> Option<HookSubscription> {
+        self.hook_subscriptions
+            .iter()
+            .find(|sub| sub.event == event)
+            .cloned()
     }
 
     pub(super) fn queue_records(&self) -> Vec<QueuedPromptRecord> {
@@ -518,6 +538,7 @@ pub(super) struct EngineInner {
     pub(super) projects: Mutex<Vec<ProjectRecord>>,
     pub(super) sessions: Mutex<HashMap<String, ManagedSession>>,
     pub(super) approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    pub(in crate::runtime) pending_hooks: Mutex<HashMap<String, hook::PendingHookEntry>>,
     pub(super) auth_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     pub(super) transfers: FileTransferManager,
     pub(super) flush_notify: Arc<Notify>,
@@ -578,6 +599,7 @@ impl AcpdEngine {
                 projects: Mutex::new(Vec::new()),
                 sessions: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
+                pending_hooks: Mutex::new(HashMap::new()),
                 auth_cancels: Mutex::new(HashMap::new()),
                 transfers,
                 flush_notify: Arc::clone(&flush_notify),
@@ -781,6 +803,9 @@ impl AcpdEngine {
                 self.handle_prompt_queue_control(corr_id, req).await
             }
             InboundCommand::ApprovalDecide(req) => self.handle_approval_decide(corr_id, req).await,
+            InboundCommand::HostHookResult(req) => {
+                self.handle_host_hook_result(corr_id, req).await
+            }
             InboundCommand::SendToSession(req) => self.handle_send_to_session(corr_id, req).await,
             InboundCommand::ProvidersUpsert(req) => self.handle_provider_upsert(corr_id, req).await,
             InboundCommand::ProvidersRemove(req) => self.handle_provider_remove(corr_id, req).await,
@@ -827,6 +852,7 @@ impl AcpdEngine {
     }
     /// Cleanly terminates all running child agent subprocesses (mainline and side branches).
     pub async fn shutdown(&self) {
+        self.inner.pending_hooks.lock().await.clear();
         let mut to_close: Vec<LiveAgentHandle> = Vec::new();
         {
             let mut sessions = self.inner.sessions.lock().await;
