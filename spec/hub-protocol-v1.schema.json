@@ -341,6 +341,14 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/NodeMcpCallRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "host.hook.invoke" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/HostHookInvokeEvent" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "host.hook.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/HostHookResultRequest" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "engine.lagged" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/EngineLaggedEvent" } } }
     }
@@ -427,6 +435,8 @@
         "approval.requested",
         "approval.decide",
         "approval.resolved",
+        "host.hook.invoke",
+        "host.hook.result",
         "providers.upsert",
         "providers.remove",
         "provider.probe",
@@ -1904,6 +1914,10 @@
         "createFolderIfMissing": { "type": "boolean", "default": false },
         "compactionPolicy": {
           "oneOf": [{ "$ref": "#/$defs/CompactionPolicy" }, { "type": "null" }]
+        },
+        "hookSubscriptions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HookSubscription" }
         }
       }
     },
@@ -1920,6 +1934,15 @@
         "select": { "type": "boolean" },
         "compactionPolicy": {
           "oneOf": [{ "$ref": "#/$defs/CompactionPolicy" }, { "type": "null" }]
+        },
+        "hookSubscriptions": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/HookSubscription" }
+            },
+            { "type": "null" }
+          ]
         }
       }
     },
@@ -2901,6 +2924,76 @@
         "nodeId": { "type": ["string", "null"] },
         "transferId": { "type": "string", "minLength": 1 },
         "reason": { "type": ["string", "null"] }
+      }
+    },
+    "ProtocolHookEvent": {
+      "type": "string",
+      "enum": ["before_prompt", "on_permission_request"]
+    },
+    "HookFailurePolicy": {
+      "type": "string",
+      "enum": ["fail_open", "fail_closed"]
+    },
+    "HookBranchScope": {
+      "type": "string",
+      "enum": ["mainline", "side_branch"]
+    },
+    "HookAction": {
+      "type": "string",
+      "enum": ["continue", "reject", "allow", "deny", "ask"]
+    },
+    "HookSubscription": {
+      "type": "object",
+      "required": ["event"],
+      "additionalProperties": false,
+      "properties": {
+        "event": { "$ref": "#/$defs/ProtocolHookEvent" },
+        "timeoutMs": { "type": ["integer", "null"], "minimum": 50, "maximum": 30000 },
+        "failurePolicy": { "$ref": "#/$defs/HookFailurePolicy", "default": "fail_open" }
+      }
+    },
+    "HostHookInvokeEvent": {
+      "type": "object",
+      "required": ["invocationId", "event", "sessionId", "agentId", "timeoutMs"],
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": { "type": "string", "minLength": 1 },
+        "event": { "$ref": "#/$defs/ProtocolHookEvent" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "projectId": { "type": ["string", "null"] },
+        "workspacePath": { "type": "string" },
+        "agentId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": ["string", "null"] },
+        "branchScope": { "$ref": "#/$defs/HookBranchScope", "default": "mainline" },
+        "mainlineEpoch": { "type": "integer", "minimum": 0 },
+        "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 30000 },
+        "failurePolicy": { "$ref": "#/$defs/HookFailurePolicy", "default": "fail_open" },
+        "prompt": { "type": ["string", "null"] },
+        "blocks": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "permission": { "type": ["object", "null"] }
+      }
+    },
+    "HostHookResultRequest": {
+      "type": "object",
+      "required": ["invocationId", "sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "action": { "$ref": "#/$defs/HookAction", "default": "continue" },
+        "reason": { "type": ["string", "null"] },
+        "prompt": { "type": ["string", "null"] },
+        "blocks": {
+          "oneOf": [
+            { "type": "array", "items": { "type": "object" } },
+            { "type": "null" }
+          ]
+        },
+        "permissionOptionId": { "type": ["string", "null"] },
+        "error": { "type": ["string", "null"] }
       }
     }
   }

@@ -3,21 +3,21 @@
 use serde_json::Value;
 
 use super::{
-    ApprovalDecideRequest, NodeFileTransferAbortRequest, NodeFileTransferChunkRequest,
-    NodeFileTransferCommitRequest, NodeFileTransferInitRequest, ProjectAddRequest,
-    ProjectRemoveRequest, ProjectUpdateRequest, PromptCancelRequest, PromptQueueControlRequest,
-    PromptSendRequest, ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest,
-    ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest,
-    SendToSessionRequest, SessionBranchBroadcastRequest, SessionBranchCancelRequest,
-    SessionBranchDisposeRequest, SessionBranchForkRequest, SessionBranchLandBatchRequest,
-    SessionBranchLandRequest, SessionBranchPeekRequest, SessionBranchPruneRequest,
-    SessionBranchRestoreRequest, SessionBranchSendRequest, SessionBranchUpdateRequest,
-    SessionCompactRequest, SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
-    SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
-    SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
-    SessionMainlineResetRequest, SessionMainlineUndoResetRequest, SessionSearchRequest,
-    SessionSubscribeRequest, SessionSwitchProviderRequest, SessionUnsubscribeRequest,
-    SessionUpdateRequest,
+    ApprovalDecideRequest, HostHookResultRequest, NodeFileTransferAbortRequest,
+    NodeFileTransferChunkRequest, NodeFileTransferCommitRequest, NodeFileTransferInitRequest,
+    ProjectAddRequest, ProjectRemoveRequest, ProjectUpdateRequest, PromptCancelRequest,
+    PromptQueueControlRequest, PromptSendRequest, ProviderAuthCancelRequest, ProviderAuthRequest,
+    ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest,
+    ProviderUpsertRequest, SendToSessionRequest, SessionBranchBroadcastRequest,
+    SessionBranchCancelRequest, SessionBranchDisposeRequest, SessionBranchForkRequest,
+    SessionBranchLandBatchRequest, SessionBranchLandRequest, SessionBranchPeekRequest,
+    SessionBranchPruneRequest, SessionBranchRestoreRequest, SessionBranchSendRequest,
+    SessionBranchUpdateRequest, SessionCompactRequest, SessionConfigSetRequest,
+    SessionCreateRequest, SessionDiffsReadRequest, SessionDisconnectRequest,
+    SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest,
+    SessionHydrateRequest, SessionIdRequest, SessionMainlineResetRequest,
+    SessionMainlineUndoResetRequest, SessionSearchRequest, SessionSubscribeRequest,
+    SessionSwitchProviderRequest, SessionUnsubscribeRequest, SessionUpdateRequest,
 };
 
 /// Failure modes when parsing an incoming [`Envelope`] into a strongly typed [`InboundCommand`].
@@ -73,6 +73,7 @@ pub enum InboundCommand {
     PromptCancel(PromptCancelRequest),
     PromptQueueControl(PromptQueueControlRequest),
     ApprovalDecide(ApprovalDecideRequest),
+    HostHookResult(HostHookResultRequest),
     SendToSession(SendToSessionRequest),
     ProvidersUpsert(ProviderUpsertRequest),
     ProvidersRemove(ProviderRemoveRequest),
@@ -141,10 +142,12 @@ impl InboundCommand {
             // - `PromptSend` queues FIFO or cancels on explicit `force_interrupt` (never runs concurrently).
             // - `PromptCancel` cancels the in-flight compaction pass.
             // - `ApprovalDecide` resolves any pending approval.
+            // - `HostHookResult` settles an already in-flight `acpd -> Host` hook invocation.
             // - `SessionDisconnect` / `SessionDelete` explicitly tear down the session.
             Self::PromptSend(_)
             | Self::PromptCancel(_)
             | Self::ApprovalDecide(_)
+            | Self::HostHookResult(_)
             | Self::SessionDisconnect(_)
             | Self::SessionDelete(_) => CompactionLockPolicy::Allow,
 
@@ -368,6 +371,9 @@ impl InboundCommand {
                 .map_err(decode),
             "approval.decide" | "approval.decision" => serde_json::from_value(payload)
                 .map(Self::ApprovalDecide)
+                .map_err(decode),
+            "host.hook.result" => serde_json::from_value(payload)
+                .map(Self::HostHookResult)
                 .map_err(decode),
             "orchestration.send_to_session" | "session.dispatch" => serde_json::from_value(payload)
                 .map(Self::SendToSession)

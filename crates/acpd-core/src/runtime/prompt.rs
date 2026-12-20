@@ -19,6 +19,7 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
 
+use super::hook::BeforePromptHookOutcome;
 use super::{
     new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, PendingBoundaryCompaction,
     QueuedPrompt,
@@ -127,7 +128,7 @@ impl AcpdEngine {
             .map(PromptAttachmentInput::into_summary)
             .collect();
 
-        let item = QueuedPrompt {
+        let mut item = QueuedPrompt {
             id: format!("q_{}", Uuid::new_v4().simple()),
             prompt: req.prompt,
             blocks,
@@ -144,6 +145,7 @@ impl AcpdEngine {
             restore_config_after_turn: req.restore_config_after_turn,
             created_at: now_rfc3339(),
             suppress_user_entry: false,
+            before_prompt_evaluated: false,
         };
 
         let has_prompt_content = !item.prompt.trim().is_empty()
@@ -252,6 +254,23 @@ impl AcpdEngine {
                         if let (Some(client), Some(acp_sid), Some(primary_method)) =
                             (client_opt.clone(), acp_sid_opt.clone(), advertised_method)
                         {
+                            match self
+                                .evaluate_before_prompt_hook(
+                                    &req.session_id,
+                                    &item.prompt,
+                                    &item.blocks,
+                                )
+                                .await
+                            {
+                                BeforePromptHookOutcome::Continue { prompt, blocks } => {
+                                    apply_before_prompt_rewrite(&mut item, prompt, blocks);
+                                    item.before_prompt_evaluated = true;
+                                }
+                                BeforePromptHookOutcome::Reject { reason } => {
+                                    self.emit_error(corr_id, "hook_rejected", reason);
+                                    return;
+                                }
+                            }
                             let blocks = if item.blocks.is_empty() {
                                 vec![ContentBlock::Text {
                                     text: item.prompt.clone(),
@@ -307,18 +326,12 @@ impl AcpdEngine {
                                     // Agent turn finished concurrently before steer landed;
                                     // fall through cleanly to start a normal owned turn if idle,
                                     // or buffer in Tier-2 if another turn is somehow still active.
-                                    let still_running = {
-                                        let map = self.inner.sessions.lock().await;
-                                        map.get(&req.session_id).is_some_and(|s| {
-                                            matches!(
-                                                s.state.header.status,
-                                                SessionStatus::Running
-                                                    | SessionStatus::Connecting
-                                                    | SessionStatus::NeedsPermission
-                                            )
-                                        })
+                                    let reserved = {
+                                        let mut map = self.inner.sessions.lock().await;
+                                        map.get_mut(&req.session_id)
+                                            .is_some_and(try_reserve_turn_status)
                                     };
-                                    if !still_running {
+                                    if reserved {
                                         let mut extra = BTreeMap::new();
                                         if let Some(id) = cmid {
                                             extra.insert("clientMessageId".to_string(), json!(id));
@@ -433,9 +446,37 @@ impl AcpdEngine {
             return;
         }
 
+        // Atomically reserve turn execution under the sessions lock before spawning
+        // `run_prompt_turn` so concurrent prompts arriving while `before_prompt`
+        // awaits a Host RPC are FIFO-queued instead of racing into parallel turns.
+        let reserved = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            if try_reserve_turn_status(sess) {
+                true
+            } else {
+                sess.queued_prompts.push_back(item.clone());
+                sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+                let qop = sess.queue_replace_op();
+                self.push_ops_and_maybe_flush(sess, vec![qop]);
+                false
+            }
+        };
+
         let mut extra = BTreeMap::new();
         if let Some(id) = cmid {
             extra.insert("clientMessageId".to_string(), json!(id));
+        }
+        if !reserved {
+            self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+            return;
         }
         self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
         let engine = self.clone();
@@ -557,15 +598,11 @@ impl AcpdEngine {
                 "resume" => {
                     sess.is_queue_paused = false;
                     sess.queue_pause_reason = None;
-                    let idle = !sess.compacting
-                        && !matches!(
-                            sess.state.header.status,
-                            SessionStatus::Running
-                                | SessionStatus::Connecting
-                                | SessionStatus::NeedsPermission
-                        );
-                    if idle {
+                    if try_reserve_turn_status(sess) {
                         drain_now = sess.queued_prompts.pop_front();
+                        if drain_now.is_none() {
+                            sess.state.header.status = SessionStatus::Idle;
+                        }
                     }
                 }
                 other => {
@@ -670,6 +707,7 @@ impl AcpdEngine {
             restore_config_after_turn: BTreeMap::new(),
             created_at: now_rfc3339(),
             suppress_user_entry: false,
+            before_prompt_evaluated: false,
         };
 
         if wait_for_turn {
@@ -714,7 +752,44 @@ impl AcpdEngine {
         Box::pin(async move {
             let mut next_item = Some(initial_item);
 
-            while let Some(item) = next_item.take() {
+            while let Some(mut item) = next_item.take() {
+                // 0. Evaluate opt-in `before_prompt` protocol hook (skipped for internal compaction
+                //    continuations and items already evaluated during Tier-1 steer fallback).
+                if !item.suppress_user_entry && !item.before_prompt_evaluated {
+                    match self
+                        .evaluate_before_prompt_hook(&session_id, &item.prompt, &item.blocks)
+                        .await
+                    {
+                        BeforePromptHookOutcome::Continue { prompt, blocks } => {
+                            apply_before_prompt_rewrite(&mut item, prompt, blocks);
+                            item.before_prompt_evaluated = true;
+                        }
+                        BeforePromptHookOutcome::Reject { reason } => {
+                            let mut map = self.inner.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                let now = now_rfc3339();
+                                let detail = format!("Prompt blocked by hook: {reason}");
+                                sess.state.header.status = SessionStatus::Idle;
+                                sess.state.header.activity_state = AgentActivityState::Idle;
+                                sess.state.header.updated_at = Some(now);
+                                let mut ops = vec![TranscriptDeltaOp::StatusUpdate {
+                                    status: SessionStatus::Idle,
+                                    activity_state: AgentActivityState::Idle,
+                                    detail: Some(detail),
+                                    last_stop_reason: None,
+                                }];
+                                if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                                    sess.is_queue_paused = true;
+                                    sess.queue_pause_reason = Some("error".to_string());
+                                    ops.push(sess.queue_replace_op());
+                                }
+                                self.push_ops_and_maybe_flush(sess, ops);
+                            }
+                            return;
+                        }
+                    }
+                }
+
                 // 1. Apply user prompt into state & emit delta.
                 let my_gen = {
                     let mut map = self.inner.sessions.lock().await;
@@ -974,6 +1049,9 @@ impl AcpdEngine {
                                 sess.delta_ring.push(batch.clone());
                                 engine_bg.emit_delta(batch);
                             }
+                            if popped.is_some() {
+                                try_reserve_turn_status(sess);
+                            }
                             popped
                         };
                         if let Some(next_item) = next_after_wakeup {
@@ -1182,6 +1260,9 @@ impl AcpdEngine {
                                 sess.delta_ring.push(batch.clone());
                                 self.emit_delta(batch);
                             }
+                            if popped.is_some() {
+                                try_reserve_turn_status(sess);
+                            }
                             (popped, deferred_to_apply, scheduled_compaction)
                         };
                         if !deferred_flush.is_empty() {
@@ -1212,6 +1293,7 @@ impl AcpdEngine {
                                         if sess.steer_buffer.is_empty()
                                             && !sess.compacting
                                             && sess.state.header.status == SessionStatus::Idle
+                                            && try_reserve_turn_status(sess)
                                         {
                                             sess.mid_turn_auto_compact_streak =
                                                 sess.mid_turn_auto_compact_streak.saturating_add(1);
@@ -1401,6 +1483,9 @@ impl AcpdEngine {
                 sess.delta_ring.push(batch.clone());
                 self.emit_delta(batch);
             }
+        }
+        if popped.is_some() {
+            try_reserve_turn_status(sess);
         }
         popped
     }
@@ -1955,4 +2040,63 @@ pub(super) fn build_blocks_from_attachments(
         blocks.insert(0, ContentBlock::Text { text: final_text });
     }
     blocks
+}
+
+/// Atomically reserves turn execution under the `sessions` lock so concurrent
+/// `prompt.send` / `switch_provider` / `compact` commands arriving while an
+/// async `before_prompt` hook awaits a Host RPC see a busy session and queue
+/// cleanly instead of racing into duplicate turns.
+fn try_reserve_turn_status(sess: &mut ManagedSession) -> bool {
+    if sess.compacting
+        || matches!(
+            sess.state.header.status,
+            SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
+        )
+    {
+        return false;
+    }
+    sess.state.header.status = if sess.live.is_some() {
+        SessionStatus::Running
+    } else {
+        SessionStatus::Connecting
+    };
+    true
+}
+
+/// Applies `before_prompt` hook rewrites consistently across `item.prompt` and
+/// `item.blocks` (mirroring `prompt.queue.control` `"update"` so prompt-only
+/// rewrites reach upstream `session/prompt` even when `item.blocks` is non-empty).
+fn apply_before_prompt_rewrite(
+    item: &mut QueuedPrompt,
+    prompt: Option<String>,
+    blocks: Option<Vec<ContentBlock>>,
+) {
+    if let Some(b) = blocks {
+        item.blocks = b;
+        if let Some(p) = prompt {
+            item.prompt = p;
+        }
+        return;
+    }
+    if let Some(p) = prompt {
+        if !item.blocks.is_empty() {
+            if item
+                .blocks
+                .iter()
+                .all(|blk| matches!(blk, ContentBlock::Text { .. }))
+            {
+                item.blocks = vec![ContentBlock::Text { text: p.clone() }];
+            } else if let Some(ContentBlock::Text { text }) = item
+                .blocks
+                .iter_mut()
+                .find(|blk| matches!(blk, ContentBlock::Text { .. }))
+            {
+                *text = p.clone();
+            } else {
+                item.blocks
+                    .insert(0, ContentBlock::Text { text: p.clone() });
+            }
+        }
+        item.prompt = p;
+    }
 }

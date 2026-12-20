@@ -2,6 +2,7 @@
 
 mod branch;
 mod command;
+mod hook;
 mod node;
 mod session;
 mod transcript;
@@ -13,6 +14,7 @@ use serde_json::Value;
 
 pub use self::branch::*;
 pub use self::command::*;
+pub use self::hook::*;
 pub use self::node::*;
 pub use self::session::*;
 pub use self::transcript::*;

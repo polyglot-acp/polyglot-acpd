@@ -997,6 +997,44 @@
           }
         ]
       }
+    },
+    "host_hook_invoke": {
+      "version": 1,
+      "id": "msg-golden-hook-invoke-1",
+      "type": "host.hook.invoke",
+      "timestamp": "2026-12-20T10:40:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "invocationId": "hk_golden_001",
+        "event": "before_prompt",
+        "sessionId": "sess-golden-1",
+        "projectId": "proj-golden-1",
+        "workspacePath": "/repo",
+        "agentId": "agy",
+        "branchScope": "mainline",
+        "timeoutMs": 2000,
+        "failurePolicy": "fail_open",
+        "prompt": "Run unit tests",
+        "blocks": [
+          {
+            "type": "text",
+            "text": "Run unit tests"
+          }
+        ]
+      }
+    },
+    "host_hook_result": {
+      "version": 1,
+      "id": "msg-golden-hook-result-1",
+      "type": "host.hook.result",
+      "timestamp": "2026-12-20T10:40:01Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "invocationId": "hk_golden_001",
+        "sessionId": "sess-golden-1",
+        "action": "continue",
+        "prompt": "Run unit tests"
+      }
     }
   }
 }

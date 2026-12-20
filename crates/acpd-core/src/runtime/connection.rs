@@ -875,7 +875,13 @@ impl AcpdEngine {
                         }
                     }
                     PeerEvent::IncomingRequest(req) => {
-                        engine.handle_agent_incoming_request(&session_id, req).await;
+                        let engine_req = engine.clone();
+                        let sid_req = session_id.clone();
+                        tokio::spawn(async move {
+                            engine_req
+                                .handle_agent_incoming_request(&sid_req, req)
+                                .await;
+                        });
                     }
                     PeerEvent::ProtocolError(msg) => {
                         warn!(session_id = %session_id, error = %msg, "ACP protocol error");
@@ -884,6 +890,7 @@ impl AcpdEngine {
                         engine
                             .cancel_pending_approvals_for_session(&session_id)
                             .await;
+                        engine.cancel_pending_hooks_for_session(&session_id).await;
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
                             let was_live = sess.live.take().is_some();

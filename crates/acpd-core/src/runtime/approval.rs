@@ -19,6 +19,7 @@ use crate::providers::grok::{
 };
 use crate::transport::RequestResponder;
 
+use super::hook::PermissionHookOutcome;
 use super::{new_msg_id, AcpdEngine, ApprovalResponderKind, PendingApprovalEntry};
 
 impl AcpdEngine {
@@ -210,6 +211,50 @@ impl AcpdEngine {
                     .get("kind")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                let pending_perm = PendingPermissionPayload {
+                    tool_call_id: tc_id,
+                    tool_name: tc_title.clone(),
+                    title: tc_title,
+                    kind: tc_kind,
+                    command_preview: None,
+                    tool_call: parsed.tool_call,
+                    options: parsed.options,
+                };
+
+                // Evaluate opt-in `on_permission_request` protocol hook before surfacing interactive UI.
+                match self
+                    .evaluate_permission_hook(session_id, None, &pending_perm)
+                    .await
+                {
+                    PermissionHookOutcome::Allow { option_id } => {
+                        let resolved_opt = option_id
+                            .filter(|id| pending_perm.options.iter().any(|o| o.option_id == *id))
+                            .or_else(|| pick_auto_allow_option(&pending_perm.options));
+                        if let Some(opt_id) = resolved_opt {
+                            let _ = req
+                                .responder
+                                .reply_result(json!({
+                                    "outcome": { "outcome": "selected", "optionId": opt_id }
+                                }))
+                                .await;
+                            return;
+                        }
+                    }
+                    PermissionHookOutcome::Deny { option_id, .. } => {
+                        let resolved_opt = option_id
+                            .filter(|id| pending_perm.options.iter().any(|o| o.option_id == *id));
+                        let wire_result = match resolved_opt {
+                            Some(opt_id) => json!({
+                                "outcome": { "outcome": "selected", "optionId": opt_id }
+                            }),
+                            None => json!({ "outcome": { "outcome": "cancelled" } }),
+                        };
+                        let _ = req.responder.reply_result(wire_result).await;
+                        return;
+                    }
+                    PermissionHookOutcome::Ask => {}
+                }
+
                 let event = ApprovalRequestedEvent {
                     approval_id: approval_id.clone(),
                     node_id: Some(self.inner.config.node_id.clone()),
@@ -218,15 +263,7 @@ impl AcpdEngine {
                     kind: ApprovalKind::Permission,
                     received_at: now,
                     expires_at: None,
-                    permission: Some(PendingPermissionPayload {
-                        tool_call_id: tc_id,
-                        tool_name: tc_title.clone(),
-                        title: tc_title,
-                        kind: tc_kind,
-                        command_preview: None,
-                        tool_call: parsed.tool_call,
-                        options: parsed.options,
-                    }),
+                    permission: Some(pending_perm),
                     question: None,
                 };
                 self.register_and_emit_approval(
