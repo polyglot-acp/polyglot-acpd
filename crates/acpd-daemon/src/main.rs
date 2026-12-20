@@ -91,6 +91,10 @@ fn current_platform() -> PlatformKind {
         PlatformKind::Windows
     } else if cfg!(target_os = "macos") {
         PlatformKind::Macos
+    } else if cfg!(target_os = "android") {
+        PlatformKind::Android
+    } else if cfg!(target_os = "ios") {
+        PlatformKind::Ios
     } else {
         PlatformKind::Linux
     }
