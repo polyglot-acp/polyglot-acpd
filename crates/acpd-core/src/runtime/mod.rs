@@ -40,14 +40,14 @@ use crate::coalescer::DeltaCoalescer;
 use crate::config::{HostPolicy, RuntimeConfig};
 use crate::error::{AcpdError, Result};
 use crate::hub::{
-    AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, Envelope,
-    ErrorPayload, InboundCommand, InboundParseError, NodeKind, PlatformKind, ProjectRecord,
-    PromptAttachmentSummary, ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase,
-    TranscriptDeltaOp,
+    AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, CompactionPolicy,
+    Envelope, ErrorPayload, InboundCommand, InboundParseError, NodeKind, PlatformKind,
+    ProjectRecord, PromptAttachmentSummary, ProviderAffinityRecord, QueuedPromptRecord,
+    SessionHeader, SteerPhase, TranscriptDeltaOp,
 };
 use crate::process::{ManagedChild, SpawnConfig};
 use crate::provider::{load_providers_from_dir, ProviderManifest};
-use crate::reducer::SessionState;
+use crate::reducer::{telemetry::TurnTelemetryTracker, SessionState};
 use crate::semantic::SemanticEventAggregator;
 use crate::sync::{DeltaRingBuffer, IdempotencyWindow};
 use crate::transfer::FileTransferManager;
@@ -192,6 +192,10 @@ pub(super) struct QueuedPrompt {
     pub(super) config_overrides: BTreeMap<String, String>,
     pub(super) restore_config_after_turn: BTreeMap<String, String>,
     pub(super) created_at: String,
+    /// When `true`, sends the prompt to the upstream ACP session without
+    /// appending a synthetic `UserPrompt` bubble to the mainline transcript
+    /// (used for deterministic mid-turn auto-compaction continuations).
+    pub(super) suppress_user_entry: bool,
 }
 
 impl QueuedPrompt {
@@ -230,8 +234,46 @@ impl QueuedPrompt {
             config_overrides: rec.config_overrides,
             restore_config_after_turn: rec.restore_config_after_turn,
             created_at: rec.created_at.unwrap_or_else(now_rfc3339),
+            suppress_user_entry: false,
         }
     }
+
+    /// Builds a deterministic internal continuation prompt dispatched on the same
+    /// ACP session immediately after Track 2 mid-turn tool-boundary auto-compaction.
+    pub(super) fn auto_continue_after_compaction() -> Self {
+        Self {
+            id: format!("q_compact_cont_{}", uuid::Uuid::new_v4().simple()),
+            prompt: "Context was automatically compacted at a tool boundary while working on the previous request. Continue the remaining work directly from the compacted summary without repeating already-completed tool actions.".to_string(),
+            blocks: Vec::new(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            workflow_mode_name: None,
+            sender_device_name: None,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            delegation_chain: Vec::new(),
+            config_overrides: BTreeMap::new(),
+            restore_config_after_turn: BTreeMap::new(),
+            created_at: now_rfc3339(),
+            suppress_user_entry: true,
+        }
+    }
+}
+
+/// Maximum consecutive Track 2 mid-turn auto-compaction + auto-continue passes
+/// allowed within a single user prompt without fresh user input or context shrinkage.
+pub(super) const MAX_MID_TURN_AUTO_COMPACT_STREAK: u8 = 3;
+
+/// Deferred compaction scheduled mid-turn to fire at the next `ToolBoundaryReached`
+/// (or immediately when no foreground tools are executing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingBoundaryCompaction {
+    pub(super) instructions: Option<String>,
+    pub(super) trigger: crate::acp::CompactionTrigger,
+    pub(super) auto_continue: bool,
+    pub(super) cancelling: bool,
 }
 
 pub(super) enum ApprovalResponderKind {
@@ -332,6 +374,33 @@ pub(super) struct ManagedSession {
     pub(super) hydrated_fallback_summary: Option<String>,
     pub(super) replaying_load: bool,
     pub(super) subscribers: u32,
+    /// Active dual-track auto-compaction policy for this session (`ADR 0004`).
+    pub(super) compaction_policy: CompactionPolicy,
+    /// Segment-level generation stopwatch computing TTFT, live TPS, and settled TPS (`ADR 0004`).
+    pub(super) telemetry: TurnTelemetryTracker,
+    /// Guard preventing concurrent manual/automatic compaction passes on this session.
+    pub(super) compacting: bool,
+    /// Monotonic generation counter for engine-owned `execute_session_compaction` passes.
+    pub(super) compaction_gen: u64,
+    /// Active engine-owned compaction pass generation (`Some` while `execute_session_compaction` owns teardown).
+    pub(super) active_compaction_gen: Option<u64>,
+    /// Captures streamed `agent_message_chunk` text emitted during a `/compact` prompt fallback
+    /// so it populates the compaction milestone summary instead of leaking an orphan mainline message.
+    pub(super) compaction_summary_buf: String,
+    /// Pre-compaction `context_used` baseline captured at compaction start so inflated
+    /// summarization-turn `usage_update` frames do not overwrite live occupancy upward.
+    pub(super) compaction_tokens_before: Option<u64>,
+    /// Context token count at the last auto-compaction trigger (anti-loop guard).
+    pub(super) last_auto_compacted_context_used: Option<u64>,
+    /// Upstream-advertised effective compaction ceiling, if provided via `usage_update` metadata.
+    pub(super) upstream_effective_compact_limit: Option<u64>,
+    /// Pending mid-turn compaction awaiting `ToolBoundaryReached` or `session/cancel` settlement.
+    pub(super) pending_compaction: Option<PendingBoundaryCompaction>,
+    /// `true` when the active live connection was spawned with the provider's native
+    /// `auto_compact_env_var` injected for the current `compaction_policy` (Track 1 active).
+    pub(super) native_auto_compact_env_injected: bool,
+    /// Consecutive Track 2 mid-turn auto-compact + auto-continue count (anti-loop guard).
+    pub(super) mid_turn_auto_compact_streak: u8,
 }
 
 impl ManagedSession {
@@ -380,6 +449,18 @@ impl ManagedSession {
             hydrated_fallback_summary: None,
             replaying_load: false,
             subscribers: 0,
+            compaction_policy: CompactionPolicy::default(),
+            telemetry: TurnTelemetryTracker::default(),
+            compacting: false,
+            compaction_gen: 0,
+            active_compaction_gen: None,
+            compaction_summary_buf: String::new(),
+            compaction_tokens_before: None,
+            last_auto_compacted_context_used: None,
+            upstream_effective_compact_limit: None,
+            pending_compaction: None,
+            native_auto_compact_env_injected: false,
+            mid_turn_auto_compact_streak: 0,
         }
     }
 
@@ -593,6 +674,31 @@ impl AcpdEngine {
             }
         };
 
+        // Central default-deny session-exclusive compaction gate (`ADR 0004 v2`):
+        // rejects any non-whitelisted session-mutating command while that session is compacting.
+        if let crate::protocol::CompactionLockPolicy::RequireNotCompacting {
+            session_id,
+            error_code,
+        } = command.compaction_lock_policy()
+        {
+            let is_compacting = {
+                let map = self.inner.sessions.lock().await;
+                map.get(session_id).is_some_and(|s| s.compacting)
+            };
+            if is_compacting {
+                let msg = if error_code == "already_compacting" {
+                    "session compaction is already in progress".to_string()
+                } else {
+                    format!(
+                        "cannot execute \"{}\" while session compaction is in progress",
+                        env.message_type
+                    )
+                };
+                self.emit_error(corr_id, error_code, msg);
+                return;
+            }
+        }
+
         match command {
             InboundCommand::ProjectsList => self.handle_projects_list(corr_id).await,
             InboundCommand::ProjectsAdd(req) => self.handle_projects_add(corr_id, req).await,
@@ -610,6 +716,7 @@ impl AcpdEngine {
             InboundCommand::SessionSwitchProvider(req) => {
                 self.handle_session_switch_provider(corr_id, req).await
             }
+            InboundCommand::SessionCompact(req) => self.handle_session_compact(corr_id, req).await,
             InboundCommand::SessionGoalControl(req) => {
                 self.handle_session_goal_control(corr_id, req).await
             }

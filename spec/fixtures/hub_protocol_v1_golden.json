@@ -941,6 +941,62 @@
           }
         ]
       }
+    },
+    "session_compact_manual": {
+      "version": 1,
+      "id": "msg-golden-compact-1",
+      "type": "session.compact",
+      "timestamp": "2026-12-20T05:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "instructions": "Keep open TODOs and protocol decisions.",
+        "trigger": "manual"
+      }
+    },
+    "session_delta_compaction_and_usage": {
+      "version": 1,
+      "id": "msg-golden-compact-delta-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-20T05:00:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 210,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "entry_append",
+            "entry": {
+              "type": "compaction",
+              "id": "compact_1",
+              "timestamp": "2026-12-20T05:00:05Z",
+              "status": "completed",
+              "trigger": "manual",
+              "summary": "Retained protocol contract invariants.",
+              "tokensBefore": 180000,
+              "tokensAfter": 24000
+            }
+          },
+          {
+            "op": "usage_update",
+            "usage": {
+              "contextUsed": 24000,
+              "contextSize": 1000000,
+              "effectiveCompactLimit": 250000,
+              "compactionInProgress": false,
+              "contextUsagePendingRefresh": false,
+              "lastTurnTtftMs": 620,
+              "lastTurnGenerationMs": 1800,
+              "lastTurnTps": 92.5,
+              "lastTurnCacheHitRatio": 0.84,
+              "sessionCacheReadTokens": 120000,
+              "sessionPromptTokens": 150000,
+              "sessionCacheHitRatio": 0.8
+            }
+          }
+        ]
+      }
     }
   }
 }

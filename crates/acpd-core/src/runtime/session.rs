@@ -167,6 +167,12 @@ impl AcpdEngine {
             managed.preferred_model_id = preferred_model_id;
             managed.preferred_thought_level = preferred_thought_level;
             managed.preferred_mode_id = preferred_mode_id;
+            if let Some(policy) = req.compaction_policy {
+                managed.compaction_policy = policy;
+                managed.state.usage.effective_compact_limit = managed
+                    .compaction_policy
+                    .resolve_effective_limit(managed.state.usage.context_size);
+            }
             let mut map = self.inner.sessions.lock().await;
             map.insert(session_id, managed);
         }
@@ -216,6 +222,12 @@ impl AcpdEngine {
         state.config_options = req.config_options;
         state.refresh_header_config_fields();
         state.available_commands = req.available_commands;
+        if let Some(usage) = req.usage {
+            let mut usage = *usage;
+            usage.compaction_in_progress = false;
+            usage.live_tps = None;
+            state.usage = usage;
+        }
         state.seq = req.initial_seq;
         state.sync_entry_counter_from_hydrated();
 
@@ -236,6 +248,12 @@ impl AcpdEngine {
             .collect();
         managed.is_queue_paused = req.is_queue_paused;
         managed.queue_pause_reason = req.queue_pause_reason;
+        if let Some(policy) = req.compaction_policy {
+            managed.compaction_policy = policy;
+            managed.state.usage.effective_compact_limit = managed
+                .compaction_policy
+                .resolve_effective_limit(managed.state.usage.context_size);
+        }
         managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
         if let Some(manifest) = self.find_manifest(&req.agent_id).await {
             managed
@@ -331,11 +349,43 @@ impl AcpdEngine {
                     }
                 }
             }
+            if disconnect_live.is_some() {
+                sess.native_auto_compact_env_injected = false;
+                sess.pending_compaction = None;
+                sess.mid_turn_auto_compact_streak = 0;
+            }
             if let Some(bypass) = req.bypass_permissions {
                 sess.bypass_permissions = bypass;
             }
+            if let Some(policy) = req.compaction_policy {
+                if sess.compaction_policy != policy {
+                    let ctx = sess.state.usage.context_size;
+                    sess.compaction_policy = policy;
+                    let resolved = sess
+                        .compaction_policy
+                        .resolve_effective_limit(ctx)
+                        .or(sess.upstream_effective_compact_limit);
+                    if sess.state.usage.effective_compact_limit != resolved {
+                        sess.state.usage.effective_compact_limit = resolved;
+                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        });
+                    }
+                    // Reset anti-loop guard when user intentionally changes budget policy.
+                    // Track 2 enforces the updated budget immediately (at tool boundaries or
+                    // turn end) without killing the live agent subprocess; Track 1 native env
+                    // overrides apply on the next fresh spawn.
+                    sess.last_auto_compacted_context_used = None;
+                    sess.native_auto_compact_env_injected = false;
+                    sess.mid_turn_auto_compact_streak = 0;
+                }
+            }
             sess.state.header.updated_at = Some(now_rfc3339());
             self.push_ops_and_maybe_flush(sess, ops);
+            if let Some(batch) = sess.coalescer.flush(&req.session_id, sess.state.next_seq()) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
             sess.state.header.clone()
         };
 
@@ -396,6 +446,9 @@ impl AcpdEngine {
                 sess.state.header.is_connected = false;
                 sess.state.acp_session_id = None;
                 sess.live_synced_up_to_entry_id = None;
+                sess.pending_compaction = None;
+                sess.native_auto_compact_env_injected = false;
+                sess.mid_turn_auto_compact_streak = 0;
                 sess.coalescer.clear();
                 sess.delta_ring.clear();
                 if let Some(live) = sess.live.take() {
@@ -519,15 +572,19 @@ impl AcpdEngine {
                 );
                 return;
             };
-            if matches!(
-                sess.state.header.status,
-                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
-            ) {
+            if sess.compacting
+                || matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                )
+            {
                 drop(map);
                 self.emit_error(
                     corr_id,
                     "session_busy",
-                    "cannot switch provider while a turn is running".to_string(),
+                    "cannot switch provider while a turn or compaction is running".to_string(),
                 );
                 return;
             }
@@ -601,6 +658,17 @@ impl AcpdEngine {
             if let Some(env_ov) = req.env_overrides {
                 sess.env_overrides = env_ov;
             }
+            let prev_usage = sess.state.usage.clone();
+            sess.upstream_effective_compact_limit = None;
+            sess.last_auto_compacted_context_used = None;
+            sess.state.usage.context_usage_pending_refresh = false;
+            if let Some(policy) = req.compaction_policy {
+                sess.compaction_policy = policy;
+            }
+            sess.state.usage.effective_compact_limit = sess
+                .compaction_policy
+                .resolve_effective_limit(sess.state.usage.context_size);
+            let usage_changed = sess.state.usage != prev_usage;
 
             let now = now_rfc3339();
             let pending_origin = match sess.state.entries.last() {
@@ -671,6 +739,11 @@ impl AcpdEngine {
                     ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                         config_options: sess.state.config_options.clone(),
                     });
+                    if usage_changed {
+                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        });
+                    }
                     ops.push(sess.affinities_replace_op());
                     self.push_ops_and_maybe_flush(sess, ops);
                 }
@@ -707,6 +780,11 @@ impl AcpdEngine {
                 ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                     config_options: sess.state.config_options.clone(),
                 });
+                if usage_changed {
+                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                        usage: sess.state.usage.clone(),
+                    });
+                }
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }
@@ -1085,10 +1163,13 @@ impl AcpdEngine {
             if req.config_id == "mode" {
                 sess.bypass_permissions = false;
             }
-            let busy = matches!(
-                sess.state.header.status,
-                SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
-            );
+            let busy = sess.compacting
+                || matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                );
             if busy {
                 // Defer live ACP `session/set_config_option` until the turn boundary (ADR-0002)
                 // while immediately updating staged session config for UI & upcoming queued prompts.

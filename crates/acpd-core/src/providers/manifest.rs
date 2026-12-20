@@ -231,6 +231,42 @@ pub struct ProviderExtensions {
     pub cli_logout_args: Vec<String>,
     #[serde(default)]
     pub tier_meta_paths: Vec<String>,
+    /// Provider-specific compaction strategy (native RPC, env override key, slash fallback) (`ADR 0004`).
+    #[serde(default)]
+    pub compaction: CompactionProviderConfig,
+}
+
+/// Declarative provider compaction adapter hints (`spec/providers/*.yaml`, `ADR 0004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionProviderConfig {
+    /// Optional native ACP RPC method for manual compaction (e.g. `"session/compact"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_method: Option<String>,
+    /// Optional environment variable forwarded to configure the provider's native auto-compact ceiling
+    /// (e.g. `"AGY_CLI_AUTO_COMPACT_OVERRIDE"` for Antigravity, `"CLAUDE_CODE_AUTO_COMPACT_WINDOW"` for Claude).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_env_var: Option<String>,
+    /// Whether `auto_compact_env_var` natively accepts percentage values (e.g. `"25%"`).
+    #[serde(default)]
+    pub env_supports_percent: bool,
+    /// Fallback slash prompt command when native compaction RPC is unavailable or unsupported.
+    #[serde(default = "default_compact_slash_command")]
+    pub slash_command: String,
+}
+
+impl Default for CompactionProviderConfig {
+    fn default() -> Self {
+        Self {
+            rpc_method: None,
+            auto_compact_env_var: None,
+            env_supports_percent: false,
+            slash_command: default_compact_slash_command(),
+        }
+    }
+}
+
+fn default_compact_slash_command() -> String {
+    "/compact".to_string()
 }
 
 fn default_steer_method() -> String {

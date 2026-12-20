@@ -145,6 +145,10 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDeleteRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "session.compact" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionCompactRequest" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "session.subscribe" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionSubscribeRequest" } } }
     },
@@ -383,6 +387,7 @@
         "session.disconnect",
         "session.fork",
         "session.switch_provider",
+        "session.compact",
         "session.entry.append",
         "session.subscribe",
         "session.unsubscribe",
@@ -575,6 +580,8 @@
         "tierLabel": { "type": ["string", "null"] },
         "supportsSubscriptionQuota": { "type": "boolean", "default": false },
         "supportsNativeSteer": { "type": "boolean", "default": false },
+        "nativeAutoCompactEnvVar": { "type": ["string", "null"] },
+        "nativeAutoCompactSupportsPercent": { "type": "boolean", "default": false },
         "configOptions": {
           "type": "array",
           "items": { "$ref": "#/$defs/ConfigOption" }
@@ -859,15 +866,46 @@
         "totalTokens": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
+    "CompactionStatus": {
+      "type": "string",
+      "enum": ["in_progress", "completed", "failed", "cancelled"]
+    },
+    "CompactionTrigger": {
+      "type": "string",
+      "enum": ["manual", "auto", "idle", "unknown"]
+    },
+    "CompactionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "postTurnAutoCompact": { "type": "boolean", "default": false },
+        "budgetTokens": { "type": ["integer", "null"], "minimum": 1 },
+        "budgetPercent": { "type": ["integer", "null"], "minimum": 1, "maximum": 99 },
+        "forwardNativeEnv": { "type": "boolean", "default": true }
+      }
+    },
     "SessionUsage": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "contextUsed": { "type": "integer", "minimum": 0, "default": 0 },
         "contextSize": { "type": "integer", "minimum": 0, "default": 0 },
+        "effectiveCompactLimit": { "type": ["integer", "null"], "minimum": 0 },
+        "costAmount": { "type": ["number", "null"] },
+        "costCurrency": { "type": ["string", "null"] },
+        "compactionInProgress": { "type": "boolean", "default": false },
+        "contextUsagePendingRefresh": { "type": "boolean", "default": false },
         "lastTurnUsage": {
           "oneOf": [{ "$ref": "#/$defs/TokenUsage" }, { "type": "null" }]
-        }
+        },
+        "lastTurnTtftMs": { "type": ["integer", "null"], "minimum": 0 },
+        "lastTurnGenerationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "liveTps": { "type": ["number", "null"], "minimum": 0 },
+        "lastTurnTps": { "type": ["number", "null"], "minimum": 0 },
+        "lastTurnCacheHitRatio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "sessionCacheReadTokens": { "type": "integer", "minimum": 0, "default": 0 },
+        "sessionPromptTokens": { "type": "integer", "minimum": 0, "default": 0 },
+        "sessionCacheHitRatio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
       }
     },
     "ConfigOptionChoice": {
@@ -1146,7 +1184,8 @@
         { "$ref": "#/$defs/ProviderHandoffEntry" },
         { "$ref": "#/$defs/ThoughtEntry" },
         { "$ref": "#/$defs/AssistantMessageEntry" },
-        { "$ref": "#/$defs/ToolCallEntry" }
+        { "$ref": "#/$defs/ToolCallEntry" },
+        { "$ref": "#/$defs/CompactionEntry" }
       ]
     },
     "UserPromptEntry": {
@@ -1293,6 +1332,25 @@
         "rawInput": {},
         "rawOutput": {},
         "agentId": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "CompactionEntry": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "compaction" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "status": { "$ref": "#/$defs/CompactionStatus" },
+        "trigger": { "$ref": "#/$defs/CompactionTrigger" },
+        "summary": { "type": ["string", "null"] },
+        "tokensBefore": { "type": ["integer", "null"], "minimum": 0 },
+        "tokensAfter": { "type": ["integer", "null"], "minimum": 0 },
+        "error": { "type": ["string", "null"] },
         "branchId": { "type": ["string", "null"] },
         "detached": { "type": "boolean", "default": false },
         "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
@@ -1843,7 +1901,10 @@
         "thoughtLevel": { "type": "string" },
         "modeId": { "type": "string" },
         "select": { "type": "boolean", "default": true },
-        "createFolderIfMissing": { "type": "boolean", "default": false }
+        "createFolderIfMissing": { "type": "boolean", "default": false },
+        "compactionPolicy": {
+          "oneOf": [{ "$ref": "#/$defs/CompactionPolicy" }, { "type": "null" }]
+        }
       }
     },
     "SessionUpdateRequest": {
@@ -1851,11 +1912,15 @@
       "required": ["sessionId"],
       "additionalProperties": false,
       "properties": {
+        "nodeId": { "type": ["string", "null"] },
         "sessionId": { "type": "string", "minLength": 1 },
         "title": { "type": "string" },
         "pinned": { "type": "boolean" },
         "workspacePath": { "type": "string" },
-        "select": { "type": "boolean" }
+        "select": { "type": "boolean" },
+        "compactionPolicy": {
+          "oneOf": [{ "$ref": "#/$defs/CompactionPolicy" }, { "type": "null" }]
+        }
       }
     },
     "SessionDeleteRequest": {
@@ -1864,6 +1929,19 @@
       "additionalProperties": false,
       "properties": {
         "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SessionCompactRequest": {
+      "type": "object",
+      "required": ["sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "instructions": { "type": ["string", "null"] },
+        "trigger": {
+          "oneOf": [{ "$ref": "#/$defs/CompactionTrigger" }, { "type": "null" }]
+        }
       }
     },
     "SessionMainlineResetRequest": {

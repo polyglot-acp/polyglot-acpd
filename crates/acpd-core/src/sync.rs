@@ -84,6 +84,13 @@ fn estimate_entry_bytes(entry: &TranscriptEntry) -> usize {
                 + raw_output.as_ref().map_or(0, estimate_value_bytes)
                 + content.len() * 128
         }
+        TranscriptEntry::Compaction {
+            id, summary, error, ..
+        } => {
+            96 + id.len()
+                + summary.as_ref().map_or(0, String::len)
+                + error.as_ref().map_or(0, String::len)
+        }
     }
 }
 

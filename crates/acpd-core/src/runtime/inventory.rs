@@ -291,6 +291,13 @@ pub(super) fn probe_agents(manifests: &[ProviderManifest]) -> Vec<AgentDescripto
                 tier_label: None,
                 supports_subscription_quota: m.capabilities.supports_subscription_quota,
                 supports_native_steer: false,
+                native_auto_compact_env_var: m
+                    .extensions
+                    .compaction
+                    .auto_compact_env_var
+                    .clone()
+                    .filter(|s| !s.trim().is_empty()),
+                native_auto_compact_supports_percent: m.extensions.compaction.env_supports_percent,
                 config_options: Vec::new(),
                 available_commands: Vec::new(),
                 model_config_options: BTreeMap::new(),

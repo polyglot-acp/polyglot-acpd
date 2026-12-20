@@ -93,6 +93,8 @@ extensions:
   tier_meta_paths:
     - tier.name
     - tier
+  compaction:
+    slash_command: /compact
 
 auth:
   acp_method_ids:

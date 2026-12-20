@@ -890,3 +890,218 @@ fn latest_branch_turn_helpers_scope_to_current_turn_and_flag_failed_tool_only() 
     assert!(!st.has_branch_assistant_reply("br_scope"));
     assert!(st.has_branch_failed_tool_call("br_scope"));
 }
+
+#[test]
+fn compaction_update_and_cache_rollup_track_lifecycle_and_budget() {
+    let now = "2026-12-19T00:00:00Z";
+    let mut st = SessionState::new(
+        "sess_compact_1",
+        None,
+        None,
+        "/workspace/demo",
+        "agy",
+        "Compaction Test",
+        now,
+    );
+
+    // 1. Usage update with cost & effective limit.
+    let u_raw = serde_json::json!({
+        "sessionUpdate": "usage_update",
+        "used": 180000,
+        "size": 1048576,
+        "cost": { "amount": 0.42, "currency": "USD" },
+        "_meta": { "autoCompactLimit": 250000 }
+    });
+    let ops = st.apply_update(&parse_session_update(&u_raw), now);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(st.usage.context_used, 180_000);
+    assert_eq!(st.usage.context_size, 1_048_576);
+    assert_eq!(st.usage.effective_compact_limit, Some(250_000));
+    assert_eq!(st.usage.cost_amount, Some(0.42));
+    assert_eq!(st.usage.cost_currency.as_deref(), Some("USD"));
+
+    // 2. Compaction in_progress -> completed upserts a single boundary entry.
+    let c_start = serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-1",
+        "status": "in_progress",
+        "trigger": "auto",
+        "tokensBefore": 180000
+    });
+    let start_ops = st.apply_update(&parse_session_update(&c_start), now);
+    assert!(st.usage.compaction_in_progress);
+    assert!(start_ops
+        .iter()
+        .any(|o| matches!(o, TranscriptDeltaOp::EntryAppend { .. })));
+
+    let c_done = serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-1",
+        "status": "completed",
+        "trigger": "auto",
+        "summary": "Retained architecture decisions.",
+        "tokensBefore": 180000,
+        "tokensAfter": 24000
+    });
+    let done_ops = st.apply_update(&parse_session_update(&c_done), now);
+    assert!(!st.usage.compaction_in_progress);
+    assert_eq!(st.usage.context_used, 24_000);
+    assert!(done_ops.iter().any(
+        |o| matches!(o, TranscriptDeltaOp::EntryUpdate { entry_id, .. } if entry_id == "cmp-1")
+    ));
+    assert_eq!(st.entries.len(), 1);
+
+    // 3. CompactionPolicy resolves absolute & percentage limits + native env format.
+    let policy_abs = crate::hub::CompactionPolicy {
+        post_turn_auto_compact: true,
+        budget_tokens: Some(200_000),
+        budget_percent: Some(50),
+        forward_native_env: true,
+    };
+    assert_eq!(policy_abs.resolve_effective_limit(1_048_576), Some(200_000));
+    assert_eq!(
+        policy_abs.to_provider_env_value(true, 1_048_576).as_deref(),
+        Some("200000")
+    );
+    let policy_pct = crate::hub::CompactionPolicy {
+        post_turn_auto_compact: true,
+        budget_tokens: None,
+        budget_percent: Some(25),
+        forward_native_env: true,
+    };
+    assert_eq!(policy_pct.resolve_effective_limit(1_000_000), Some(250_000));
+    assert_eq!(
+        policy_pct.to_provider_env_value(true, 1_000_000).as_deref(),
+        Some("25%")
+    );
+    assert_eq!(
+        policy_pct
+            .to_provider_env_value(false, 1_000_000)
+            .as_deref(),
+        Some("250000")
+    );
+}
+
+#[test]
+fn acp_compaction_update_parses_content_block_summary_summary_chunks_and_optional_status_patch() {
+    let now = "2026-12-20T05:30:00Z";
+    let mut state = SessionState::new(
+        "s-acp-spec-compact",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "ACP Spec Compaction",
+        now,
+    );
+    state.usage.context_used = 180_000;
+    state.usage.context_size = 1_000_000;
+
+    // 1. Start compaction (status: in_progress).
+    let start = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-42",
+        "status": "in_progress",
+        "trigger": "auto"
+    }));
+    state.apply_update(&start, now);
+    assert!(state.usage.compaction_in_progress);
+
+    // 2. Stream summary chunks incrementally via `compaction_summary_chunk`.
+    let chunk1 = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": "cmp-42",
+        "content": { "type": "text", "text": "Part 1. " }
+    }));
+    let chunk2 = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": "cmp-42",
+        "content": { "type": "text", "text": "Part 2." }
+    }));
+    state.apply_update(&chunk1, now);
+    state.apply_update(&chunk2, now);
+
+    // 3. Patch update omitting `status` must preserve `InProgress` (never prematurely mark completed).
+    let patch_no_status = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-42",
+        "tokensBefore": 180000
+    }));
+    state.apply_update(&patch_no_status, now);
+    assert!(state.usage.compaction_in_progress);
+    assert!(matches!(
+        state.entries.last(),
+        Some(TranscriptEntry::Compaction {
+            status: crate::acp::CompactionStatus::InProgress,
+            summary: Some(s),
+            ..
+        }) if s == "Part 1. Part 2."
+    ));
+
+    // 4. Final `compaction_update` carrying official `ContentBlock[]` summary replaces streamed chunks.
+    let done = crate::acp::parse_session_update(&serde_json::json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": "cmp-42",
+        "status": "completed",
+        "summary": [
+            { "type": "text", "text": "Kept architecture invariants." },
+            { "type": "text", "text": "Dropped superseded logs." }
+        ],
+        "tokensAfter": 22000
+    }));
+    state.apply_update(&done, now);
+    assert!(!state.usage.compaction_in_progress);
+    assert_eq!(state.usage.context_used, 22_000);
+    assert!(matches!(
+        state.entries.last(),
+        Some(TranscriptEntry::Compaction {
+            id,
+            status: crate::acp::CompactionStatus::Completed,
+            summary: Some(s),
+            tokens_before: Some(180_000),
+            tokens_after: Some(22_000),
+            ..
+        }) if id == "cmp-42" && s == "Kept architecture invariants.\nDropped superseded logs."
+    ));
+}
+
+#[test]
+fn finalize_open_entries_settles_lingering_in_progress_compaction() {
+    let now = "2026-12-20T01:20:00Z";
+    let mut state = SessionState::new(
+        "s-compact-finalize",
+        None,
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Compact Finalize",
+        now,
+    );
+    state.apply_compaction_transition(
+        Some("compact_1"),
+        Some(crate::acp::CompactionStatus::InProgress),
+        crate::acp::CompactionTrigger::Auto,
+        None,
+        Some(230_000),
+        None,
+        None,
+        now,
+    );
+    assert!(state.usage.compaction_in_progress);
+
+    let ops = state.finalize_all_open_entries(now, crate::acp::ToolCallStatus::Failed);
+    assert!(!state.usage.compaction_in_progress);
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::EntryUpdate {
+            entry_id,
+            entry: TranscriptEntry::Compaction {
+                status: crate::acp::CompactionStatus::Failed,
+                ..
+            }
+        } if entry_id == "compact_1"
+    )));
+    assert!(ops.iter().any(
+        |op| matches!(op, TranscriptDeltaOp::UsageUpdate { usage } if !usage.compaction_in_progress)
+    ));
+}

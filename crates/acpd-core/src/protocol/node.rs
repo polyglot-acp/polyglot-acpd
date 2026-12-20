@@ -69,6 +69,12 @@ pub struct AgentDescriptor {
     pub supports_subscription_quota: bool,
     #[serde(default)]
     pub supports_native_steer: bool,
+    /// Optional provider environment variable honoring native auto-compaction budgets (`ADR 0004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_auto_compact_env_var: Option<String>,
+    /// Whether `native_auto_compact_env_var` accepts percentage values (e.g. `"25%"`).
+    #[serde(default)]
+    pub native_auto_compact_supports_percent: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_options: Vec<ConfigOption>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

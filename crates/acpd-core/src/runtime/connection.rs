@@ -19,7 +19,9 @@ use crate::transport::PeerEvent;
 
 use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
 use super::session::build_handoff_summary;
-use super::{AcpdEngine, LiveAgentHandle};
+use super::{
+    AcpdEngine, LiveAgentHandle, PendingBoundaryCompaction, MAX_MID_TURN_AUTO_COMPACT_STREAK,
+};
 
 impl AcpdEngine {
     /// Ensures a live ACP subprocess + session exists for `session_id`, executing the 3-tier cold
@@ -37,6 +39,8 @@ impl AcpdEngine {
             mcp_servers,
             system_prompt,
             env_overrides,
+            compaction_policy,
+            known_context_size,
         ) = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map
@@ -156,6 +160,8 @@ impl AcpdEngine {
                 sess.mcp_servers.clone(),
                 sess.system_prompt.clone(),
                 sess.env_overrides.clone(),
+                sess.compaction_policy.clone(),
+                sess.state.usage.context_size,
             )
         };
 
@@ -163,10 +169,32 @@ impl AcpdEngine {
             AcpdError::NotFound(format!("provider manifest \"{agent_id}\" not loaded"))
         })?;
 
+        let mut effective_env = env_overrides;
+        let mut injected_native_auto_compact_env = false;
+        if let Some(env_key) = manifest
+            .extensions
+            .compaction
+            .auto_compact_env_var
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            if !effective_env.contains_key(env_key) {
+                if let Some(val) = compaction_policy.to_provider_env_value(
+                    manifest.extensions.compaction.env_supports_percent,
+                    known_context_size,
+                ) {
+                    effective_env.insert(env_key.to_string(), val);
+                    injected_native_auto_compact_env = true;
+                }
+            } else {
+                injected_native_auto_compact_env = true;
+            }
+        }
+
         let connected = self
             .inner
             .transport_factory
-            .connect(&manifest, &workspace_path, &env_overrides)
+            .connect(&manifest, &workspace_path, &effective_env)
             .await?;
         let client = AcpClient::new(connected.peer);
 
@@ -329,6 +357,7 @@ impl AcpdEngine {
                 }
                 sess.hydrated_fallback_summary = None;
                 sess.unseen_mainline_entry_ids.clear();
+                sess.native_auto_compact_env_injected = injected_native_auto_compact_env;
                 sess.live = Some(LiveAgentHandle {
                     client: client.clone(),
                     init_result,
@@ -508,12 +537,86 @@ impl AcpdEngine {
                                         sess.last_step_turn_usage = Some(tu.clone());
                                     }
                                     let now = now_rfc3339();
+                                    let now_inst = std::time::Instant::now();
                                     let mut ops = Vec::new();
+                                    // Track segment-level streaming TPS & tool pauses prior to coalescer (`ADR 0004`).
+                                    let telemetry_cfg = &engine.inner.config.runtime.telemetry;
+                                    match &parsed {
+                                        crate::acp::ParsedSessionUpdate::AgentThoughtChunk {
+                                            text,
+                                            ..
+                                        }
+                                        | crate::acp::ParsedSessionUpdate::AgentMessageChunk {
+                                            text,
+                                            ..
+                                        } if !sess.compacting => {
+                                            if let Some(live_tps) = sess.telemetry.on_stream_chunk(
+                                                now_inst,
+                                                text,
+                                                telemetry_cfg,
+                                            ) {
+                                                sess.state.usage.live_tps = Some(live_tps);
+                                                ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                    usage: sess.state.usage.clone(),
+                                                });
+                                            }
+                                        }
+                                        crate::acp::ParsedSessionUpdate::ToolCall {
+                                            tool_call_id,
+                                            status,
+                                            is_background_meta,
+                                            ..
+                                        } if !sess.compacting => {
+                                            if !*is_background_meta {
+                                                match status {
+                                                    crate::acp::ToolCallStatus::Pending
+                                                    | crate::acp::ToolCallStatus::InProgress => {
+                                                        sess.telemetry
+                                                            .on_tool_start(now_inst, tool_call_id);
+                                                    }
+                                                    crate::acp::ToolCallStatus::Completed
+                                                    | crate::acp::ToolCallStatus::Failed => {
+                                                        sess.telemetry
+                                                            .on_tool_end(now_inst, tool_call_id);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        crate::acp::ParsedSessionUpdate::ToolCallUpdate {
+                                            tool_call_id,
+                                            status: Some(status),
+                                            is_background_meta,
+                                            ..
+                                        } if !sess.compacting => {
+                                            if !*is_background_meta {
+                                                match status {
+                                                    crate::acp::ToolCallStatus::Pending
+                                                    | crate::acp::ToolCallStatus::InProgress => {
+                                                        sess.telemetry
+                                                            .on_tool_start(now_inst, tool_call_id);
+                                                    }
+                                                    crate::acp::ToolCallStatus::Completed
+                                                    | crate::acp::ToolCallStatus::Failed => {
+                                                        sess.telemetry
+                                                            .on_tool_end(now_inst, tool_call_id);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                            effective_limit: Some(limit),
+                                            ..
+                                        } => {
+                                            sess.upstream_effective_compact_limit = Some(*limit);
+                                        }
+                                        _ => {}
+                                    }
                                     // Proactive background-timer wakeup: if the foreground turn had
                                     // yielded cleanly to `Idle` while a detached `session/prompt`
                                     // waited on background tasks, wake the session cleanly back to
                                     // `Running` as soon as the agent streams new output/thoughts/tools.
-                                    if sess.state.header.status == SessionStatus::Idle
+                                    if !sess.compacting
+                                        && sess.state.header.status == SessionStatus::Idle
                                         && sess.detached_bg_wait_gen.is_some()
                                         && matches!(
                                             parsed,
@@ -540,9 +643,153 @@ impl AcpdEngine {
                                             last_stop_reason: None,
                                         });
                                     }
-                                    ops.extend(sess.state.apply_update(&parsed, &now));
-                                    let semantic_events =
-                                        sess.semantic.observe_update(&parsed, &now);
+                                    let is_inflated_compaction_usage = sess.compacting
+                                        && matches!(
+                                            &parsed,
+                                            crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                                used,
+                                                ..
+                                            } if {
+                                                let baseline = sess
+                                                    .compaction_tokens_before
+                                                    .unwrap_or(sess.state.usage.context_used);
+                                                baseline > 0 && *used >= baseline
+                                            }
+                                        );
+                                    let is_compaction_fallback_stream = sess.compacting
+                                        && matches!(
+                                            &parsed,
+                                            crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
+                                                | crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
+                                        );
+                                    if is_compaction_fallback_stream {
+                                        if let crate::acp::ParsedSessionUpdate::AgentMessageChunk {
+                                            text,
+                                            ..
+                                        } = &parsed
+                                        {
+                                            sess.compaction_summary_buf.push_str(text);
+                                        }
+                                    } else if is_inflated_compaction_usage {
+                                        if let crate::acp::ParsedSessionUpdate::UsageUpdate {
+                                            size,
+                                            cost_amount,
+                                            cost_currency,
+                                            effective_limit,
+                                            ..
+                                        } = &parsed
+                                        {
+                                            let mut meta_changed = false;
+                                            if *size > 0 && sess.state.usage.context_size != *size {
+                                                sess.state.usage.context_size = *size;
+                                                meta_changed = true;
+                                            }
+                                            if cost_amount.is_some()
+                                                && sess.state.usage.cost_amount != *cost_amount
+                                            {
+                                                sess.state.usage.cost_amount = *cost_amount;
+                                                meta_changed = true;
+                                            }
+                                            if cost_currency.is_some()
+                                                && sess.state.usage.cost_currency != *cost_currency
+                                            {
+                                                sess.state.usage.cost_currency =
+                                                    cost_currency.clone();
+                                                meta_changed = true;
+                                            }
+                                            if effective_limit.is_some()
+                                                && sess.state.usage.effective_compact_limit
+                                                    != *effective_limit
+                                            {
+                                                sess.state.usage.effective_compact_limit =
+                                                    *effective_limit;
+                                                meta_changed = true;
+                                            }
+                                            if meta_changed {
+                                                ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                    usage: sess.state.usage.clone(),
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        ops.extend(sess.state.apply_update(&parsed, &now));
+                                    }
+                                    if matches!(
+                                        parsed,
+                                        crate::acp::ParsedSessionUpdate::UsageUpdate { .. }
+                                    ) {
+                                        let resolved = sess
+                                            .compaction_policy
+                                            .resolve_effective_limit(sess.state.usage.context_size)
+                                            .or(sess.upstream_effective_compact_limit);
+                                        if sess.state.usage.effective_compact_limit != resolved {
+                                            sess.state.usage.effective_compact_limit = resolved;
+                                            ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                usage: sess.state.usage.clone(),
+                                            });
+                                        }
+                                        // Track 2 mid-turn auto-compaction (`ADR 0004 v2`):
+                                        // Reuse `ToolBoundaryReached` when no Track 1 native env
+                                        // override is active on this connection and the provider
+                                        // does not rewind cancelled turns (`_meta.cancelRewind`).
+                                        if let Some(limit) = sess
+                                            .compaction_policy
+                                            .resolve_effective_limit(sess.state.usage.context_size)
+                                        {
+                                            if !sess.state.usage.context_usage_pending_refresh
+                                                && sess.state.usage.context_used < limit
+                                            {
+                                                sess.mid_turn_auto_compact_streak = 0;
+                                            } else if sess.state.header.status
+                                                == SessionStatus::Running
+                                                && !sess.compacting
+                                                && sess.pending_compaction.is_none()
+                                                && sess.steer_phase == SteerPhase::Idle
+                                                && sess.steer_buffer.is_empty()
+                                                && sess.compaction_policy.post_turn_auto_compact
+                                                && !sess.native_auto_compact_env_injected
+                                                && !sess.live.as_ref().is_some_and(|l| {
+                                                    l.init_result.supports_cancel_rewind()
+                                                })
+                                                && sess.mid_turn_auto_compact_streak
+                                                    < MAX_MID_TURN_AUTO_COMPACT_STREAK
+                                                && sess.last_auto_compacted_context_used
+                                                    != Some(sess.state.usage.context_used)
+                                            {
+                                                if !sess.semantic.has_active_foreground_tools() {
+                                                    if let (Some(live), Some(acp_sid)) = (
+                                                        sess.live.as_ref(),
+                                                        sess.state.acp_session_id.clone(),
+                                                    ) {
+                                                        sess.pending_compaction =
+                                                            Some(PendingBoundaryCompaction {
+                                                                instructions: None,
+                                                                trigger:
+                                                                    crate::acp::CompactionTrigger::Auto,
+                                                                auto_continue: true,
+                                                                cancelling: true,
+                                                            });
+                                                        boundary_cancel =
+                                                            Some((live.client.clone(), acp_sid));
+                                                    }
+                                                } else {
+                                                    sess.pending_compaction =
+                                                        Some(PendingBoundaryCompaction {
+                                                            instructions: None,
+                                                            trigger:
+                                                                crate::acp::CompactionTrigger::Auto,
+                                                            auto_continue: true,
+                                                            cancelling: false,
+                                                        });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let semantic_events = if is_compaction_fallback_stream {
+                                        Vec::new()
+                                    } else {
+                                        sess.semantic.observe_update(&parsed, &now)
+                                    };
                                     if sess.semantic.take_background_dirty() {
                                         ops.push(sess.background_tasks_replace_op());
                                     }
@@ -559,6 +806,19 @@ impl AcpdEngine {
                                             (sess.live.as_ref(), sess.state.acp_session_id.clone())
                                         {
                                             boundary_cancel = Some((live.client.clone(), acp_sid));
+                                        }
+                                    } else if reached_boundary {
+                                        if let Some(pending) = sess.pending_compaction.as_mut() {
+                                            if !pending.cancelling {
+                                                if let (Some(live), Some(acp_sid)) = (
+                                                    sess.live.as_ref(),
+                                                    sess.state.acp_session_id.clone(),
+                                                ) {
+                                                    pending.cancelling = true;
+                                                    boundary_cancel =
+                                                        Some((live.client.clone(), acp_sid));
+                                                }
+                                            }
                                         }
                                     }
                                     let bg_wait_candidate = semantic_events.iter().any(|ev| {
@@ -627,6 +887,20 @@ impl AcpdEngine {
                         let mut map = engine.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&session_id) {
                             let was_live = sess.live.take().is_some();
+                            let engine_owns_compaction = sess.active_compaction_gen.is_some();
+                            let was_compacting = !engine_owns_compaction
+                                && (sess.compacting || sess.state.usage.compaction_in_progress);
+                            sess.telemetry.reset();
+                            sess.pending_compaction = None;
+                            sess.native_auto_compact_env_injected = false;
+                            sess.mid_turn_auto_compact_streak = 0;
+                            if !engine_owns_compaction {
+                                sess.compacting = false;
+                                sess.compaction_summary_buf.clear();
+                                sess.compaction_tokens_before = None;
+                                sess.state.usage.compaction_in_progress = false;
+                            }
+                            let had_live_tps = sess.state.usage.live_tps.take().is_some();
                             sess.live_synced_up_to_entry_id = None;
                             sess.foreground_yield_tx = None;
                             sess.detached_bg_wait_gen = None;
@@ -661,6 +935,11 @@ impl AcpdEngine {
                                     ),
                                     last_stop_reason: None,
                                 });
+                                if was_compacting || had_live_tps {
+                                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                                        usage: sess.state.usage.clone(),
+                                    });
+                                }
                                 if bg_dirty {
                                     ops.push(sess.background_tasks_replace_op());
                                 }
@@ -668,8 +947,18 @@ impl AcpdEngine {
                                     ops.push(sess.steer_state_update_op());
                                 }
                                 engine.push_ops_and_maybe_flush(sess, ops);
-                            } else if bg_dirty || steer_was_active {
+                            } else if was_compacting || bg_dirty || steer_was_active {
                                 let mut ops = Vec::new();
+                                if was_compacting {
+                                    let now = now_rfc3339();
+                                    ops.extend(sess.state.finalize_all_open_entries(
+                                        &now,
+                                        crate::acp::ToolCallStatus::Failed,
+                                    ));
+                                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                                        usage: sess.state.usage.clone(),
+                                    });
+                                }
                                 if bg_dirty {
                                     ops.push(sess.background_tasks_replace_op());
                                 }

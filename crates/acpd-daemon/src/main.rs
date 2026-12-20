@@ -110,6 +110,16 @@ fn build_node_register(args: &DaemonArgs, manifests: &[ProviderManifest]) -> Nod
             tier_label: None,
             supports_subscription_quota: manifest.capabilities.supports_subscription_quota,
             supports_native_steer: false,
+            native_auto_compact_env_var: manifest
+                .extensions
+                .compaction
+                .auto_compact_env_var
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            native_auto_compact_supports_percent: manifest
+                .extensions
+                .compaction
+                .env_supports_percent,
             config_options: Vec::new(),
             available_commands: Vec::new(),
             model_config_options: std::collections::BTreeMap::new(),

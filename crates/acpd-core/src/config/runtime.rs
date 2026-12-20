@@ -108,8 +108,38 @@ impl Default for RuntimeLimits {
     }
 }
 
+/// Segment-level generation TPS and telemetry sampling parameters (`ADR 0004`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetryConfig {
+    /// Minimum accumulated generation duration (ms) before emitting a live streaming TPS estimate.
+    pub min_live_sample_ms: u64,
+    /// Minimum wall-clock interval (ms) between live streaming `UsageUpdate` TPS emissions.
+    pub live_tps_emit_interval_ms: u64,
+    /// Minimum accumulated generation duration (ms) required to compute a settled turn `decode_tps`.
+    pub min_settled_gen_ms: u64,
+    /// EMA smoothing factor (`0.0..=1.0`) applied to live streaming TPS updates.
+    pub live_tps_ema_alpha: f64,
+    /// Heuristic tokens-per-character factor for ASCII characters during live streaming TPS estimation.
+    pub ascii_tokens_per_char: f64,
+    /// Heuristic tokens-per-character factor for non-ASCII / CJK characters during live streaming TPS estimation.
+    pub non_ascii_tokens_per_char: f64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            min_live_sample_ms: 250,
+            live_tps_emit_interval_ms: 350,
+            min_settled_gen_ms: 100,
+            live_tps_ema_alpha: 0.35,
+            ascii_tokens_per_char: 0.27,
+            non_ascii_tokens_per_char: 0.75,
+        }
+    }
+}
+
 /// Aggregate operational configuration injected into `AcpdEngine` via `EngineConfig` (`ADR 0003`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeConfig {
     /// Externalized timeout and retry/drain budgets.
     pub timeouts: TimeoutBudget,
@@ -117,4 +147,6 @@ pub struct RuntimeConfig {
     pub branch_limits: BranchLimits,
     /// General session safety and channel capacity bounds.
     pub limits: RuntimeLimits,
+    /// Segment-level generation telemetry sampling parameters (`ADR 0004`).
+    pub telemetry: TelemetryConfig,
 }
