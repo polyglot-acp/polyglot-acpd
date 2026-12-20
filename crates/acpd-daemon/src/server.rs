@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use acpd_core::engine::AcpdEngine;
 use acpd_core::hub::Envelope;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 /// Runs the Hub Protocol v1 session bridge for one connected peer over arbitrary framed channels.
@@ -244,6 +245,96 @@ async fn try_handle_http_ping(stream: &mut TcpStream) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Bridges a split `tokio-tungstenite` WebSocket stream to [`serve_hub_peer_with_node_id`].
+///
+/// `tungstenite` automatically queues an RFC 6455 `Pong` frame in its internal write buffer when
+/// `ws_read` receives `Message::Ping`, but on a split stream that buffer only flushes when
+/// `ws_sink` is polled. Forwarding a lightweight flush signal wakes `writer_task` immediately so
+/// idle connections answer keepalive pings without emitting duplicate `Pong` frames.
+async fn run_ws_hub_bridge<S>(
+    ws_stream: WebSocketStream<S>,
+    engine: AcpdEngine,
+    heartbeat_interval: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+    node_id_override: Option<String>,
+    direction_label: &'static str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ws_sink, mut ws_read) = ws_stream.split();
+    let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let (flush_tx, mut flush_rx) = mpsc::channel::<()>(32);
+
+    let reader_task = tokio::spawn(async move {
+        while let Some(msg_res) = ws_read.next().await {
+            match msg_res {
+                Ok(Message::Text(text)) => match serde_json::from_str::<Envelope>(&text) {
+                    Ok(env) => {
+                        if in_tx.send(env).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, direction = direction_label, "Invalid Hub envelope on WS");
+                    }
+                },
+                Ok(Message::Ping(_)) => {
+                    // tungstenite already queued the Pong reply; wake writer_task to flush ws_sink.
+                    let _ = flush_tx.try_send(());
+                }
+                Ok(Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    debug!(error = %err, direction = direction_label, "WS read ended");
+                    break;
+                }
+            }
+        }
+    });
+
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_flush = flush_rx.recv() => {
+                    match maybe_flush {
+                        Some(()) => {
+                            if ws_sink.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                maybe_text = out_rx.recv() => {
+                    match maybe_text {
+                        Some(payload) => {
+                            if ws_sink.send(Message::Text(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        let _ = ws_sink.close().await;
+    });
+
+    serve_hub_peer_with_node_id(
+        engine,
+        in_rx,
+        out_tx,
+        heartbeat_interval,
+        shutdown_rx,
+        node_id_override,
+    )
+    .await;
+    reader_task.abort();
+    writer_task.abort();
+}
+
 /// Runs a WebSocket listener speaking Hub Protocol v1 JSON envelopes on `/`, `/ws`, and `/v1/ws`,
 /// while also serving `GET /ping` JSON health checks for managed container runtimes (such as AWS
 /// Bedrock AgentCore Runtime).
@@ -312,55 +403,15 @@ pub async fn serve_ws(
                                         .lock()
                                         .ok()
                                         .and_then(|g| g.clone());
-                                    let (mut ws_sink, mut ws_read) = ws_stream.split();
-                                    let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
-                                    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-
-                                    let reader_task = tokio::spawn(async move {
-                                        while let Some(msg_res) = ws_read.next().await {
-                                            match msg_res {
-                                                Ok(Message::Text(text)) => {
-                                                    match serde_json::from_str::<Envelope>(&text) {
-                                                        Ok(env) => {
-                                                            if in_tx.send(env).await.is_err() {
-                                                                break;
-                                                            }
-                                                        }
-                                                        Err(err) => {
-                                                            warn!(error = %err, "Invalid Hub envelope on WS");
-                                                        }
-                                                    }
-                                                }
-                                                Ok(Message::Close(_)) => break,
-                                                Ok(_) => {}
-                                                Err(err) => {
-                                                    debug!(error = %err, "WS read ended");
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    });
-
-                                    let writer_task = tokio::spawn(async move {
-                                        while let Some(payload) = out_rx.recv().await {
-                                            if ws_sink.send(Message::Text(payload)).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        let _ = ws_sink.close().await;
-                                    });
-
-                                    serve_hub_peer_with_node_id(
+                                    run_ws_hub_bridge(
+                                        ws_stream,
                                         eng,
-                                        in_rx,
-                                        out_tx,
                                         heartbeat_interval,
                                         peer_shutdown,
                                         node_id_override,
+                                        "inbound",
                                     )
                                     .await;
-                                    reader_task.abort();
-                                    writer_task.abort();
                                 }
                                 Err(err) => warn!(peer = %peer_addr, error = %err, "WS handshake failed"),
                             }
@@ -431,55 +482,15 @@ pub async fn connect_outbound_ws(
                 info!(url = %hub_ws_url, "Connected outbound worker to Hub WebSocket");
                 backoff = initial_backoff;
 
-                let (mut ws_sink, mut ws_read) = ws_stream.split();
-                let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
-                let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-
-                let reader_task = tokio::spawn(async move {
-                    while let Some(msg_res) = ws_read.next().await {
-                        match msg_res {
-                            Ok(Message::Text(text)) => {
-                                match serde_json::from_str::<Envelope>(&text) {
-                                    Ok(env) => {
-                                        if in_tx.send(env).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(error = %err, "Invalid Hub envelope on outbound WS");
-                                    }
-                                }
-                            }
-                            Ok(Message::Close(_)) => break,
-                            Ok(_) => {}
-                            Err(err) => {
-                                debug!(error = %err, "Outbound WS read ended");
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                let writer_task = tokio::spawn(async move {
-                    while let Some(payload) = out_rx.recv().await {
-                        if ws_sink.send(Message::Text(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    let _ = ws_sink.close().await;
-                });
-
-                serve_hub_peer(
+                run_ws_hub_bridge(
+                    ws_stream,
                     engine.clone(),
-                    in_rx,
-                    out_tx,
                     heartbeat_interval,
                     shutdown_rx.clone(),
+                    None,
+                    "outbound",
                 )
                 .await;
-
-                reader_task.abort();
-                writer_task.abort();
 
                 if *shutdown_rx.borrow() {
                     break;
@@ -951,6 +962,30 @@ mod tests {
         let reg: Envelope = serde_json::from_str(first.to_text().unwrap()).unwrap();
         assert_eq!(reg.message_type, "node.register");
         assert_eq!(reg.payload["nodeId"], session_id);
+
+        // Drain initial node.inventory so the connection is genuinely idle.
+        let second = ws.next().await.unwrap().unwrap();
+        let inv: Envelope = serde_json::from_str(second.to_text().unwrap()).unwrap();
+        assert_eq!(inv.message_type, "node.inventory");
+
+        // 3. Verify idle RFC 6455 Ping receives exactly ONE Pong without any text traffic.
+        let ping_payload = b"hub-keepalive-ping".to_vec();
+        ws.send(Message::Ping(ping_payload.clone()))
+            .await
+            .expect("send ping");
+        let pong = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("pong timeout while idle")
+            .expect("ws frame")
+            .expect("ws ok");
+        assert_eq!(pong, Message::Pong(ping_payload));
+
+        // Ensure no duplicate Pong frame was emitted.
+        let unexpected_extra = tokio::time::timeout(Duration::from_millis(150), ws.next()).await;
+        assert!(
+            unexpected_extra.is_err(),
+            "expected exactly one Pong frame, but received extra frame: {unexpected_extra:?}"
+        );
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
