@@ -349,6 +349,11 @@ impl AcpdEngine {
                     }
                 }
             }
+            if disconnect_live.is_some() {
+                sess.native_auto_compact_env_injected = false;
+                sess.pending_compaction = None;
+                sess.mid_turn_auto_compact_streak = 0;
+            }
             if let Some(bypass) = req.bypass_permissions {
                 sess.bypass_permissions = bypass;
             }
@@ -367,9 +372,12 @@ impl AcpdEngine {
                         });
                     }
                     // Reset anti-loop guard when user intentionally changes budget policy.
-                    // Track 2 enforces the updated budget immediately without killing the live
-                    // agent subprocess; Track 1 native env overrides apply on the next fresh spawn.
+                    // Track 2 enforces the updated budget immediately (at tool boundaries or
+                    // turn end) without killing the live agent subprocess; Track 1 native env
+                    // overrides apply on the next fresh spawn.
                     sess.last_auto_compacted_context_used = None;
+                    sess.native_auto_compact_env_injected = false;
+                    sess.mid_turn_auto_compact_streak = 0;
                 }
             }
             sess.state.header.updated_at = Some(now_rfc3339());
@@ -438,6 +446,9 @@ impl AcpdEngine {
                 sess.state.header.is_connected = false;
                 sess.state.acp_session_id = None;
                 sess.live_synced_up_to_entry_id = None;
+                sess.pending_compaction = None;
+                sess.native_auto_compact_env_injected = false;
+                sess.mid_turn_auto_compact_streak = 0;
                 sess.coalescer.clear();
                 sess.delta_ring.clear();
                 if let Some(live) = sess.live.take() {

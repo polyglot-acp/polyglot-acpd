@@ -3031,3 +3031,816 @@ async fn slash_compact_captures_streamed_summary_without_orphan_messages_and_idl
         map.get_mut("sess-slash-capture").unwrap().compacting = false;
     }
 }
+
+#[tokio::test]
+async fn mid_turn_tool_boundary_auto_compact_cancels_at_boundary_and_silently_auto_continues() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let finish_tool = Arc::new(tokio::sync::Notify::new());
+    let tool_started = Arc::new(tokio::sync::Notify::new());
+    let cancel_before_tool_done = Arc::new(AtomicBool::new(false));
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+
+    struct BoundaryAutoCompactFactory {
+        finish_tool: Arc<tokio::sync::Notify>,
+        tool_started: Arc<tokio::sync::Notify>,
+        cancel_before_tool_done: Arc<AtomicBool>,
+        cancel_count: Arc<AtomicUsize>,
+        prompt_count: Arc<AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for BoundaryAutoCompactFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let finish_tool = Arc::clone(&self.finish_tool);
+            let tool_started = Arc::clone(&self.tool_started);
+            let cancel_before_tool_done = Arc::clone(&self.cancel_before_tool_done);
+            let cancel_count = Arc::clone(&self.cancel_count);
+            let prompt_count = Arc::clone(&self.prompt_count);
+            Box::pin(async move {
+                let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+                let tool_done = Arc::new(AtomicBool::new(false));
+                let cancel_tx_slot: Arc<
+                    tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+                > = Arc::new(tokio::sync::Mutex::new(None));
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "mock-boundary-auto", "version": "1.0.0" }
+                                    }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-boundary-auto-1" }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/cancel" => {
+                                cancel_count.fetch_add(1, Ordering::SeqCst);
+                                if !tool_done.load(Ordering::SeqCst) {
+                                    cancel_before_tool_done.store(true, Ordering::SeqCst);
+                                }
+                                if let Some(tx) = cancel_tx_slot.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "session/compact" => {
+                                for notif in [
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-boundary-auto-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 42000,
+                                                "size": 1000000
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "summary": "Summarized tool batch 1." }
+                                    }),
+                                ] {
+                                    let mut w = agent_write.lock().await;
+                                    let _ = w.write_all(format!("{notif}\n").as_bytes()).await;
+                                }
+                            }
+                            "session/prompt" => {
+                                let turn_no = prompt_count.fetch_add(1, Ordering::SeqCst) + 1;
+                                if turn_no == 1 {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    *cancel_tx_slot.lock().await = Some(tx);
+                                    let w = Arc::clone(&agent_write);
+                                    let finish_tool = Arc::clone(&finish_tool);
+                                    let tool_started = Arc::clone(&tool_started);
+                                    let tool_done = Arc::clone(&tool_done);
+                                    tokio::spawn(async move {
+                                        for upd in [
+                                            json!({
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": "tc-build-1",
+                                                "title": "Run build",
+                                                "kind": "execute",
+                                                "status": "in_progress"
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "usage_update",
+                                                "used": 165000,
+                                                "size": 1000000
+                                            }),
+                                        ] {
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-boundary-auto-1",
+                                                    "update": upd
+                                                }
+                                            });
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        tool_started.notify_one();
+                                        finish_tool.notified().await;
+                                        tool_done.store(true, Ordering::SeqCst);
+                                        let done_notif = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-boundary-auto-1",
+                                                "update": {
+                                                    "sessionUpdate": "tool_call_update",
+                                                    "toolCallId": "tc-build-1",
+                                                    "status": "completed"
+                                                }
+                                            }
+                                        });
+                                        {
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{done_notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        let _ = rx.await;
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "cancelled" }
+                                        });
+                                        let mut guard = w.lock().await;
+                                        let _ =
+                                            guard.write_all(format!("{resp}\n").as_bytes()).await;
+                                    });
+                                } else {
+                                    // Auto-continue turn completes the remaining answer cleanly.
+                                    for frame_out in [
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-boundary-auto-1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "Resumed cleanly after boundary compact." }
+                                                }
+                                            }
+                                        }),
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" }
+                                        }),
+                                    ] {
+                                        let mut w = agent_write.lock().await;
+                                        let _ =
+                                            w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/codex.yaml"),
+        "codex.yaml",
+    )
+    .expect("load codex manifest");
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-boundary-auto".into(),
+            node_name: "Boundary Auto Node".into(),
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        Arc::new(BoundaryAutoCompactFactory {
+            finish_tool: Arc::clone(&finish_tool),
+            tool_started: Arc::clone(&tool_started),
+            cancel_before_tool_done: Arc::clone(&cancel_before_tool_done),
+            cancel_count: Arc::clone(&cancel_count),
+            prompt_count: Arc::clone(&prompt_count),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    // Use `codex` (no Track 1 native auto-compact env var) so Track 2 mid-turn fires.
+    engine
+        .handle_envelope(Envelope::new(
+            "create-bauto",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-bauto",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "codex",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 150000
+                }
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-bauto",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-bauto",
+                "prompt": "Run the multi-step build and finish cleanly."
+            }),
+        ))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(3), tool_started.notified())
+        .await
+        .expect("tool started");
+    // Give the event pump time to process `usage_update` while tool is still active.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        cancel_count.load(Ordering::SeqCst),
+        0,
+        "must not cancel while foreground tool is still in_progress"
+    );
+
+    // Release tool completion -> ToolBoundaryReached -> cancel -> compact -> silent auto-continue.
+    finish_tool.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = rx.recv().await;
+            let map = engine.inner.sessions.lock().await;
+            if let Some(sess) = map.get("sess-bauto") {
+                let has_resumed = sess.state.entries.iter().any(|e| {
+                    matches!(
+                        e,
+                        TranscriptEntry::AssistantMessage { text, .. }
+                            if text.contains("Resumed cleanly after boundary compact.")
+                    )
+                });
+                if has_resumed && sess.state.header.status == SessionStatus::Idle {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("auto-continue completed after tool-boundary compaction");
+
+    assert!(
+        !cancel_before_tool_done.load(Ordering::SeqCst),
+        "session/cancel must never fire before ToolBoundaryReached"
+    );
+    assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+    assert_eq!(prompt_count.load(Ordering::SeqCst), 2);
+
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("sess-bauto").unwrap();
+    let user_prompts: Vec<_> = sess
+        .state
+        .entries
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::UserPrompt { .. }))
+        .collect();
+    assert_eq!(
+        user_prompts.len(),
+        1,
+        "silent auto-continue must not inject a synthetic UserPrompt entry"
+    );
+    assert!(sess.state.entries.iter().any(|e| matches!(
+        e,
+        TranscriptEntry::Compaction {
+            status: crate::acp::CompactionStatus::Completed,
+            trigger: crate::acp::CompactionTrigger::Auto,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn manual_mid_turn_compact_waits_for_tool_boundary_and_settles_idle_without_auto_continue() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let finish_tool = Arc::new(tokio::sync::Notify::new());
+    let tool_started = Arc::new(tokio::sync::Notify::new());
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let captured_instructions = Arc::new(tokio::sync::Mutex::new(None::<String>));
+
+    struct ManualBoundaryFactory {
+        finish_tool: Arc<tokio::sync::Notify>,
+        tool_started: Arc<tokio::sync::Notify>,
+        cancel_count: Arc<AtomicUsize>,
+        prompt_count: Arc<AtomicUsize>,
+        captured_instructions: Arc<tokio::sync::Mutex<Option<String>>>,
+    }
+
+    impl AgentTransportFactory for ManualBoundaryFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let finish_tool = Arc::clone(&self.finish_tool);
+            let tool_started = Arc::clone(&self.tool_started);
+            let cancel_count = Arc::clone(&self.cancel_count);
+            let prompt_count = Arc::clone(&self.prompt_count);
+            let captured_instructions = Arc::clone(&self.captured_instructions);
+            Box::pin(async move {
+                let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+                let cancel_tx_slot: Arc<
+                    tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+                > = Arc::new(tokio::sync::Mutex::new(None));
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "mock-manual-boundary", "version": "1.0.0" }
+                                    }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-manual-boundary-1" }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/cancel" => {
+                                cancel_count.fetch_add(1, Ordering::SeqCst);
+                                if let Some(tx) = cancel_tx_slot.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "session/compact" => {
+                                *captured_instructions.lock().await = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("instructions"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "summary": "Manual mid-turn compact done." }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/prompt" => {
+                                prompt_count.fetch_add(1, Ordering::SeqCst);
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                *cancel_tx_slot.lock().await = Some(tx);
+                                let w = Arc::clone(&agent_write);
+                                let finish_tool = Arc::clone(&finish_tool);
+                                let tool_started = Arc::clone(&tool_started);
+                                tokio::spawn(async move {
+                                    let notif = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-manual-boundary-1",
+                                            "update": {
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": "tc-write-1",
+                                                "title": "Edit file",
+                                                "kind": "edit",
+                                                "status": "in_progress"
+                                            }
+                                        }
+                                    });
+                                    {
+                                        let mut guard = w.lock().await;
+                                        let _ =
+                                            guard.write_all(format!("{notif}\n").as_bytes()).await;
+                                    }
+                                    tool_started.notify_one();
+                                    finish_tool.notified().await;
+                                    let done_notif = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-manual-boundary-1",
+                                            "update": {
+                                                "sessionUpdate": "tool_call_update",
+                                                "toolCallId": "tc-write-1",
+                                                "status": "completed"
+                                            }
+                                        }
+                                    });
+                                    {
+                                        let mut guard = w.lock().await;
+                                        let _ = guard
+                                            .write_all(format!("{done_notif}\n").as_bytes())
+                                            .await;
+                                    }
+                                    let _ = rx.await;
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "stopReason": "cancelled" }
+                                    });
+                                    let mut guard = w.lock().await;
+                                    let _ = guard.write_all(format!("{resp}\n").as_bytes()).await;
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/antigravity.yaml"),
+        "antigravity.yaml",
+    )
+    .expect("load agy manifest");
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-manual-boundary".into(),
+            node_name: "Manual Boundary Node".into(),
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        Arc::new(ManualBoundaryFactory {
+            finish_tool: Arc::clone(&finish_tool),
+            tool_started: Arc::clone(&tool_started),
+            cancel_count: Arc::clone(&cancel_count),
+            prompt_count: Arc::clone(&prompt_count),
+            captured_instructions: Arc::clone(&captured_instructions),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-mb",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-mb",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "agy"
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-mb",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-mb",
+                "prompt": "Apply refactor"
+            }),
+        ))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(3), tool_started.notified())
+        .await
+        .expect("tool started");
+    // Give event pump time to register active foreground tool.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "compact-mb",
+            "session.compact",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-mb",
+                "instructions": "keep test status"
+            }),
+        ))
+        .await;
+    let ack = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if ev.correlation_id.as_deref() == Some("compact-mb") {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("compact ack");
+    assert_eq!(ack.message_type, "ack");
+    assert_eq!(ack.payload["detail"], json!("compaction_scheduled"));
+    assert_eq!(
+        cancel_count.load(Ordering::SeqCst),
+        0,
+        "manual compact must wait for active tool boundary"
+    );
+
+    // Finish active tool -> ToolBoundaryReached -> cancel -> manual compact -> Idle (no auto-continue).
+    let finished = Arc::new(AtomicBool::new(false));
+    finish_tool.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = rx.recv().await;
+            let map = engine.inner.sessions.lock().await;
+            if let Some(sess) = map.get("sess-mb") {
+                let done = sess.state.entries.iter().any(|e| {
+                    matches!(
+                        e,
+                        TranscriptEntry::Compaction {
+                            status: crate::acp::CompactionStatus::Completed,
+                            trigger: crate::acp::CompactionTrigger::Manual,
+                            ..
+                        }
+                    )
+                });
+                if done && !sess.compacting && sess.state.header.status == SessionStatus::Idle {
+                    finished.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("manual mid-turn compact settled");
+
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        prompt_count.load(Ordering::SeqCst),
+        1,
+        "manual mid-turn compact must settle Idle without auto-continuing"
+    );
+    assert_eq!(
+        captured_instructions.lock().await.as_deref(),
+        Some("keep test status")
+    );
+}
+
+#[tokio::test]
+async fn cancel_rewind_provider_defers_track2_auto_compact_to_end_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let compact_count = Arc::new(AtomicUsize::new(0));
+
+    struct CancelRewindFactory {
+        cancel_count: Arc<AtomicUsize>,
+        compact_count: Arc<AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for CancelRewindFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let cancel_count = Arc::clone(&self.cancel_count);
+            let compact_count = Arc::clone(&self.compact_count);
+            Box::pin(async move {
+                let (client_read, mut agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "mock-grok-rewind", "version": "1.0.0" },
+                                        "_meta": { "cancelRewind": true }
+                                    }
+                                });
+                                let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-rewind-1" }
+                                });
+                                let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/cancel" => {
+                                cancel_count.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "session/compact" => {
+                                compact_count.fetch_add(1, Ordering::SeqCst);
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "summary": "Post-turn safe compact." }
+                                });
+                                let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/prompt" => {
+                                let usage = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-rewind-1",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "used": 180000,
+                                            "size": 1000000
+                                        }
+                                    }
+                                });
+                                let _ =
+                                    agent_write.write_all(format!("{usage}\n").as_bytes()).await;
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "stopReason": "end_turn" }
+                                });
+                                let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/grok.yaml"),
+        "grok.yaml",
+    )
+    .expect("load grok manifest");
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-rewind".into(),
+            node_name: "Rewind Guard Node".into(),
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        Arc::new(CancelRewindFactory {
+            cancel_count: Arc::clone(&cancel_count),
+            compact_count: Arc::clone(&compact_count),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-rw",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-rw",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "grok",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 150000
+                }
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-rw",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-rw",
+                "prompt": "Work cleanly"
+            }),
+        ))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = rx.recv().await;
+            let map = engine.inner.sessions.lock().await;
+            if let Some(sess) = map.get("sess-rw") {
+                if compact_count.load(Ordering::SeqCst) == 1
+                    && !sess.compacting
+                    && sess.state.header.status == SessionStatus::Idle
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("post-turn fallback compact completed");
+
+    assert_eq!(
+        cancel_count.load(Ordering::SeqCst),
+        0,
+        "cancelRewind provider must not receive mid-turn auto-compact cancel"
+    );
+    assert_eq!(compact_count.load(Ordering::SeqCst), 1);
+}

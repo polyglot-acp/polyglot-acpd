@@ -192,6 +192,10 @@ pub(super) struct QueuedPrompt {
     pub(super) config_overrides: BTreeMap<String, String>,
     pub(super) restore_config_after_turn: BTreeMap<String, String>,
     pub(super) created_at: String,
+    /// When `true`, sends the prompt to the upstream ACP session without
+    /// appending a synthetic `UserPrompt` bubble to the mainline transcript
+    /// (used for deterministic mid-turn auto-compaction continuations).
+    pub(super) suppress_user_entry: bool,
 }
 
 impl QueuedPrompt {
@@ -230,8 +234,46 @@ impl QueuedPrompt {
             config_overrides: rec.config_overrides,
             restore_config_after_turn: rec.restore_config_after_turn,
             created_at: rec.created_at.unwrap_or_else(now_rfc3339),
+            suppress_user_entry: false,
         }
     }
+
+    /// Builds a deterministic internal continuation prompt dispatched on the same
+    /// ACP session immediately after Track 2 mid-turn tool-boundary auto-compaction.
+    pub(super) fn auto_continue_after_compaction() -> Self {
+        Self {
+            id: format!("q_compact_cont_{}", uuid::Uuid::new_v4().simple()),
+            prompt: "Context was automatically compacted at a tool boundary while working on the previous request. Continue the remaining work directly from the compacted summary without repeating already-completed tool actions.".to_string(),
+            blocks: Vec::new(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            workflow_mode_name: None,
+            sender_device_name: None,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            delegation_chain: Vec::new(),
+            config_overrides: BTreeMap::new(),
+            restore_config_after_turn: BTreeMap::new(),
+            created_at: now_rfc3339(),
+            suppress_user_entry: true,
+        }
+    }
+}
+
+/// Maximum consecutive Track 2 mid-turn auto-compaction + auto-continue passes
+/// allowed within a single user prompt without fresh user input or context shrinkage.
+pub(super) const MAX_MID_TURN_AUTO_COMPACT_STREAK: u8 = 3;
+
+/// Deferred compaction scheduled mid-turn to fire at the next `ToolBoundaryReached`
+/// (or immediately when no foreground tools are executing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingBoundaryCompaction {
+    pub(super) instructions: Option<String>,
+    pub(super) trigger: crate::acp::CompactionTrigger,
+    pub(super) auto_continue: bool,
+    pub(super) cancelling: bool,
 }
 
 pub(super) enum ApprovalResponderKind {
@@ -348,10 +390,17 @@ pub(super) struct ManagedSession {
     /// Pre-compaction `context_used` baseline captured at compaction start so inflated
     /// summarization-turn `usage_update` frames do not overwrite live occupancy upward.
     pub(super) compaction_tokens_before: Option<u64>,
-    /// Context token count at the last post-turn auto-compaction trigger (anti-loop guard).
+    /// Context token count at the last auto-compaction trigger (anti-loop guard).
     pub(super) last_auto_compacted_context_used: Option<u64>,
     /// Upstream-advertised effective compaction ceiling, if provided via `usage_update` metadata.
     pub(super) upstream_effective_compact_limit: Option<u64>,
+    /// Pending mid-turn compaction awaiting `ToolBoundaryReached` or `session/cancel` settlement.
+    pub(super) pending_compaction: Option<PendingBoundaryCompaction>,
+    /// `true` when the active live connection was spawned with the provider's native
+    /// `auto_compact_env_var` injected for the current `compaction_policy` (Track 1 active).
+    pub(super) native_auto_compact_env_injected: bool,
+    /// Consecutive Track 2 mid-turn auto-compact + auto-continue count (anti-loop guard).
+    pub(super) mid_turn_auto_compact_streak: u8,
 }
 
 impl ManagedSession {
@@ -409,6 +458,9 @@ impl ManagedSession {
             compaction_tokens_before: None,
             last_auto_compacted_context_used: None,
             upstream_effective_compact_limit: None,
+            pending_compaction: None,
+            native_auto_compact_env_injected: false,
+            mid_turn_auto_compact_streak: 0,
         }
     }
 

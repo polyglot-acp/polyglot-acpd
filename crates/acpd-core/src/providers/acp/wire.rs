@@ -190,6 +190,19 @@ impl InitializeResult {
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
     }
 
+    /// Returns `true` when the agent advertises `_meta.cancelRewind == true`
+    /// (meaning `session/cancel` may roll back the in-progress turn's history).
+    pub fn supports_cancel_rewind(&self) -> bool {
+        let check = |meta: &Value| {
+            meta.get("cancelRewind")
+                .or_else(|| meta.get("cancel_rewind"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        self.meta.as_ref().is_some_and(check)
+            || self.agent_capabilities.get("_meta").is_some_and(check)
+    }
+
     /// Resolves the native mid-turn steering RPC method advertised during `initialize`.
     ///
     /// Priority order (ADR-0002):

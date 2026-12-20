@@ -19,7 +19,9 @@ use crate::transport::PeerEvent;
 
 use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
 use super::session::build_handoff_summary;
-use super::{AcpdEngine, LiveAgentHandle};
+use super::{
+    AcpdEngine, LiveAgentHandle, PendingBoundaryCompaction, MAX_MID_TURN_AUTO_COMPACT_STREAK,
+};
 
 impl AcpdEngine {
     /// Ensures a live ACP subprocess + session exists for `session_id`, executing the 3-tier cold
@@ -168,6 +170,7 @@ impl AcpdEngine {
         })?;
 
         let mut effective_env = env_overrides;
+        let mut injected_native_auto_compact_env = false;
         if let Some(env_key) = manifest
             .extensions
             .compaction
@@ -181,7 +184,10 @@ impl AcpdEngine {
                     known_context_size,
                 ) {
                     effective_env.insert(env_key.to_string(), val);
+                    injected_native_auto_compact_env = true;
                 }
+            } else {
+                injected_native_auto_compact_env = true;
             }
         }
 
@@ -351,6 +357,7 @@ impl AcpdEngine {
                 }
                 sess.hydrated_fallback_summary = None;
                 sess.unseen_mainline_entry_ids.clear();
+                sess.native_auto_compact_env_injected = injected_native_auto_compact_env;
                 sess.live = Some(LiveAgentHandle {
                     client: client.clone(),
                     init_result,
@@ -721,6 +728,62 @@ impl AcpdEngine {
                                                 usage: sess.state.usage.clone(),
                                             });
                                         }
+                                        // Track 2 mid-turn auto-compaction (`ADR 0004 v2`):
+                                        // Reuse `ToolBoundaryReached` when no Track 1 native env
+                                        // override is active on this connection and the provider
+                                        // does not rewind cancelled turns (`_meta.cancelRewind`).
+                                        if let Some(limit) = sess
+                                            .compaction_policy
+                                            .resolve_effective_limit(sess.state.usage.context_size)
+                                        {
+                                            if !sess.state.usage.context_usage_pending_refresh
+                                                && sess.state.usage.context_used < limit
+                                            {
+                                                sess.mid_turn_auto_compact_streak = 0;
+                                            } else if sess.state.header.status
+                                                == SessionStatus::Running
+                                                && !sess.compacting
+                                                && sess.pending_compaction.is_none()
+                                                && sess.steer_phase == SteerPhase::Idle
+                                                && sess.steer_buffer.is_empty()
+                                                && sess.compaction_policy.post_turn_auto_compact
+                                                && !sess.native_auto_compact_env_injected
+                                                && !sess.live.as_ref().is_some_and(|l| {
+                                                    l.init_result.supports_cancel_rewind()
+                                                })
+                                                && sess.mid_turn_auto_compact_streak
+                                                    < MAX_MID_TURN_AUTO_COMPACT_STREAK
+                                                && sess.last_auto_compacted_context_used
+                                                    != Some(sess.state.usage.context_used)
+                                            {
+                                                if !sess.semantic.has_active_foreground_tools() {
+                                                    if let (Some(live), Some(acp_sid)) = (
+                                                        sess.live.as_ref(),
+                                                        sess.state.acp_session_id.clone(),
+                                                    ) {
+                                                        sess.pending_compaction =
+                                                            Some(PendingBoundaryCompaction {
+                                                                instructions: None,
+                                                                trigger:
+                                                                    crate::acp::CompactionTrigger::Auto,
+                                                                auto_continue: true,
+                                                                cancelling: true,
+                                                            });
+                                                        boundary_cancel =
+                                                            Some((live.client.clone(), acp_sid));
+                                                    }
+                                                } else {
+                                                    sess.pending_compaction =
+                                                        Some(PendingBoundaryCompaction {
+                                                            instructions: None,
+                                                            trigger:
+                                                                crate::acp::CompactionTrigger::Auto,
+                                                            auto_continue: true,
+                                                            cancelling: false,
+                                                        });
+                                                }
+                                            }
+                                        }
                                     }
                                     let semantic_events = if is_compaction_fallback_stream {
                                         Vec::new()
@@ -743,6 +806,19 @@ impl AcpdEngine {
                                             (sess.live.as_ref(), sess.state.acp_session_id.clone())
                                         {
                                             boundary_cancel = Some((live.client.clone(), acp_sid));
+                                        }
+                                    } else if reached_boundary {
+                                        if let Some(pending) = sess.pending_compaction.as_mut() {
+                                            if !pending.cancelling {
+                                                if let (Some(live), Some(acp_sid)) = (
+                                                    sess.live.as_ref(),
+                                                    sess.state.acp_session_id.clone(),
+                                                ) {
+                                                    pending.cancelling = true;
+                                                    boundary_cancel =
+                                                        Some((live.client.clone(), acp_sid));
+                                                }
+                                            }
                                         }
                                     }
                                     let bg_wait_candidate = semantic_events.iter().any(|ev| {
@@ -815,6 +891,9 @@ impl AcpdEngine {
                             let was_compacting = !engine_owns_compaction
                                 && (sess.compacting || sess.state.usage.compaction_in_progress);
                             sess.telemetry.reset();
+                            sess.pending_compaction = None;
+                            sess.native_auto_compact_env_injected = false;
+                            sess.mid_turn_auto_compact_streak = 0;
                             if !engine_owns_compaction {
                                 sess.compacting = false;
                                 sess.compaction_summary_buf.clear();
