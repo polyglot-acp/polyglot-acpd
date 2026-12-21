@@ -1889,12 +1889,32 @@ pub(super) fn build_blocks_from_attachments(
                         (None, raw_b64.to_string())
                     };
                     if !data.is_empty() {
-                        let mime_type = att
-                            .mime_type
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
+                        let sniffed_mime = {
+                            let clean_prefix: String = data
+                                .chars()
+                                .filter(|c| !c.is_ascii_whitespace())
+                                .take(24)
+                                .collect();
+                            let aligned_len = (clean_prefix.len() / 4) * 4;
+                            if aligned_len >= 4 {
+                                crate::transfer::base64_decode(&clean_prefix[..aligned_len])
+                                    .ok()
+                                    .and_then(|bytes| {
+                                        crate::transfer::sniff_image_mime_type(&bytes)
+                                    })
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            }
+                        };
+                        let mime_type = sniffed_mime
+                            .or_else(|| {
+                                att.mime_type
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            })
                             .or(parsed_mime)
                             .unwrap_or_else(|| "image/png".to_string());
                         blocks.push(ContentBlock::Image {
@@ -1924,9 +1944,12 @@ pub(super) fn build_blocks_from_attachments(
                     if let Ok(meta) = std::fs::metadata(path) {
                         if meta.is_file() && meta.len() <= max_inline_image_bytes {
                             if let Ok(bytes) = std::fs::read(path) {
+                                let resolved_mime = crate::transfer::sniff_image_mime_type(&bytes)
+                                    .map(str::to_string)
+                                    .unwrap_or(mime_type);
                                 blocks.push(ContentBlock::Image {
                                     data: crate::transfer::base64_encode(&bytes),
-                                    mime_type,
+                                    mime_type: resolved_mime,
                                     uri: Some(file_uri),
                                 });
                                 continue;

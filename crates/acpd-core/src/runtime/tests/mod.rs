@@ -1310,6 +1310,56 @@ fn image_only_remote_prompt_strips_data_url_prefix_and_omits_empty_text() {
     }
 }
 
+#[test]
+fn staged_image_attachment_sniffs_real_magic_header_over_mislabeled_extension() {
+    let dir =
+        std::env::temp_dir().join(format!("acpd_img_sniff_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    // Real PNG header saved under a misleading `.jpg` filename (common on mobile gallery apps).
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R',
+    ];
+    let mislabeled = dir.join("0AC0712DC78F34CFA94257BB.jpg");
+    std::fs::write(&mislabeled, png_bytes).expect("write png bytes");
+
+    let raw = json!({
+        "sessionId": "sess-img-sniff",
+        "prompt": "?",
+        "attachments": [
+            {
+                "kind": "image",
+                "displayName": "0AC0712DC78F34CFA94257BB.jpg",
+                "path": mislabeled.to_string_lossy(),
+                "mimeType": "image/jpeg",
+                "byteSize": png_bytes.len()
+            }
+        ]
+    });
+    let req: PromptSendRequest = serde_json::from_value(raw).expect("deserialize");
+    let blocks = build_blocks_from_attachments(
+        &req.prompt,
+        &req.attachments,
+        crate::config::RuntimeLimits::default().max_inline_image_bytes,
+        &crate::config::HostPolicy::polyglot(),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(blocks.len(), 2);
+    match &blocks[1] {
+        ContentBlock::Image {
+            data,
+            mime_type,
+            uri,
+        } => {
+            assert_eq!(mime_type, "image/png");
+            assert_eq!(data, &crate::transfer::base64_encode(png_bytes));
+            assert!(uri.as_deref().is_some_and(|u| u.starts_with("file://")));
+        }
+        other => panic!("expected Image block at index 1, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn switch_provider_clears_previous_provider_model_label_when_resume_omits_config_options() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
