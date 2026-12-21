@@ -493,7 +493,8 @@ impl AcpdEngine {
 
         let branch_id = branch.branch_id.clone();
         let agent_id = target.agent_profile_id.clone();
-        let read_only = !(target.worktree_path.is_some() && target.bypass_permissions);
+        let read_only = !target.bypass_permissions;
+        let isolated_worktree = target.worktree_path.is_some();
 
         let Some(manifest) = self.find_manifest(&agent_id).await else {
             self.finish_failed_branch_launch(
@@ -601,11 +602,12 @@ impl AcpdEngine {
         } else {
             return_policy
         };
-        let branch_directive = policy.build_branch_context_directive(
+        let branch_directive = policy.build_branch_context_directive_with_workspace(
             &session_id,
             &branch_id,
             directive_policy,
             read_only,
+            isolated_worktree,
         );
         let supports_system_prompt = init_result.has_session_capability("systemPrompt");
         let effective_system_prompt = if supports_system_prompt {

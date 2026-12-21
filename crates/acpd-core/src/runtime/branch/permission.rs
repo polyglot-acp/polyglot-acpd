@@ -153,16 +153,15 @@ fn deny_side_branch_permission(req: &PermissionRequest) -> Value {
     }
 }
 
-/// Enforces `ADR 0007 §2` execution guard on incoming side-branch permission requests using the
-/// injected [`HostPolicy`]:
+/// Enforces side-branch execution permissions using the injected [`HostPolicy`]:
 /// - Always blocks tools in [`HostPolicy::always_forbidden_branch_tools`].
-/// - In read-only mode (`worktree_path == None` or `bypass_permissions == false`), explicitly
-///   denies [`HostPolicy::readonly_forbidden_mcp_tools`], allows
+/// - In read-only mode (`bypass_permissions == false`), explicitly denies
+///   [`HostPolicy::readonly_forbidden_mcp_tools`], allows
 ///   [`HostPolicy::readonly_allowed_mcp_tools`] and read-only ACP tool kinds (`read`, `search`,
 ///   `fetch`, `think`), and rejects everything else via `reject_once` (falling back to `cancelled`
 ///   only if no reject option exists).
-/// - In worktree + bypass mode (`read_only == false`), auto-approves using the preferred allow
-///   option (except tools in `always_forbidden_branch_tools`).
+/// - In bypass mode (`bypass_permissions == true`, so `read_only == false`), auto-approves using
+///   the preferred allow option (except tools in `always_forbidden_branch_tools`).
 pub(crate) fn decide_side_branch_permission(
     params: Option<Value>,
     read_only: bool,

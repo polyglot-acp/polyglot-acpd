@@ -46,6 +46,8 @@ pub struct HostPolicy {
     pub readonly_workspace_note: String,
     /// Workspace guard note appended to side-branch directives in isolated worktree mode.
     pub worktree_workspace_note: String,
+    /// Workspace guard note appended to side-branch directives when permissions are bypassed without an isolated worktree.
+    pub shared_workspace_bypass_note: String,
     /// Natural-voice summarization prompt used on Path A (`session/fork`) landings.
     pub branch_summary_prompt: String,
     /// Natural-voice summarization instruction prefix used on Path B (`session/new`) transcript landings.
@@ -115,6 +117,7 @@ impl HostPolicy {
             interactive_branch_directive: "You are working in an isolated Polyglot side branch (`sessionId` and `branchId` above). The user can follow up interactively or merge manually, and you may call `polyglot_branch_peek` on demand for recent mainline updates or sibling perspectives, or call `polyglot_branch_return` autonomously when your conclusion is ready to land onto `main` (passing a concise 1–2 sentence `summary` in your own voice if summarizing multi-turn exploration, or omitting `summary` for direct verbatim return).".to_string(),
             readonly_workspace_note: "Read-only workspace mode: do not attempt file edits or shell/execute commands (shell execution is denied by read-only permission policy; use read/search/MCP tools instead).".to_string(),
             worktree_workspace_note: "Isolated Git worktree mode: workspace writes are scoped to this branch's worktree.".to_string(),
+            shared_workspace_bypass_note: "Shared workspace mode (permissions bypassed): tools, shell, and file writes are enabled in the shared workspace; avoid conflicting edits with mainline or sibling branches.".to_string(),
             branch_summary_prompt: "Summarize your exploration and final conclusion from this side branch in 1–2 concise, natural sentences in your own voice (matching the language of our conversation) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.".to_string(),
             ephemeral_summary_prompt_intro: "Below is the transcript of a side-branch exploration you completed. Summarize the key findings and final conclusion in 1–2 concise, natural sentences in your own voice (matching the language of the transcript) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.".to_string(),
             stale_mainline_prefix_template: "[Polyglot Branch Context: mainline +{turns} turns since fork; call polyglot_branch_peek if needed]".to_string(),
@@ -140,6 +143,7 @@ impl HostPolicy {
             interactive_branch_directive: "You are working in an isolated side branch (`sessionId` and `branchId` above). Focus on your branch exploration without mutating the main thread.".to_string(),
             readonly_workspace_note: "Read-only workspace mode: do not attempt file edits or shell/execute commands (shell execution is denied by read-only permission policy; use read/search/MCP tools instead).".to_string(),
             worktree_workspace_note: "Isolated Git worktree mode: workspace writes are scoped to this branch's worktree.".to_string(),
+            shared_workspace_bypass_note: "Shared workspace mode (permissions bypassed): tools, shell, and file writes are enabled in the shared workspace; avoid conflicting edits with mainline or sibling branches.".to_string(),
             branch_summary_prompt: "Summarize your exploration and final conclusion from this side branch in 1–2 concise, natural sentences in your own voice (matching the language of our conversation) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.".to_string(),
             ephemeral_summary_prompt_intro: "Below is the transcript of a side-branch exploration you completed. Summarize the key findings and final conclusion in 1–2 concise, natural sentences in your own voice (matching the language of the transcript) so it can be merged back into the main thread. Do not use templates, headers, bullet wrappers, or meta-commentary; state the takeaway directly.".to_string(),
             stale_mainline_prefix_template: "[Branch Context: mainline +{turns} turns since fork]".to_string(),
@@ -212,6 +216,25 @@ impl HostPolicy {
         return_policy: BranchReturnPolicy,
         read_only: bool,
     ) -> String {
+        self.build_branch_context_directive_with_workspace(
+            session_id,
+            branch_id,
+            return_policy,
+            read_only,
+            !read_only,
+        )
+    }
+
+    /// Formats the XML context directive injected into side-branch sessions, distinguishing
+    /// read-only branches, isolated Git worktree branches, and shared-workspace bypass branches.
+    pub fn build_branch_context_directive_with_workspace(
+        &self,
+        session_id: &str,
+        branch_id: &str,
+        return_policy: BranchReturnPolicy,
+        read_only: bool,
+        isolated_worktree: bool,
+    ) -> String {
         let policy_wire = match return_policy {
             BranchReturnPolicy::Direct => "direct",
             BranchReturnPolicy::Manual => "manual",
@@ -225,8 +248,10 @@ impl HostPolicy {
         };
         let mode_note = if read_only {
             self.readonly_workspace_note.as_str()
-        } else {
+        } else if isolated_worktree {
             self.worktree_workspace_note.as_str()
+        } else {
+            self.shared_workspace_bypass_note.as_str()
         };
         let tag = &self.branch_context_tag;
         format!(
