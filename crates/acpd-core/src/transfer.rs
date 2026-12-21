@@ -678,6 +678,29 @@ pub fn infer_mime_type(filename: &str) -> &'static str {
     }
 }
 
+/// Sniffs the canonical image MIME type directly from magic header bytes so
+/// ACP `ContentBlock::Image.mimeType` never disagrees with the payload header
+/// when a client filename extension or OS content resolver mislabels a file
+/// (e.g. PNG/WebP bytes saved with a `.jpg` extension).
+pub fn sniff_image_mime_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
 /// Converts a local filesystem path (POSIX or Windows drive path) to a `file://` URI.
 pub fn path_to_file_uri(raw_path: &str) -> String {
     let trimmed = raw_path.trim();
@@ -1088,5 +1111,24 @@ mod tests {
             path_to_file_uri(r"C:\Users\demo\report.pdf"),
             "file:///C:/Users/demo/report.pdf"
         );
+    }
+
+    #[test]
+    fn sniff_image_mime_type_detects_real_magic_headers() {
+        assert_eq!(
+            sniff_image_mime_type(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime_type(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_image_mime_type(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_image_mime_type(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(sniff_image_mime_type(b"BM\x00\x00"), Some("image/bmp"));
+        assert_eq!(sniff_image_mime_type(b"not-an-image"), None);
     }
 }
