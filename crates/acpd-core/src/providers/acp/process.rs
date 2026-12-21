@@ -562,8 +562,7 @@ unsafe fn mark_inherited_fds_cloexec() {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
-        && rl.rlim_cur > 3
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur > 3
     {
         rl.rlim_cur.min(CAP_MAX_FD) as libc::c_int
     } else {
