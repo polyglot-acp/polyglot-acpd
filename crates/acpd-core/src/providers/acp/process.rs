@@ -263,10 +263,17 @@ impl ManagedChild {
 
         #[cfg(unix)]
         {
-            // SAFETY: setpgid(0, 0) is async-signal-safe and isolates child into its own process group.
+            // SAFETY: setpgid(0, 0), close_range(..., CLOSE_RANGE_CLOEXEC),
+            // getrlimit, and fcntl(F_SETFD) are all async-signal-safe with zero
+            // heap allocation or locking. Marking inherited FDs >= 3 as
+            // FD_CLOEXEC ensures Android/Flutter graphics handles (e.g.
+            // /dev/kgsl-3d0, SurfaceView dmabufs, Skia cache dirs) are closed
+            // atomically by the kernel on execve while keeping Rust stdlib's
+            // internal exec error-reporting pipe intact if execve fails.
             unsafe {
                 cmd.pre_exec(|| {
                     libc::setpgid(0, 0);
+                    mark_inherited_fds_cloexec();
                     Ok(())
                 });
             }
@@ -375,6 +382,59 @@ fn build_command(resolved: &Path, args: &[String]) -> Command {
     cmd
 }
 
+/// Marks every inherited file descriptor `>= 3` as `FD_CLOEXEC` inside a
+/// `pre_exec` hook.
+///
+/// Using `CLOSE_RANGE_CLOEXEC` / `F_SETFD` instead of `close()` keeps Rust
+/// stdlib's internal `O_CLOEXEC` error-reporting pipe intact if `execve` fails,
+/// while guaranteeing the kernel atomically closes all leaked host FDs (such as
+/// Android `/dev/kgsl-3d0` or `SurfaceView` `dmabuf` handles in embedded FFI
+/// hosts) as soon as `execve` succeeds.
+#[cfg(unix)]
+unsafe fn mark_inherited_fds_cloexec() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Linux UAPI <linux/close_range.h>: CLOSE_RANGE_CLOEXEC = (1U << 2)
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // Fast path on Linux/Android kernels >= 5.11: O(open_fds) in kernel.
+        // SAFETY: async-signal-safe raw syscall with no heap allocation.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+
+    // Fallback for older Linux/Android kernels (< 5.11), restricted seccomp
+    // profiles, and macOS/BSD.
+    const DEFAULT_MAX_FD: libc::c_int = 4096;
+    const CAP_MAX_FD: libc::rlim_t = 32768;
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur > 3
+    {
+        rl.rlim_cur.min(CAP_MAX_FD) as libc::c_int
+    } else {
+        DEFAULT_MAX_FD
+    };
+
+    for fd in 3..max_fd {
+        // FD_CLOEXEC is the sole POSIX descriptor flag; ignoring EBADF avoids
+        // an extra F_GETFD syscall per slot.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +531,49 @@ mod tests {
 
         assert_eq!(code, 0);
         assert!(output.contains("grok-win-cmd-ok"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_child_does_not_inherit_non_cloexec_fds() {
+        use std::os::fd::RawFd;
+
+        let mut fds: [RawFd; 2] = [-1, -1];
+        // SAFETY: valid 2-element fd array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        // Explicitly clear FD_CLOEXEC to simulate an inherited host GPU/dmabuf FD.
+        unsafe {
+            libc::fcntl(read_fd, libc::F_SETFD, 0);
+            libc::fcntl(write_fd, libc::F_SETFD, 0);
+        }
+
+        let config = SpawnConfig {
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("if (: <&{read_fd}) 2>/dev/null; then echo LEAKED; else echo CLOSED; fi"),
+            ],
+            working_dir: None,
+            env: BTreeMap::new(),
+            fallback_search_paths: vec![],
+        };
+
+        let mut child = ManagedChild::spawn(&config).expect("spawn child");
+        let mut stdout = child.take_stdout().expect("stdout");
+        let mut output = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut output)
+            .await
+            .expect("read stdout");
+        let code = child.wait().await.expect("wait");
+
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+
+        assert_eq!(code, 0);
+        assert_eq!(output.trim(), "CLOSED");
     }
 }
