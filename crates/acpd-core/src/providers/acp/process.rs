@@ -382,6 +382,59 @@ fn build_command(resolved: &Path, args: &[String]) -> Command {
     cmd
 }
 
+/// Marks every inherited file descriptor `>= 3` as `FD_CLOEXEC` inside a
+/// `pre_exec` hook.
+///
+/// Using `CLOSE_RANGE_CLOEXEC` / `F_SETFD` instead of `close()` keeps Rust
+/// stdlib's internal `O_CLOEXEC` error-reporting pipe intact if `execve` fails,
+/// while guaranteeing the kernel atomically closes all leaked host FDs (such as
+/// Android `/dev/kgsl-3d0` or `SurfaceView` `dmabuf` handles in embedded FFI
+/// hosts) as soon as `execve` succeeds.
+#[cfg(unix)]
+unsafe fn mark_inherited_fds_cloexec() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Linux UAPI <linux/close_range.h>: CLOSE_RANGE_CLOEXEC = (1U << 2)
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // Fast path on Linux/Android kernels >= 5.11: O(open_fds) in kernel.
+        // SAFETY: async-signal-safe raw syscall with no heap allocation.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+
+    // Fallback for older Linux/Android kernels (< 5.11), restricted seccomp
+    // profiles, and macOS/BSD.
+    const DEFAULT_MAX_FD: libc::c_int = 4096;
+    const CAP_MAX_FD: libc::rlim_t = 32768;
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur > 3
+    {
+        rl.rlim_cur.min(CAP_MAX_FD) as libc::c_int
+    } else {
+        DEFAULT_MAX_FD
+    };
+
+    for fd in 3..max_fd {
+        // FD_CLOEXEC is the sole POSIX descriptor flag; ignoring EBADF avoids
+        // an extra F_GETFD syscall per slot.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,58 +575,5 @@ mod tests {
 
         assert_eq!(code, 0);
         assert_eq!(output.trim(), "CLOSED");
-    }
-}
-
-/// Marks every inherited file descriptor `>= 3` as `FD_CLOEXEC` inside a
-/// `pre_exec` hook.
-///
-/// Using `CLOSE_RANGE_CLOEXEC` / `F_SETFD` instead of `close()` keeps Rust
-/// stdlib's internal `O_CLOEXEC` error-reporting pipe intact if `execve` fails,
-/// while guaranteeing the kernel atomically closes all leaked host FDs (such as
-/// Android `/dev/kgsl-3d0` or `SurfaceView` `dmabuf` handles in embedded FFI
-/// hosts) as soon as `execve` succeeds.
-#[cfg(unix)]
-unsafe fn mark_inherited_fds_cloexec() {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // Linux UAPI <linux/close_range.h>: CLOSE_RANGE_CLOEXEC = (1U << 2)
-        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
-        // Fast path on Linux/Android kernels >= 5.11: O(open_fds) in kernel.
-        // SAFETY: async-signal-safe raw syscall with no heap allocation.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3 as libc::c_uint,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            )
-        };
-        if rc == 0 {
-            return;
-        }
-    }
-
-    // Fallback for older Linux/Android kernels (< 5.11), restricted seccomp
-    // profiles, and macOS/BSD.
-    const DEFAULT_MAX_FD: libc::c_int = 4096;
-    const CAP_MAX_FD: libc::rlim_t = 32768;
-    let mut rl = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur > 3
-    {
-        rl.rlim_cur.min(CAP_MAX_FD) as libc::c_int
-    } else {
-        DEFAULT_MAX_FD
-    };
-
-    for fd in 3..max_fd {
-        // FD_CLOEXEC is the sole POSIX descriptor flag; ignoring EBADF avoids
-        // an extra F_GETFD syscall per slot.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
     }
 }
