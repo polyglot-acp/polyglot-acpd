@@ -50,5 +50,27 @@ mod tests {
             pg.build_branch_context_directive("sess-1", "br-1", BranchReturnPolicy::Manual, true);
         assert!(directive.contains("polyglot_branch_context"));
         assert!(directive.contains("polyglot_branch_return"));
+        assert!(directive.contains("read_only=\"true\""));
+        assert!(directive.contains(&pg.readonly_workspace_note));
+
+        let shared_bypass = pg.build_branch_context_directive_with_workspace(
+            "sess-1",
+            "br-2",
+            BranchReturnPolicy::Manual,
+            false,
+            false,
+        );
+        assert!(shared_bypass.contains("read_only=\"false\""));
+        assert!(shared_bypass.contains(&pg.shared_workspace_bypass_note));
+
+        let worktree_bypass = pg.build_branch_context_directive_with_workspace(
+            "sess-1",
+            "br-3",
+            BranchReturnPolicy::Manual,
+            false,
+            true,
+        );
+        assert!(worktree_bypass.contains("read_only=\"false\""));
+        assert!(worktree_bypass.contains(&pg.worktree_workspace_note));
     }
 }
