@@ -1312,10 +1312,8 @@ fn image_only_remote_prompt_strips_data_url_prefix_and_omits_empty_text() {
 
 #[test]
 fn staged_image_attachment_sniffs_real_magic_header_over_mislabeled_extension() {
-    let dir = std::env::temp_dir().join(format!(
-        "acpd_img_sniff_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("acpd_img_sniff_{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     // Real PNG header saved under a misleading `.jpg` filename (common on mobile gallery apps).
     let png_bytes: &[u8] = &[

@@ -1944,10 +1944,9 @@ pub(super) fn build_blocks_from_attachments(
                     if let Ok(meta) = std::fs::metadata(path) {
                         if meta.is_file() && meta.len() <= max_inline_image_bytes {
                             if let Ok(bytes) = std::fs::read(path) {
-                                let resolved_mime =
-                                    crate::transfer::sniff_image_mime_type(&bytes)
-                                        .map(str::to_string)
-                                        .unwrap_or(mime_type);
+                                let resolved_mime = crate::transfer::sniff_image_mime_type(&bytes)
+                                    .map(str::to_string)
+                                    .unwrap_or(mime_type);
                                 blocks.push(ContentBlock::Image {
                                     data: crate::transfer::base64_encode(&bytes),
                                     mime_type: resolved_mime,
