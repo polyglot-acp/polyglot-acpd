@@ -512,6 +512,7 @@ impl AcpdEngine {
                             let parsed = parse_session_update(&notif.update);
                             let mut boundary_cancel: Option<(AcpClient, String)> = None;
                             let mut schedule_bg_yield: Option<(u64, u64)> = None;
+                            let mut schedule_compact_grace: Option<u64> = None;
                             {
                                 let mut map = engine.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
@@ -757,20 +758,19 @@ impl AcpdEngine {
                                                     != Some(sess.state.usage.context_used)
                                             {
                                                 if !sess.semantic.has_active_foreground_tools() {
-                                                    if let (Some(live), Some(acp_sid)) = (
-                                                        sess.live.as_ref(),
-                                                        sess.state.acp_session_id.clone(),
-                                                    ) {
+                                                    if sess.live.is_some()
+                                                        && sess.state.acp_session_id.is_some()
+                                                    {
                                                         sess.pending_compaction =
                                                             Some(PendingBoundaryCompaction {
                                                                 instructions: None,
                                                                 trigger:
                                                                     crate::acp::CompactionTrigger::Auto,
                                                                 auto_continue: true,
-                                                                cancelling: true,
+                                                                cancelling: false,
                                                             });
-                                                        boundary_cancel =
-                                                            Some((live.client.clone(), acp_sid));
+                                                        schedule_compact_grace =
+                                                            Some(sess.active_turn_gen);
                                                     }
                                                 } else {
                                                     sess.pending_compaction =
@@ -863,6 +863,56 @@ impl AcpdEngine {
                                                 let _ = tx.send(());
                                             }
                                         }
+                                    }
+                                });
+                            }
+                            if let Some(expected_gen) = schedule_compact_grace {
+                                let engine_compact = engine.clone();
+                                let sid_compact = session_id.clone();
+                                let grace = engine
+                                    .inner
+                                    .config
+                                    .runtime
+                                    .timeouts
+                                    .mid_turn_auto_compact_grace;
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(grace).await;
+                                    let cancel_target = {
+                                        let mut map = engine_compact.inner.sessions.lock().await;
+                                        map.get_mut(&sid_compact).and_then(|sess| {
+                                            if sess.active_turn_gen == expected_gen
+                                                && sess.state.header.status
+                                                    == SessionStatus::Running
+                                                && !sess.compacting
+                                                && !sess.semantic.has_active_foreground_tools()
+                                                && sess.steer_phase == SteerPhase::Idle
+                                                && sess.steer_buffer.is_empty()
+                                                && sess
+                                                    .pending_compaction
+                                                    .as_ref()
+                                                    .is_some_and(|p| !p.cancelling)
+                                            {
+                                                if let (Some(live), Some(acp_sid)) = (
+                                                    sess.live.as_ref(),
+                                                    sess.state.acp_session_id.clone(),
+                                                ) {
+                                                    let client = live.client.clone();
+                                                    if let Some(pending) =
+                                                        sess.pending_compaction.as_mut()
+                                                    {
+                                                        pending.cancelling = true;
+                                                    }
+                                                    return Some((client, acp_sid));
+                                                }
+                                            }
+                                            None
+                                        })
+                                    };
+                                    if let Some((client, acp_sid)) = cancel_target {
+                                        engine_compact
+                                            .cancel_pending_approvals_for_session(&sid_compact)
+                                            .await;
+                                        let _ = client.cancel(&acp_sid).await;
                                     }
                                 });
                             }

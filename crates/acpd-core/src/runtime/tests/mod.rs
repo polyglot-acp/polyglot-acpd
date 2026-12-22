@@ -3895,3 +3895,1384 @@ async fn cancel_rewind_provider_defers_track2_auto_compact_to_end_turn() {
     );
     assert_eq!(compact_count.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn detached_background_wakeup_mid_turn_auto_compact_runs_and_auto_continues() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let timer_fire = Arc::new(Notify::new());
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let compact_count = Arc::new(AtomicUsize::new(0));
+    let prompts_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct DetachedCompactFactory {
+        timer_fire: Arc<Notify>,
+        cancel_count: Arc<AtomicUsize>,
+        compact_count: Arc<AtomicUsize>,
+        prompts_seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AgentTransportFactory for DetachedCompactFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let timer_fire = Arc::clone(&self.timer_fire);
+            let cancel_count = Arc::clone(&self.cancel_count);
+            let compact_count = Arc::clone(&self.compact_count);
+            let prompts_seen = Arc::clone(&self.prompts_seen);
+            Box::pin(async move {
+                let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+                let cancel_tx_slot: Arc<
+                    tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+                > = Arc::new(tokio::sync::Mutex::new(None));
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "mock-detached-compact", "version": "1.0.0" }
+                                    }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-detached-compact-1" }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/cancel" => {
+                                cancel_count.fetch_add(1, Ordering::SeqCst);
+                                if let Some(tx) = cancel_tx_slot.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "session/compact" => {
+                                compact_count.fetch_add(1, Ordering::SeqCst);
+                                for frame_out in [
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-detached-compact-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 38000,
+                                                "size": 1000000
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "summary": "Compacted detached wakeup context." }
+                                    }),
+                                ] {
+                                    let mut w = agent_write.lock().await;
+                                    let _ = w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                }
+                            }
+                            "session/prompt" => {
+                                let text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p["prompt"][0]["text"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let turn_no = {
+                                    let mut seen = prompts_seen.lock().await;
+                                    seen.push(text);
+                                    seen.len()
+                                };
+                                if turn_no == 1 {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    *cancel_tx_slot.lock().await = Some(tx);
+                                    let w = Arc::clone(&agent_write);
+                                    let fire = Arc::clone(&timer_fire);
+                                    tokio::spawn(async move {
+                                        for upd in [
+                                            json!({
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": "sched_bg_1",
+                                                "title": "Run schedule",
+                                                "kind": "other",
+                                                "status": "in_progress",
+                                                "rawInput": { "DurationSeconds": 60, "Prompt": "resume task" }
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Scheduled background check." }
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "usage_update",
+                                                "used": 25000,
+                                                "size": 1000000,
+                                                "_meta": { "antigravity": { "turnUsage": { "inputTokens": 20000, "outputTokens": 500 } } }
+                                            }),
+                                        ] {
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-detached-compact-1",
+                                                    "update": upd
+                                                }
+                                            });
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        // Hold open until background wakeup fires.
+                                        fire.notified().await;
+                                        for upd in [
+                                            json!({
+                                                "sessionUpdate": "tool_call_update",
+                                                "toolCallId": "sched_bg_1",
+                                                "status": "completed"
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Wakeup streaming heavy output..." }
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "usage_update",
+                                                "used": 165000,
+                                                "size": 1000000
+                                            }),
+                                        ] {
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-detached-compact-1",
+                                                    "update": upd
+                                                }
+                                            });
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        // Wait for mid-turn auto-compact cancel, then settle Cancelled.
+                                        let _ = rx.await;
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "cancelled" }
+                                        });
+                                        let mut guard = w.lock().await;
+                                        let _ =
+                                            guard.write_all(format!("{resp}\n").as_bytes()).await;
+                                    });
+                                } else {
+                                    for frame_out in [
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-detached-compact-1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "Auto-continued cleanly after detached compact." }
+                                                }
+                                            }
+                                        }),
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" }
+                                        }),
+                                    ] {
+                                        let mut w = agent_write.lock().await;
+                                        let _ =
+                                            w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/codex.yaml"),
+        "codex.yaml",
+    )
+    .expect("load codex manifest");
+    let mut runtime = RuntimeConfig::default();
+    runtime.timeouts.background_yield_debounce = Duration::from_millis(20);
+    runtime.timeouts.mid_turn_auto_compact_grace = Duration::from_millis(20);
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-detached-compact".into(),
+            node_name: "Detached Compact Node".into(),
+            manifests: vec![manifest],
+            coalesce_window_ms: 0,
+            runtime,
+            ..EngineConfig::default()
+        },
+        Arc::new(DetachedCompactFactory {
+            timer_fire: Arc::clone(&timer_fire),
+            cancel_count: Arc::clone(&cancel_count),
+            compact_count: Arc::clone(&compact_count),
+            prompts_seen: Arc::clone(&prompts_seen),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-dc",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-dc",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "codex",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 150000
+                }
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("create-dc")
+    })
+    .await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-dc",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-dc",
+                "prompt": "Start background watch and finish."
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("prompt-dc")
+    })
+    .await;
+
+    // 1. Wait deterministically for Turn 1 to yield foreground to Idle while detached waiter holds RPC.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if map.get("sess-dc").is_some_and(|s| {
+                    s.state.header.status == SessionStatus::Idle
+                        && s.detached_bg_wait_gen.is_some()
+                        && s.semantic.active_background_count() == 1
+                }) {
+                    break;
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("turn 1 yielded to background");
+
+    // 2. Wake up background timer -> crosses budget -> cancels detached RPC -> compacts -> auto-continues.
+    timer_fire.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if let Some(sess) = map.get("sess-dc") {
+                    let has_continued = sess.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage { text, is_streaming, .. }
+                                if text.contains("Auto-continued cleanly after detached compact.")
+                                    && !is_streaming
+                        )
+                    });
+                    if has_continued
+                        && sess.state.header.status == SessionStatus::Idle
+                        && !sess.compacting
+                    {
+                        break;
+                    }
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("detached wakeup compaction + auto-continue settled cleanly");
+
+    assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+    assert_eq!(compact_count.load(Ordering::SeqCst), 1);
+    let seen = prompts_seen.lock().await;
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].contains("automatically compacted at a tool boundary"));
+    drop(seen);
+
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("sess-dc").unwrap();
+    assert_eq!(sess.state.header.status, SessionStatus::Idle);
+    assert!(
+        sess.pending_compaction.is_none(),
+        "pending_compaction must not leak after detached wakeup settlement"
+    );
+    assert!(sess.detached_bg_wait_gen.is_none());
+    let user_prompts: Vec<_> = sess
+        .state
+        .entries
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::UserPrompt { .. }))
+        .collect();
+    assert_eq!(
+        user_prompts.len(),
+        1,
+        "silent auto-continue must not inject a synthetic UserPrompt entry"
+    );
+    assert!(sess.state.entries.iter().any(|e| matches!(
+        e,
+        TranscriptEntry::Compaction {
+            status: crate::acp::CompactionStatus::Completed,
+            trigger: crate::acp::CompactionTrigger::Auto,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn detached_background_wakeup_advances_sync_watermark_without_bogus_handoff() {
+    use tokio::sync::Notify;
+
+    let timer_fire = Arc::new(Notify::new());
+    let prompts_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+
+    struct DetachedWatermarkFactory {
+        timer_fire: Arc<Notify>,
+        prompts_seen: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl AgentTransportFactory for DetachedWatermarkFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let timer_fire = Arc::clone(&self.timer_fire);
+            let prompts_seen = Arc::clone(&self.prompts_seen);
+            Box::pin(async move {
+                let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": { "loadSession": false },
+                                        "agentInfo": { "name": "mock-watermark", "version": "1.0.0" }
+                                    }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-watermark-1" }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/prompt" => {
+                                let block_texts: Vec<String> = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p["prompt"].as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|b| b["text"].as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let turn_no = {
+                                    let mut seen = prompts_seen.lock().await;
+                                    seen.push(block_texts);
+                                    seen.len()
+                                };
+                                if turn_no == 1 {
+                                    let w = Arc::clone(&agent_write);
+                                    let fire = Arc::clone(&timer_fire);
+                                    tokio::spawn(async move {
+                                        for upd in [
+                                            json!({
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": "sched_wm_1",
+                                                "title": "Run schedule",
+                                                "kind": "other",
+                                                "status": "in_progress",
+                                                "rawInput": { "DurationSeconds": 30, "Prompt": "ping" }
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Timer scheduled." }
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "usage_update",
+                                                "used": 1000,
+                                                "size": 100000,
+                                                "_meta": { "antigravity": { "turnUsage": { "inputTokens": 900, "outputTokens": 100 } } }
+                                            }),
+                                        ] {
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-watermark-1",
+                                                    "update": upd
+                                                }
+                                            });
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        fire.notified().await;
+                                        for frame_out in [
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-watermark-1",
+                                                    "update": {
+                                                        "sessionUpdate": "tool_call_update",
+                                                        "toolCallId": "sched_wm_1",
+                                                        "status": "completed"
+                                                    }
+                                                }
+                                            }),
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-watermark-1",
+                                                    "update": {
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": "Background timer fired!" }
+                                                    }
+                                                }
+                                            }),
+                                            json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": { "stopReason": "end_turn" }
+                                            }),
+                                        ] {
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{frame_out}\n").as_bytes())
+                                                .await;
+                                        }
+                                    });
+                                } else {
+                                    for frame_out in [
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-watermark-1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "Follow-up received cleanly." }
+                                                }
+                                            }
+                                        }),
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" }
+                                        }),
+                                    ] {
+                                        let mut w = agent_write.lock().await;
+                                        let _ =
+                                            w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let mut runtime = RuntimeConfig::default();
+    runtime.timeouts.background_yield_debounce = Duration::from_millis(20);
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-wm".into(),
+            node_name: "Watermark Node".into(),
+            manifests: vec![fake_manifest("agy")],
+            coalesce_window_ms: 0,
+            runtime,
+            ..EngineConfig::default()
+        },
+        Arc::new(DetachedWatermarkFactory {
+            timer_fire: Arc::clone(&timer_fire),
+            prompts_seen: Arc::clone(&prompts_seen),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-wm",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-wm",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "agy"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("create-wm")
+    })
+    .await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "p1-wm",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-wm",
+                "prompt": "Schedule reminder"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("p1-wm")).await;
+
+    // 1. Wait for foreground soft-yield.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if map.get("sess-wm").is_some_and(|s| {
+                    s.state.header.status == SessionStatus::Idle && s.detached_bg_wait_gen.is_some()
+                }) {
+                    break;
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("turn 1 yielded");
+
+    // 2. Fire background timer and wait for detached waiter settlement.
+    timer_fire.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if map.get("sess-wm").is_some_and(|s| {
+                    s.state.header.status == SessionStatus::Idle
+                        && s.detached_bg_wait_gen.is_none()
+                        && s.state.entries.iter().any(|e| {
+                            matches!(
+                                e,
+                                TranscriptEntry::AssistantMessage { text, is_streaming, .. }
+                                    if text.contains("Background timer fired!") && !is_streaming
+                            )
+                        })
+                }) {
+                    break;
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("detached wakeup settled");
+
+    // Verify watermark advanced past the background wakeup assistant entry.
+    {
+        let map = engine.inner.sessions.lock().await;
+        let sess = map.get("sess-wm").unwrap();
+        let last_mainline_id = sess
+            .state
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                !crate::reducer::entry_is_detached(e)
+                    && crate::reducer::entry_branch_id(e).is_none()
+            })
+            .map(|e| crate::reducer::entry_id_of(e).to_string());
+        assert_eq!(sess.live_synced_up_to_entry_id, last_mainline_id);
+        assert_eq!(
+            sess.provider_affinities
+                .get("agy")
+                .and_then(|a| a.synced_up_to_entry_id.clone()),
+            last_mainline_id
+        );
+    }
+
+    // 3. Send a normal follow-up prompt on the SAME live provider.
+    engine
+        .handle_envelope(Envelope::new(
+            "p2-wm",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-wm",
+                "prompt": "Thanks, what is next?"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| e.correlation_id.as_deref() == Some("p2-wm")).await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if map.get("sess-wm").is_some_and(|s| {
+                    s.state.header.status == SessionStatus::Idle
+                        && s.state.entries.iter().any(|e| {
+                            matches!(
+                                e,
+                                TranscriptEntry::AssistantMessage { text, is_streaming, .. }
+                                    if text.contains("Follow-up received cleanly.")
+                                        && !is_streaming
+                            )
+                        })
+                }) {
+                    break;
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("follow-up prompt completed");
+
+    let seen = prompts_seen.lock().await;
+    assert_eq!(seen.len(), 2);
+    let followup_joined = seen[1].join("\n");
+    assert!(
+        !followup_joined.contains("<polyglot_handoff_context>"),
+        "same-provider follow-up must not inject bogus handoff tag, got: {followup_joined}"
+    );
+    assert!(
+        !followup_joined.contains("Updates Since Your Last Turn"),
+        "same-provider follow-up must not inject bogus delta handoff preamble, got: {followup_joined}"
+    );
+    assert_eq!(followup_joined, "Thanks, what is next?");
+}
+
+#[tokio::test]
+async fn usage_update_immediately_before_tool_call_defers_cancel_until_tool_boundary() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let tool_started = Arc::new(Notify::new());
+    let finish_tool = Arc::new(Notify::new());
+    let cancel_before_tool_done = Arc::new(AtomicBool::new(false));
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let compact_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+
+    struct UsageBeforeToolFactory {
+        tool_started: Arc<Notify>,
+        finish_tool: Arc<Notify>,
+        cancel_before_tool_done: Arc<AtomicBool>,
+        cancel_count: Arc<AtomicUsize>,
+        compact_count: Arc<AtomicUsize>,
+        prompt_count: Arc<AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for UsageBeforeToolFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let tool_started = Arc::clone(&self.tool_started);
+            let finish_tool = Arc::clone(&self.finish_tool);
+            let cancel_before_tool_done = Arc::clone(&self.cancel_before_tool_done);
+            let cancel_count = Arc::clone(&self.cancel_count);
+            let compact_count = Arc::clone(&self.compact_count);
+            let prompt_count = Arc::clone(&self.prompt_count);
+            Box::pin(async move {
+                let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+                let tool_done = Arc::new(AtomicBool::new(false));
+                let cancel_tx_slot: Arc<
+                    tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+                > = Arc::new(tokio::sync::Mutex::new(None));
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "mock-usage-race", "version": "1.0.0" }
+                                    }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-usage-race-1" }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/cancel" => {
+                                cancel_count.fetch_add(1, Ordering::SeqCst);
+                                if !tool_done.load(Ordering::SeqCst) {
+                                    cancel_before_tool_done.store(true, Ordering::SeqCst);
+                                }
+                                if let Some(tx) = cancel_tx_slot.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "session/compact" => {
+                                compact_count.fetch_add(1, Ordering::SeqCst);
+                                for frame_out in [
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-usage-race-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 40000,
+                                                "size": 1000000
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "summary": "Compacted after deferred tool boundary." }
+                                    }),
+                                ] {
+                                    let mut w = agent_write.lock().await;
+                                    let _ = w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                }
+                            }
+                            "session/prompt" => {
+                                let turn_no = prompt_count.fetch_add(1, Ordering::SeqCst) + 1;
+                                if turn_no == 1 {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    *cancel_tx_slot.lock().await = Some(tx);
+                                    let w = Arc::clone(&agent_write);
+                                    let tool_started = Arc::clone(&tool_started);
+                                    let finish_tool = Arc::clone(&finish_tool);
+                                    let tool_done = Arc::clone(&tool_done);
+                                    tokio::spawn(async move {
+                                        // Emit `usage_update` BEFORE `tool_call` (exact `agy` ordering).
+                                        for upd in [
+                                            json!({
+                                                "sessionUpdate": "usage_update",
+                                                "used": 165000,
+                                                "size": 1000000
+                                            }),
+                                            json!({
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": "tc-after-usage",
+                                                "title": "Run cargo test",
+                                                "kind": "execute",
+                                                "status": "in_progress"
+                                            }),
+                                        ] {
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-usage-race-1",
+                                                    "update": upd
+                                                }
+                                            });
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        tool_started.notify_one();
+                                        finish_tool.notified().await;
+                                        tool_done.store(true, Ordering::SeqCst);
+                                        let done_notif = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-usage-race-1",
+                                                "update": {
+                                                    "sessionUpdate": "tool_call_update",
+                                                    "toolCallId": "tc-after-usage",
+                                                    "status": "completed"
+                                                }
+                                            }
+                                        });
+                                        {
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{done_notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        let _ = rx.await;
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "cancelled" }
+                                        });
+                                        let mut guard = w.lock().await;
+                                        let _ =
+                                            guard.write_all(format!("{resp}\n").as_bytes()).await;
+                                    });
+                                } else {
+                                    for frame_out in [
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-usage-race-1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "Resumed after deferred tool completed." }
+                                                }
+                                            }
+                                        }),
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" }
+                                        }),
+                                    ] {
+                                        let mut w = agent_write.lock().await;
+                                        let _ =
+                                            w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/codex.yaml"),
+        "codex.yaml",
+    )
+    .expect("load codex manifest");
+    let mut runtime = RuntimeConfig::default();
+    runtime.timeouts.mid_turn_auto_compact_grace = Duration::from_millis(80);
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-usage-race".into(),
+            node_name: "Usage Race Node".into(),
+            manifests: vec![manifest],
+            coalesce_window_ms: 0,
+            runtime,
+            ..EngineConfig::default()
+        },
+        Arc::new(UsageBeforeToolFactory {
+            tool_started: Arc::clone(&tool_started),
+            finish_tool: Arc::clone(&finish_tool),
+            cancel_before_tool_done: Arc::clone(&cancel_before_tool_done),
+            cancel_count: Arc::clone(&cancel_count),
+            compact_count: Arc::clone(&compact_count),
+            prompt_count: Arc::clone(&prompt_count),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-ur",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-ur",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "codex",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 150000
+                }
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("create-ur")
+    })
+    .await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-ur",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-ur",
+                "prompt": "Run tests after planner step."
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("prompt-ur")
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(3), tool_started.notified())
+        .await
+        .expect("tool emitted after usage_update");
+
+    // Wait until the engine observes the active foreground tool, then wait past the 80ms grace
+    // window to prove the grace timer becomes a no-op and never kills the in-flight tool.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if map
+                    .get("sess-ur")
+                    .is_some_and(|s| s.semantic.has_active_foreground_tools())
+                {
+                    break;
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("foreground tool observed");
+
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(
+        cancel_count.load(Ordering::SeqCst),
+        0,
+        "grace timer must not cancel while foreground tool is active"
+    );
+    assert!(
+        !cancel_before_tool_done.load(Ordering::SeqCst),
+        "session/cancel must not fire before tool completion"
+    );
+
+    // Complete tool -> ToolBoundaryReached triggers cancel -> compact -> silent auto-continue.
+    finish_tool.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if let Some(sess) = map.get("sess-ur") {
+                    let resumed = sess.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage { text, is_streaming, .. }
+                                if text.contains("Resumed after deferred tool completed.")
+                                    && !is_streaming
+                        )
+                    });
+                    if resumed && sess.state.header.status == SessionStatus::Idle {
+                        break;
+                    }
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("deferred tool-boundary compaction + auto-continue finished");
+
+    assert!(!cancel_before_tool_done.load(Ordering::SeqCst));
+    assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+    assert_eq!(compact_count.load(Ordering::SeqCst), 1);
+    assert_eq!(prompt_count.load(Ordering::SeqCst), 2);
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("sess-ur").unwrap();
+    assert!(sess.pending_compaction.is_none());
+}
+
+#[tokio::test]
+async fn usage_update_without_following_tool_call_cancels_after_grace_and_auto_continues() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cancel_count = Arc::new(AtomicUsize::new(0));
+    let compact_count = Arc::new(AtomicUsize::new(0));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+
+    struct PureTextGraceFactory {
+        cancel_count: Arc<AtomicUsize>,
+        compact_count: Arc<AtomicUsize>,
+        prompt_count: Arc<AtomicUsize>,
+    }
+
+    impl AgentTransportFactory for PureTextGraceFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let cancel_count = Arc::clone(&self.cancel_count);
+            let compact_count = Arc::clone(&self.compact_count);
+            let prompt_count = Arc::clone(&self.prompt_count);
+            Box::pin(async move {
+                let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+                let cancel_tx_slot: Arc<
+                    tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+                > = Arc::new(tokio::sync::Mutex::new(None));
+
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(&mut agent_read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc");
+                        let Some(method) = frame.method.as_deref() else {
+                            continue;
+                        };
+                        let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                        match method {
+                            "initialize" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "mock-pure-text-grace", "version": "1.0.0" }
+                                    }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/new" => {
+                                let resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "sessionId": "acp-pure-text-1" }
+                                });
+                                let mut w = agent_write.lock().await;
+                                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                            }
+                            "session/cancel" => {
+                                cancel_count.fetch_add(1, Ordering::SeqCst);
+                                if let Some(tx) = cancel_tx_slot.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "session/compact" => {
+                                compact_count.fetch_add(1, Ordering::SeqCst);
+                                for frame_out in [
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "acp-pure-text-1",
+                                            "update": {
+                                                "sessionUpdate": "usage_update",
+                                                "used": 35000,
+                                                "size": 1000000
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "summary": "Compacted pure-text stream." }
+                                    }),
+                                ] {
+                                    let mut w = agent_write.lock().await;
+                                    let _ = w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                }
+                            }
+                            "session/prompt" => {
+                                let turn_no = prompt_count.fetch_add(1, Ordering::SeqCst) + 1;
+                                if turn_no == 1 {
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    *cancel_tx_slot.lock().await = Some(tx);
+                                    let w = Arc::clone(&agent_write);
+                                    tokio::spawn(async move {
+                                        for upd in [
+                                            json!({
+                                                "sessionUpdate": "usage_update",
+                                                "used": 165000,
+                                                "size": 1000000
+                                            }),
+                                            // Additional pure text chunk during grace must NOT suppress cancel.
+                                            json!({
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Streaming long answer without tools..." }
+                                            }),
+                                        ] {
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": "acp-pure-text-1",
+                                                    "update": upd
+                                                }
+                                            });
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{notif}\n").as_bytes())
+                                                .await;
+                                        }
+                                        let _ = rx.await;
+                                        let resp = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "cancelled" }
+                                        });
+                                        let mut guard = w.lock().await;
+                                        let _ =
+                                            guard.write_all(format!("{resp}\n").as_bytes()).await;
+                                    });
+                                } else {
+                                    for frame_out in [
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-pure-text-1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "Finished pure-text continuation." }
+                                                }
+                                            }
+                                        }),
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" }
+                                        }),
+                                    ] {
+                                        let mut w = agent_write.lock().await;
+                                        let _ =
+                                            w.write_all(format!("{frame_out}\n").as_bytes()).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/codex.yaml"),
+        "codex.yaml",
+    )
+    .expect("load codex manifest");
+    let mut runtime = RuntimeConfig::default();
+    runtime.timeouts.mid_turn_auto_compact_grace = Duration::from_millis(30);
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-pure-text-grace".into(),
+            node_name: "Pure Text Grace Node".into(),
+            manifests: vec![manifest],
+            coalesce_window_ms: 0,
+            runtime,
+            ..EngineConfig::default()
+        },
+        Arc::new(PureTextGraceFactory {
+            cancel_count: Arc::clone(&cancel_count),
+            compact_count: Arc::clone(&compact_count),
+            prompt_count: Arc::clone(&prompt_count),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.inner.outbound_tx.subscribe();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "create-pt",
+            "session.create",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-pt",
+                "workspacePath": "/tmp/acme/demo-app",
+                "agentId": "codex",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 150000
+                }
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("create-pt")
+    })
+    .await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-pt",
+            "prompt.send",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-pt",
+                "prompt": "Write a very long analysis."
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.correlation_id.as_deref() == Some("prompt-pt")
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            {
+                let map = engine.inner.sessions.lock().await;
+                if let Some(sess) = map.get("sess-pt") {
+                    let finished = sess.state.entries.iter().any(|e| {
+                        matches!(
+                            e,
+                            TranscriptEntry::AssistantMessage { text, is_streaming, .. }
+                                if text.contains("Finished pure-text continuation.")
+                                    && !is_streaming
+                        )
+                    });
+                    if finished && sess.state.header.status == SessionStatus::Idle {
+                        break;
+                    }
+                }
+            }
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("pure-text grace auto-compact + auto-continue finished");
+
+    assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+    assert_eq!(compact_count.load(Ordering::SeqCst), 1);
+    assert_eq!(prompt_count.load(Ordering::SeqCst), 2);
+    let map = engine.inner.sessions.lock().await;
+    let sess = map.get("sess-pt").unwrap();
+    assert!(sess.pending_compaction.is_none());
+}

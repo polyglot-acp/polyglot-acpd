@@ -37,6 +37,11 @@ pub struct TimeoutBudget {
     pub provider_query_drain: Duration,
     /// Debounce window before yielding an active foreground turn waiting solely on detached background tasks (`ADR 0002`).
     pub background_yield_debounce: Duration,
+    /// Grace window before firing Track 2 mid-turn auto-compaction `session/cancel` when a
+    /// `usage_update` crosses the budget while no foreground tool is active, allowing an
+    /// immediately following `tool_call` from the same planner step to attach and defer cancel
+    /// until `ToolBoundaryReached` (`ADR 0004 v2`).
+    pub mid_turn_auto_compact_grace: Duration,
     /// Minimum floor (in milliseconds) for the event-driven delta coalescer flush cadence.
     pub min_coalesce_window_ms: u32,
 }
@@ -58,6 +63,7 @@ impl Default for TimeoutBudget {
             provider_query_prompt: Duration::from_secs(25),
             provider_query_drain: Duration::from_millis(150),
             background_yield_debounce: Duration::from_millis(300),
+            mid_turn_auto_compact_grace: Duration::from_millis(120),
             min_coalesce_window_ms: 4,
         }
     }

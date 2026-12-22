@@ -984,345 +984,385 @@ impl AcpdEngine {
                     }
                 };
 
-                // Spawn detached waiter for a yielded `session/prompt` RPC so proactive background
-                // timer wakeups settle back to `Idle` cleanly, while any newer user prompt (`gen`
-                // incremented) cleanly supersedes the stale RPC completion without clobbering state.
-                if let Some(handle) = detached_task {
-                    let engine_bg = self.clone();
-                    let sid_bg = session_id.clone();
-                    tokio::spawn(async move {
-                        let join_res = handle.await;
-                        let Ok(Ok(res)) = join_res else {
-                            let mut map = engine_bg.inner.sessions.lock().await;
-                            if let Some(sess) = map.get_mut(&sid_bg) {
-                                if sess.active_turn_gen == my_gen {
-                                    sess.detached_bg_wait_gen = None;
-                                }
-                            }
-                            return;
-                        };
-                        let next_after_wakeup = {
-                            let mut map = engine_bg.inner.sessions.lock().await;
-                            let Some(sess) = map.get_mut(&sid_bg) else {
-                                return;
-                            };
-                            if sess.active_turn_gen != my_gen {
-                                // Superseded by a newer foreground prompt turn — ignore stale end_turn.
-                                return;
-                            }
-                            sess.detached_bg_wait_gen = None;
-                            let bg_ids = sess.semantic.background_tool_call_ids().clone();
-                            let mut ops = sess.state.apply_turn_result_with_background(
-                                &res,
-                                &now_rfc3339(),
-                                None,
-                                &bg_ids,
-                            );
-                            let _ = sess.semantic.on_turn_settled(res.stop_reason);
-                            if sess.semantic.take_background_dirty() {
-                                ops.push(sess.background_tasks_replace_op());
-                            }
-                            let mut popped = if !sess.steer_buffer.is_empty() {
-                                let steered = sess.steer_buffer.pop_front();
-                                sess.steer_phase = SteerPhase::Idle;
-                                ops.push(sess.steer_state_update_op());
-                                steered
-                            } else {
-                                None
-                            };
-                            if popped.is_none()
-                                && res.stop_reason != StopReason::Cancelled
-                                && !sess.is_queue_paused
-                            {
-                                let next_q = sess.queued_prompts.pop_front();
-                                if next_q.is_some() {
-                                    sess.state.header.queued_prompt_count =
-                                        sess.queued_prompts.len() as u32;
-                                    ops.push(sess.queue_replace_op());
-                                }
-                                popped = next_q;
-                            }
-                            engine_bg.push_ops_and_maybe_flush(sess, ops);
-                            if let Some(batch) =
-                                sess.coalescer.flush(&sid_bg, sess.state.next_seq())
-                            {
-                                sess.delta_ring.push(batch.clone());
-                                engine_bg.emit_delta(batch);
-                            }
-                            if popped.is_some() {
-                                try_reserve_turn_status(sess);
-                            }
-                            popped
-                        };
-                        if let Some(next_item) = next_after_wakeup {
-                            engine_bg.run_prompt_turn(sid_bg, next_item).await;
-                        }
-                    });
-                }
-
-                // Ensure no orphaned pending approvals linger after a turn settles or aborts.
-                self.cancel_pending_approvals_for_session(&session_id).await;
-
-                // Restore any single-turn mode overrides (e.g. queued `/plan <args>`) safely after turn.
-                if !restore_after_turn.is_empty() {
-                    self.apply_config_map_for_turn(
-                        &session_id,
-                        &client,
-                        &acp_sid,
-                        &restore_after_turn,
-                    )
-                    .await;
-                }
-
-                // 4. Finalize turn (preserving detached background tasks), update provider affinity,
-                //    and drain `steer_buffer` first (even after steer-cancel / paused queue),
-                //    then strict FIFO `queued_prompts` on normal `end_turn` when unpaused.
+                // 4. Finalize turn via the shared settlement state machine (preserving detached
+                //    background tasks), update provider affinity, drain `steer_buffer` first,
+                //    run boundary/post-turn compaction + auto-continue, then FIFO `queued_prompts`.
                 match prompt_res {
                     Ok(res) => {
                         let duration_ms = turn_start.elapsed().as_millis() as u64;
-                        let settle_now = Instant::now();
-                        let (queued_next, deferred_flush, scheduled_compaction) = {
-                            let mut map = self.inner.sessions.lock().await;
-                            let Some(sess) = map.get_mut(&session_id) else {
-                                return;
-                            };
-                            let bg_ids = sess.semantic.background_tool_call_ids().clone();
-                            let mut ops = sess.state.apply_turn_result_with_background(
-                                &res,
-                                &now_rfc3339(),
+                        next_item = self
+                            .settle_turn_result(
+                                &session_id,
+                                res,
                                 Some(duration_ms),
-                                &bg_ids,
-                            );
-                            let settled_tel = sess.telemetry.on_turn_settle(
-                                settle_now,
-                                res.usage.as_ref(),
-                                &self.inner.config.runtime.telemetry,
-                            );
-                            let resolved_limit = sess
-                                .compaction_policy
-                                .resolve_effective_limit(sess.state.usage.context_size)
-                                .or(sess.upstream_effective_compact_limit);
-                            let limit_changed =
-                                sess.state.usage.effective_compact_limit != resolved_limit;
-                            sess.state.usage.effective_compact_limit = resolved_limit;
-                            if sess.state.apply_turn_telemetry(settled_tel) || limit_changed {
-                                ops.push(TranscriptDeltaOp::UsageUpdate {
-                                    usage: sess.state.usage.clone(),
-                                });
-                            }
-                            let _ = sess.semantic.on_turn_settled(res.stop_reason);
-                            if sess.semantic.take_background_dirty() {
-                                ops.push(sess.background_tasks_replace_op());
-                            }
-                            if let Some(aid) = sess.state.acp_session_id.clone() {
-                                let agent_id = sess.state.header.agent_id.clone();
-                                let entry_count =
-                                    sess.state
-                                        .entries
-                                        .iter()
-                                        .filter(|e| {
-                                            !crate::reducer::entry_is_detached(e)
-                                                && crate::reducer::entry_branch_id(e).is_none()
-                                        })
-                                        .count() as u64;
-                                let last_entry_id = sess
-                                    .state
-                                    .entries
-                                    .iter()
-                                    .rev()
-                                    .find(|e| {
-                                        !crate::reducer::entry_is_detached(e)
-                                            && crate::reducer::entry_branch_id(e).is_none()
-                                    })
-                                    .map(|e| crate::reducer::entry_id_of(e).to_string());
-                                sess.live_synced_up_to_entry_id = last_entry_id.clone();
-                                sess.provider_affinities.insert(
-                                    agent_id,
-                                    ProviderAffinityRecord {
-                                        acp_session_id: aid,
-                                        synced_entry_count: entry_count,
-                                        branch_id: None,
-                                        mainline_epoch: sess.state.mainline_epoch,
-                                        synced_up_to_entry_id: last_entry_id,
-                                        invalidated: false,
-                                    },
-                                );
-                                ops.push(sess.affinities_replace_op());
-                            }
-
-                            // Priority 1: Dedicated `steer_buffer` always bypasses FIFO queue & pause state
-                            // (including when the prior turn ended with `StopReason::Cancelled` from steer).
-                            let mut popped = if !sess.steer_buffer.is_empty()
-                                && (sess.steer_phase == SteerPhase::Cancelling
-                                    || sess.steer_phase == SteerPhase::AwaitingToolBoundary
-                                    || res.stop_reason != crate::acp::StopReason::Cancelled)
-                            {
-                                let steered = sess.steer_buffer.pop_front();
-                                sess.steer_phase = SteerPhase::Idle;
-                                ops.push(sess.steer_state_update_op());
-                                steered
-                            } else {
-                                if sess.steer_phase != SteerPhase::Idle {
-                                    sess.steer_phase = SteerPhase::Idle;
-                                    ops.push(sess.steer_state_update_op());
-                                }
-                                None
-                            };
-
-                            // Tool-boundary scheduled compaction (manual mid-turn or Track 2 auto)
-                            // + Track 2 post-turn `EndTurn` safety net (`ADR 0004 v2`).
-                            let pending_compact = sess.pending_compaction.take();
-                            let scheduled_compaction = if let Some(mut pc) = pending_compact {
-                                let valid_settlement = (res.stop_reason
-                                    == crate::acp::StopReason::Cancelled
-                                    && pc.cancelling)
-                                    || res.stop_reason == crate::acp::StopReason::EndTurn;
-                                // Only auto-continue when our boundary cancel actually interrupted
-                                // an unfinished turn; if the turn already finished with `EndTurn`,
-                                // compact cleanly without nudging an already-complete reply.
-                                if res.stop_reason == crate::acp::StopReason::EndTurn {
-                                    pc.auto_continue = false;
-                                }
-                                if valid_settlement
-                                    && !sess.compacting
-                                    && (popped.is_none()
-                                        || pc.trigger == crate::acp::CompactionTrigger::Manual)
-                                {
-                                    if let Some(steered) = popped.take() {
-                                        sess.steer_buffer.push_front(steered);
-                                        ops.push(sess.steer_state_update_op());
+                                None,
+                                &restore_after_turn,
+                                Some((&client, &acp_sid)),
+                            )
+                            .await;
+                        // Spawn detached waiter AFTER foreground yield settlement completes so the
+                        // two settlements never race each other if the background task resolves
+                        // immediately. Proactive background-timer wakeups execute the exact same
+                        // settlement state machine guarded by `my_gen`, while any newer foreground
+                        // user prompt (`active_turn_gen` incremented) cleanly supersedes stale RPCs.
+                        if let Some(handle) = detached_task {
+                            let engine_bg = self.clone();
+                            let sid_bg = session_id.clone();
+                            tokio::spawn(async move {
+                                let join_res = handle.await;
+                                let Ok(Ok(res)) = join_res else {
+                                    let should_cancel_approvals = {
+                                        let mut map = engine_bg.inner.sessions.lock().await;
+                                        if let Some(sess) = map.get_mut(&sid_bg) {
+                                            if sess.active_turn_gen == my_gen {
+                                                sess.detached_bg_wait_gen = None;
+                                                sess.pending_compaction = None;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if should_cancel_approvals {
+                                        engine_bg
+                                            .cancel_pending_approvals_for_session(&sid_bg)
+                                            .await;
                                     }
-                                    sess.compacting = true;
-                                    if pc.trigger == crate::acp::CompactionTrigger::Auto {
-                                        sess.last_auto_compacted_context_used =
-                                            Some(sess.state.usage.context_used);
-                                    }
-                                    Some(pc)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                let post_turn_auto = popped.is_none()
-                                    && res.stop_reason == crate::acp::StopReason::EndTurn
-                                    && !sess.compacting
-                                    && sess.compaction_policy.post_turn_auto_compact
-                                    && sess
-                                        .compaction_policy
-                                        .resolve_effective_limit(sess.state.usage.context_size)
-                                        .is_some_and(|limit| {
-                                            sess.state.usage.context_used >= limit
-                                                && sess.last_auto_compacted_context_used
-                                                    != Some(sess.state.usage.context_used)
-                                        });
-                                if post_turn_auto {
-                                    sess.compacting = true;
-                                    sess.last_auto_compacted_context_used =
-                                        Some(sess.state.usage.context_used);
-                                    Some(PendingBoundaryCompaction {
-                                        instructions: None,
-                                        trigger: crate::acp::CompactionTrigger::Auto,
-                                        auto_continue: false,
-                                        cancelling: false,
-                                    })
-                                } else {
-                                    None
-                                }
-                            };
-
-                            // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
-                            // Defer popping when compaction is about to run so the queued prompt
-                            // remains visible & editable until compaction settles.
-                            if popped.is_none()
-                                && scheduled_compaction.is_none()
-                                && res.stop_reason != crate::acp::StopReason::Cancelled
-                                && !sess.is_queue_paused
-                            {
-                                let next_q = sess.queued_prompts.pop_front();
-                                if next_q.is_some() {
-                                    sess.state.header.queued_prompt_count =
-                                        sess.queued_prompts.len() as u32;
-                                    ops.push(sess.queue_replace_op());
-                                }
-                                popped = next_q;
-                            }
-
-                            let deferred_to_apply =
-                                if popped.is_none() && !sess.deferred_config_updates.is_empty() {
-                                    std::mem::take(&mut sess.deferred_config_updates)
-                                } else {
-                                    BTreeMap::new()
+                                    return;
                                 };
-
-                            self.push_ops_and_maybe_flush(sess, ops);
-                            if let Some(batch) =
-                                sess.coalescer.flush(&session_id, sess.state.next_seq())
-                            {
-                                sess.delta_ring.push(batch.clone());
-                                self.emit_delta(batch);
-                            }
-                            if popped.is_some() {
-                                try_reserve_turn_status(sess);
-                            }
-                            (popped, deferred_to_apply, scheduled_compaction)
-                        };
-                        if !deferred_flush.is_empty() {
+                                let empty_restore = BTreeMap::new();
+                                if let Some(next_after_wakeup) = engine_bg
+                                    .settle_turn_result(
+                                        &sid_bg,
+                                        res,
+                                        None,
+                                        Some(my_gen),
+                                        &empty_restore,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    engine_bg.run_prompt_turn(sid_bg, next_after_wakeup).await;
+                                }
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.cancel_pending_approvals_for_session(&session_id).await;
+                        if !restore_after_turn.is_empty() {
                             self.apply_config_map_for_turn(
                                 &session_id,
                                 &client,
                                 &acp_sid,
-                                &deferred_flush,
+                                &restore_after_turn,
                             )
                             .await;
                         }
-                        let mut next_after = queued_next;
-                        if let Some(pc) = scheduled_compaction {
-                            let compact_completed = matches!(
-                                self.execute_session_compaction(
-                                    &session_id,
-                                    pc.instructions,
-                                    pc.trigger,
-                                    true,
-                                )
-                                .await,
-                                Ok(true)
-                            );
-                            if pc.auto_continue && compact_completed {
-                                let should_continue = {
-                                    let mut map = self.inner.sessions.lock().await;
-                                    if let Some(sess) = map.get_mut(&session_id) {
-                                        if sess.steer_buffer.is_empty()
-                                            && !sess.compacting
-                                            && sess.state.header.status == SessionStatus::Idle
-                                            && try_reserve_turn_status(sess)
-                                        {
-                                            sess.mid_turn_auto_compact_streak =
-                                                sess.mid_turn_auto_compact_streak.saturating_add(1);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if should_continue {
-                                    next_after =
-                                        Some(QueuedPrompt::auto_continue_after_compaction());
-                                }
-                            }
-                            if next_after.is_none() {
-                                next_after = self.pop_next_after_compaction(&session_id).await;
-                            }
-                        }
-                        next_item = next_after;
-                    }
-                    Err(err) => {
                         self.mark_session_error(&session_id, err.to_string()).await;
                         return;
                     }
                 }
             }
         })
+    }
+
+    /// Single-source-of-truth turn settlement state machine shared by foreground turns
+    /// (`run_prompt_turn`) and detached background-waiter completions (`ADR 0002`, `ADR 0004 v2`).
+    ///
+    /// Guarantees both paths consistently cancel orphaned approvals, settle transcript &
+    /// telemetry state, advance `live_synced_up_to_entry_id` and `provider_affinities`,
+    /// drain `steer_buffer`, execute scheduled mid-turn/post-turn compaction and silent
+    /// `auto_continue_after_compaction`, apply `deferred_config_updates`, and pop FIFO
+    /// `queued_prompts`. Never holds `self.inner.sessions` across an `.await`.
+    ///
+    /// # Callers (upstream)
+    /// - `AcpdEngine::run_prompt_turn` (foreground completion and soft background yield)
+    /// - Spawned detached background-waiter task in `AcpdEngine::run_prompt_turn`
+    ///
+    /// # Callees (downstream)
+    /// - `AcpdEngine::cancel_pending_approvals_for_session`,
+    ///   `AcpdEngine::apply_config_map_for_turn`, `SessionState::apply_turn_result_with_background`,
+    ///   `TurnTelemetryTracker::on_turn_settle`, `SemanticEventAggregator::on_turn_settled`,
+    ///   `AcpdEngine::execute_session_compaction`, `AcpdEngine::pop_next_after_compaction`.
+    async fn settle_turn_result(
+        &self,
+        session_id: &str,
+        res: SessionPromptResult,
+        duration_ms: Option<u64>,
+        expected_turn_gen: Option<u64>,
+        restore_after_turn: &BTreeMap<String, String>,
+        turn_client: Option<(&crate::client::AcpClient, &str)>,
+    ) -> Option<QueuedPrompt> {
+        // 1. Guard stale detached completion before cancelling approvals or mutating state.
+        if let Some(my_gen) = expected_turn_gen {
+            let mut map = self.inner.sessions.lock().await;
+            let sess = map.get_mut(session_id)?;
+            if sess.active_turn_gen != my_gen {
+                // Superseded by a newer foreground prompt turn — ignore stale completion.
+                return None;
+            }
+            sess.detached_bg_wait_gen = None;
+        }
+
+        // 2. Ensure no orphaned pending approvals linger after a turn settles or aborts.
+        self.cancel_pending_approvals_for_session(session_id).await;
+
+        // Restore any single-turn mode overrides (e.g. queued `/plan <args>`) safely after turn.
+        if !restore_after_turn.is_empty() {
+            if let Some((client, acp_sid)) = turn_client {
+                self.apply_config_map_for_turn(session_id, client, acp_sid, restore_after_turn)
+                    .await;
+            }
+        }
+
+        // 3. Apply turn settlement state transitions atomically under the session lock.
+        let settle_now = Instant::now();
+        let (queued_next, deferred_flush, deferred_client, scheduled_compaction) = {
+            let mut map = self.inner.sessions.lock().await;
+            let sess = map.get_mut(session_id)?;
+            if let Some(my_gen) = expected_turn_gen {
+                if sess.active_turn_gen != my_gen {
+                    // Superseded while awaiting approval cleanup.
+                    return None;
+                }
+                sess.detached_bg_wait_gen = None;
+            }
+            let bg_ids = sess.semantic.background_tool_call_ids().clone();
+            let mut ops = sess.state.apply_turn_result_with_background(
+                &res,
+                &now_rfc3339(),
+                duration_ms,
+                &bg_ids,
+            );
+            let settled_tel = sess.telemetry.on_turn_settle(
+                settle_now,
+                res.usage.as_ref(),
+                &self.inner.config.runtime.telemetry,
+            );
+            let resolved_limit = sess
+                .compaction_policy
+                .resolve_effective_limit(sess.state.usage.context_size)
+                .or(sess.upstream_effective_compact_limit);
+            let limit_changed = sess.state.usage.effective_compact_limit != resolved_limit;
+            sess.state.usage.effective_compact_limit = resolved_limit;
+            if sess.state.apply_turn_telemetry(settled_tel) || limit_changed {
+                ops.push(TranscriptDeltaOp::UsageUpdate {
+                    usage: sess.state.usage.clone(),
+                });
+            }
+            let _ = sess.semantic.on_turn_settled(res.stop_reason);
+            if sess.semantic.take_background_dirty() {
+                ops.push(sess.background_tasks_replace_op());
+            }
+            if let Some(aid) = sess.state.acp_session_id.clone() {
+                let agent_id = sess.state.header.agent_id.clone();
+                let entry_count = sess
+                    .state
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        !crate::reducer::entry_is_detached(e)
+                            && crate::reducer::entry_branch_id(e).is_none()
+                    })
+                    .count() as u64;
+                let last_entry_id = sess
+                    .state
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        !crate::reducer::entry_is_detached(e)
+                            && crate::reducer::entry_branch_id(e).is_none()
+                    })
+                    .map(|e| crate::reducer::entry_id_of(e).to_string());
+                sess.live_synced_up_to_entry_id = last_entry_id.clone();
+                sess.provider_affinities.insert(
+                    agent_id,
+                    ProviderAffinityRecord {
+                        acp_session_id: aid,
+                        synced_entry_count: entry_count,
+                        branch_id: None,
+                        mainline_epoch: sess.state.mainline_epoch,
+                        synced_up_to_entry_id: last_entry_id,
+                        invalidated: false,
+                    },
+                );
+                ops.push(sess.affinities_replace_op());
+            }
+
+            // Priority 1: Dedicated `steer_buffer` always bypasses FIFO queue & pause state
+            // (including when the prior turn ended with `StopReason::Cancelled` from steer).
+            let mut popped = if !sess.steer_buffer.is_empty()
+                && (sess.steer_phase == SteerPhase::Cancelling
+                    || sess.steer_phase == SteerPhase::AwaitingToolBoundary
+                    || res.stop_reason != crate::acp::StopReason::Cancelled)
+            {
+                let steered = sess.steer_buffer.pop_front();
+                sess.steer_phase = SteerPhase::Idle;
+                ops.push(sess.steer_state_update_op());
+                steered
+            } else {
+                if sess.steer_phase != SteerPhase::Idle {
+                    sess.steer_phase = SteerPhase::Idle;
+                    ops.push(sess.steer_state_update_op());
+                }
+                None
+            };
+
+            // Tool-boundary scheduled compaction (manual mid-turn or Track 2 auto)
+            // + Track 2 post-turn `EndTurn` safety net (`ADR 0004 v2`).
+            let pending_compact = sess.pending_compaction.take();
+            let scheduled_compaction = if let Some(mut pc) = pending_compact {
+                let valid_settlement = (res.stop_reason == crate::acp::StopReason::Cancelled
+                    && pc.cancelling)
+                    || res.stop_reason == crate::acp::StopReason::EndTurn;
+                // Only auto-continue when our boundary cancel actually interrupted
+                // an unfinished turn; if the turn already finished with `EndTurn`,
+                // compact cleanly without nudging an already-complete reply.
+                if res.stop_reason == crate::acp::StopReason::EndTurn {
+                    pc.auto_continue = false;
+                }
+                if valid_settlement
+                    && !sess.compacting
+                    && (popped.is_none() || pc.trigger == crate::acp::CompactionTrigger::Manual)
+                {
+                    if let Some(steered) = popped.take() {
+                        sess.steer_buffer.push_front(steered);
+                        ops.push(sess.steer_state_update_op());
+                    }
+                    sess.compacting = true;
+                    if pc.trigger == crate::acp::CompactionTrigger::Auto {
+                        sess.last_auto_compacted_context_used = Some(sess.state.usage.context_used);
+                    }
+                    Some(pc)
+                } else {
+                    None
+                }
+            } else {
+                let post_turn_auto = popped.is_none()
+                    && res.stop_reason == crate::acp::StopReason::EndTurn
+                    && !sess.compacting
+                    && sess.compaction_policy.post_turn_auto_compact
+                    && sess
+                        .compaction_policy
+                        .resolve_effective_limit(sess.state.usage.context_size)
+                        .is_some_and(|limit| {
+                            sess.state.usage.context_used >= limit
+                                && sess.last_auto_compacted_context_used
+                                    != Some(sess.state.usage.context_used)
+                        });
+                if post_turn_auto {
+                    sess.compacting = true;
+                    sess.last_auto_compacted_context_used = Some(sess.state.usage.context_used);
+                    Some(PendingBoundaryCompaction {
+                        instructions: None,
+                        trigger: crate::acp::CompactionTrigger::Auto,
+                        auto_continue: false,
+                        cancelling: false,
+                    })
+                } else {
+                    None
+                }
+            };
+
+            // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
+            // Defer popping when compaction is about to run so the queued prompt
+            // remains visible & editable until compaction settles.
+            if popped.is_none()
+                && scheduled_compaction.is_none()
+                && res.stop_reason != crate::acp::StopReason::Cancelled
+                && !sess.is_queue_paused
+            {
+                let next_q = sess.queued_prompts.pop_front();
+                if next_q.is_some() {
+                    sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+                    ops.push(sess.queue_replace_op());
+                }
+                popped = next_q;
+            }
+
+            let deferred_to_apply = if popped.is_none() && !sess.deferred_config_updates.is_empty()
+            {
+                std::mem::take(&mut sess.deferred_config_updates)
+            } else {
+                BTreeMap::new()
+            };
+            let deferred_target = if deferred_to_apply.is_empty() {
+                None
+            } else {
+                turn_client
+                    .map(|(c, sid)| (c.clone(), sid.to_string()))
+                    .or_else(|| {
+                        sess.live.as_ref().and_then(|live| {
+                            sess.state
+                                .acp_session_id
+                                .clone()
+                                .map(|sid| (live.client.clone(), sid))
+                        })
+                    })
+            };
+
+            self.push_ops_and_maybe_flush(sess, ops);
+            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
+            if popped.is_some() {
+                try_reserve_turn_status(sess);
+            }
+            (
+                popped,
+                deferred_to_apply,
+                deferred_target,
+                scheduled_compaction,
+            )
+        };
+
+        // 4. Apply deferred config updates and execute scheduled compaction + auto-continue
+        //    strictly outside the `sessions` lock.
+        if !deferred_flush.is_empty() {
+            if let Some((client, acp_sid)) = deferred_client {
+                self.apply_config_map_for_turn(session_id, &client, &acp_sid, &deferred_flush)
+                    .await;
+            }
+        }
+        let mut next_after = queued_next;
+        if let Some(pc) = scheduled_compaction {
+            let compact_completed = matches!(
+                self.execute_session_compaction(session_id, pc.instructions, pc.trigger, true)
+                    .await,
+                Ok(true)
+            );
+            if pc.auto_continue && compact_completed {
+                let should_continue = {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(session_id) {
+                        if sess.steer_buffer.is_empty()
+                            && !sess.compacting
+                            && sess.state.header.status == SessionStatus::Idle
+                            && try_reserve_turn_status(sess)
+                        {
+                            sess.mid_turn_auto_compact_streak =
+                                sess.mid_turn_auto_compact_streak.saturating_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_continue {
+                    next_after = Some(QueuedPrompt::auto_continue_after_compaction());
+                }
+            }
+            if next_after.is_none() {
+                next_after = self.pop_next_after_compaction(session_id).await;
+            }
+        }
+        next_after
     }
 
     /// Handles inbound `session.compact` requests from hosts/clients (`ADR 0004 v2`).
