@@ -14,8 +14,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use acpd_core::config::McpProtocolConfig;
 use acpd_core::engine::{AcpdEngine, EngineConfig};
 use acpd_core::hub::{EngineLaggedEvent, Envelope, NodeKind};
+use acpd_core::mcp::{
+    build_protocol_spec, normalize_core_arguments, resolve_canonical_core_tool_name,
+    standard_extension_tool_catalog, validate_tool_arguments, McpProtocolSpec, McpToolRegistry,
+    JSONRPC_INVALID_PARAMS,
+};
 use acpd_core::process::resolve_executable;
 use acpd_core::provider::{load_provider_manifest_str, ProviderManifest};
 use acpd_core::HUB_PROTOCOL_VERSION;
@@ -146,6 +152,31 @@ struct FfiManifestOk {
 struct FfiExecutableOk {
     ok: bool,
     path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FfiMcpSpecOk {
+    ok: bool,
+    spec: McpProtocolSpec,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FfiMcpValidateOk {
+    ok: bool,
+    canonical_tool_name: String,
+    is_core: bool,
+    normalized_arguments: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FfiMcpValidateErr<'a> {
+    ok: bool,
+    code: i64,
+    error: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<&'a str>,
 }
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -470,6 +501,226 @@ pub unsafe extern "C" fn acpd_engine_poll_event(
     }
 }
 
+/// Returns the canonical `polyglot_app` MCP protocol specification (`initialize.instructions`,
+/// default protocol version, 18 core tool schemas, and opt-in standard host extension schemas)
+/// as a freshly allocated UTF-8 JSON string (`ADR 0005`).
+///
+/// Upstream callers: Desktop (`polyglot/app`) and Mobile (`polyglot-mobile`) FFI bridges.
+/// Downstream callees: `acpd_core::mcp::build_protocol_spec`.
+///
+/// Caller must free the returned pointer using [`acpd_free_string`].
+#[no_mangle]
+pub extern "C" fn acpd_mcp_protocol_spec_json() -> *mut c_char {
+    let spec = build_protocol_spec(&McpProtocolConfig::default());
+    serialize_c_string(&FfiMcpSpecOk { ok: true, spec })
+}
+
+/// Validates and canonicalizes a core `polyglot_app` MCP `tools/call` invocation against the Rust
+/// Single Source of Truth schema registry (`ADR 0005`).
+///
+/// Validates core orchestration tools only (strictly enforcing opt-in host extension isolation so
+/// unmounted Desktop/Mobile UI extensions are rejected). To validate opt-in standard host
+/// extensions, call [`acpd_mcp_validate_tool_call_with_extensions_json`].
+///
+/// Returns `{"ok":true,"canonicalToolName":...,"isCore":...,"normalizedArguments":...}` on
+/// success or `{"ok":false,"code":-32602,"error":...,"field":...}` on validation failure.
+///
+/// Upstream callers: Desktop (`polyglot/app`), Mobile (`polyglot-mobile`), and headless FFI hosts.
+/// Downstream callees: `acpd_core::mcp::{McpToolRegistry, resolve_canonical_core_tool_name,
+/// normalize_core_arguments, validate_tool_arguments}`.
+///
+/// Caller must free the returned pointer using [`acpd_free_string`].
+///
+/// # Safety
+/// `tool_name` and `args_json` must be null or valid null-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn acpd_mcp_validate_tool_call_json(
+    tool_name: *const c_char,
+    args_json: *const c_char,
+) -> *mut c_char {
+    unsafe {
+        acpd_mcp_validate_tool_call_with_extensions_json(tool_name, args_json, std::ptr::null())
+    }
+}
+
+/// Validates and canonicalizes a `polyglot_app` MCP `tools/call` invocation against the 18 core
+/// tools plus an explicit host-selected list of opt-in standard extension tool names (`ADR 0005`).
+///
+/// `enabled_extensions_json` may be null/empty (core tools only) or a JSON string array naming
+/// standard extensions mounted by the host (e.g. `["polyglot_set_cot_visibility"]`).
+///
+/// Returns `{"ok":true,"canonicalToolName":...,"isCore":...,"normalizedArguments":...}` on
+/// success or `{"ok":false,"code":-32602,"error":...,"field":...}` on any validation or UTF-8 failure.
+///
+/// Upstream callers: Desktop (`polyglot/app`) and Mobile (`polyglot-mobile`) FFI bridges.
+/// Downstream callees: `acpd_core::mcp::{McpToolRegistry, standard_extension_tool_catalog,
+/// resolve_canonical_core_tool_name, normalize_core_arguments, validate_tool_arguments}`.
+///
+/// Caller must free the returned pointer using [`acpd_free_string`].
+///
+/// # Safety
+/// `tool_name`, `args_json`, and `enabled_extensions_json` must be null or valid null-terminated
+/// UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn acpd_mcp_validate_tool_call_with_extensions_json(
+    tool_name: *const c_char,
+    args_json: *const c_char,
+    enabled_extensions_json: *const c_char,
+) -> *mut c_char {
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+
+    static CORE_REGISTRY: OnceLock<McpToolRegistry> = OnceLock::new();
+    static STANDARD_EXTENSIONS: OnceLock<BTreeMap<String, acpd_core::mcp::McpToolDefinition>> =
+        OnceLock::new();
+
+    let raw_name = match unsafe { read_optional_c_str(tool_name) } {
+        Ok(Some(name)) if !name.trim().is_empty() => name.trim().to_string(),
+        Ok(_) => {
+            return serialize_c_string(&FfiMcpValidateErr {
+                ok: false,
+                code: JSONRPC_INVALID_PARAMS,
+                error: "tool_name must be a non-empty string",
+                field: Some("name"),
+            })
+        }
+        Err(err) => {
+            return serialize_c_string(&FfiMcpValidateErr {
+                ok: false,
+                code: JSONRPC_INVALID_PARAMS,
+                error: &err,
+                field: Some("name"),
+            })
+        }
+    };
+
+    let mut args_map = match unsafe { read_optional_c_str(args_json) } {
+        Ok(Some(raw)) if !raw.trim().is_empty() => {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(map)) => map,
+                Ok(serde_json::Value::Null) => serde_json::Map::new(),
+                Ok(_) => {
+                    return serialize_c_string(&FfiMcpValidateErr {
+                        ok: false,
+                        code: JSONRPC_INVALID_PARAMS,
+                        error: "arguments must be a JSON object",
+                        field: Some("arguments"),
+                    })
+                }
+                Err(err) => {
+                    let msg = format!("invalid arguments JSON: {err}");
+                    return serialize_c_string(&FfiMcpValidateErr {
+                        ok: false,
+                        code: JSONRPC_INVALID_PARAMS,
+                        error: &msg,
+                        field: Some("arguments"),
+                    });
+                }
+            }
+        }
+        Ok(_) => serde_json::Map::new(),
+        Err(err) => {
+            return serialize_c_string(&FfiMcpValidateErr {
+                ok: false,
+                code: JSONRPC_INVALID_PARAMS,
+                error: &err,
+                field: Some("arguments"),
+            })
+        }
+    };
+
+    let enabled_extensions: Vec<String> =
+        match unsafe { read_optional_c_str(enabled_extensions_json) } {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
+                match serde_json::from_str::<Vec<String>>(&raw) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        let msg = format!("invalid enabled_extensions_json: {err}");
+                        return serialize_c_string(&FfiMcpValidateErr {
+                            ok: false,
+                            code: JSONRPC_INVALID_PARAMS,
+                            error: &msg,
+                            field: Some("enabledExtensions"),
+                        });
+                    }
+                }
+            }
+            Ok(_) => Vec::new(),
+            Err(err) => {
+                return serialize_c_string(&FfiMcpValidateErr {
+                    ok: false,
+                    code: JSONRPC_INVALID_PARAMS,
+                    error: &err,
+                    field: Some("enabledExtensions"),
+                })
+            }
+        };
+
+    let registry = CORE_REGISTRY.get_or_init(|| {
+        McpToolRegistry::new(&McpProtocolConfig::default(), Vec::new())
+            .expect("canonical core MCP tool registry is always valid")
+    });
+
+    if let Some(canonical) = resolve_canonical_core_tool_name(&raw_name) {
+        normalize_core_arguments(canonical, &mut args_map);
+        let Some(def) = registry.lookup_core(canonical) else {
+            return serialize_c_string(&FfiMcpValidateErr {
+                ok: false,
+                code: JSONRPC_INVALID_PARAMS,
+                error: "missing canonical core tool definition",
+                field: Some("name"),
+            });
+        };
+        if let Err(err) = validate_tool_arguments(&def.input_schema, &args_map) {
+            let msg = format!("Invalid arguments for \"{canonical}\": {err}");
+            return serialize_c_string(&FfiMcpValidateErr {
+                ok: false,
+                code: JSONRPC_INVALID_PARAMS,
+                error: &msg,
+                field: Some(&err.field),
+            });
+        }
+        return serialize_c_string(&FfiMcpValidateOk {
+            ok: true,
+            canonical_tool_name: canonical.to_string(),
+            is_core: true,
+            normalized_arguments: serde_json::Value::Object(args_map),
+        });
+    }
+
+    if enabled_extensions
+        .iter()
+        .any(|name| name.trim() == raw_name)
+    {
+        let catalog = STANDARD_EXTENSIONS.get_or_init(standard_extension_tool_catalog);
+        if let Some(ext_def) = catalog.get(&raw_name) {
+            if let Err(err) = validate_tool_arguments(&ext_def.input_schema, &args_map) {
+                let msg = format!("Invalid arguments for \"{}\": {err}", ext_def.name);
+                return serialize_c_string(&FfiMcpValidateErr {
+                    ok: false,
+                    code: JSONRPC_INVALID_PARAMS,
+                    error: &msg,
+                    field: Some(&err.field),
+                });
+            }
+            return serialize_c_string(&FfiMcpValidateOk {
+                ok: true,
+                canonical_tool_name: ext_def.name.clone(),
+                is_core: false,
+                normalized_arguments: serde_json::Value::Object(args_map),
+            });
+        }
+    }
+
+    let msg = format!("Unknown tool: {raw_name}");
+    serialize_c_string(&FfiMcpValidateErr {
+        ok: false,
+        code: JSONRPC_INVALID_PARAMS,
+        error: &msg,
+        field: Some("name"),
+    })
+}
+
 /// Frees a UTF-8 C string previously allocated by an `acpd_*` FFI call or pushed to an
 /// [`AcpdEventCallback`].
 ///
@@ -587,5 +838,92 @@ mod tests {
         assert!(created_session_id.is_some());
 
         unsafe { acpd_destroy(handle) };
+    }
+
+    #[test]
+    fn exports_mcp_protocol_spec_and_validates_tool_calls_over_c_abi() {
+        let spec_str = unsafe { take_c_string(acpd_mcp_protocol_spec_json()) };
+        let spec: Value = serde_json::from_str(&spec_str).expect("valid MCP spec JSON");
+        assert_eq!(spec["ok"], true);
+        assert_eq!(spec["spec"]["serverName"], "polyglot_app");
+        assert!(spec["spec"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("waitForTurn") && s.contains("bypassPermissions")));
+        assert_eq!(spec["spec"]["coreTools"].as_array().unwrap().len(), 18);
+
+        let tool_name = CString::new("polyglot_send_to_session").unwrap();
+        let valid_args = CString::new(
+            json!({
+                "prompt": "Run tests",
+                "folderPath": "/workspace/demo-app",
+                "bypassPermissions": true,
+                "waitForTurn": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ok_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_json(
+                tool_name.as_ptr(),
+                valid_args.as_ptr(),
+            ))
+        };
+        let ok_val: Value = serde_json::from_str(&ok_str).unwrap();
+        assert_eq!(ok_val["ok"], true);
+        assert_eq!(ok_val["canonicalToolName"], "polyglot_send_to_session");
+        assert_eq!(
+            ok_val["normalizedArguments"]["workspacePath"],
+            "/workspace/demo-app"
+        );
+
+        let bad_args = CString::new(json!({ "waitForTurn": "yes" }).to_string()).unwrap();
+        let err_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_json(
+                tool_name.as_ptr(),
+                bad_args.as_ptr(),
+            ))
+        };
+        let err_val: Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_val["ok"], false);
+        assert_eq!(err_val["code"], -32602);
+
+        // Core-only validator MUST reject unmounted UI extensions (opt-in isolation).
+        let ui_tool = CString::new("polyglot_set_ui_mode").unwrap();
+        let ui_args = CString::new(json!({ "mode": "room" }).to_string()).unwrap();
+        let unmounted_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_json(
+                ui_tool.as_ptr(),
+                ui_args.as_ptr(),
+            ))
+        };
+        let unmounted_val: Value = serde_json::from_str(&unmounted_str).unwrap();
+        assert_eq!(unmounted_val["ok"], false);
+        assert_eq!(unmounted_val["code"], -32602);
+
+        // Opt-in extension validator accepts mounted standard extensions.
+        let enabled_exts = CString::new(json!(["polyglot_set_ui_mode"]).to_string()).unwrap();
+        let mounted_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_with_extensions_json(
+                ui_tool.as_ptr(),
+                ui_args.as_ptr(),
+                enabled_exts.as_ptr(),
+            ))
+        };
+        let mounted_val: Value = serde_json::from_str(&mounted_str).unwrap();
+        assert_eq!(mounted_val["ok"], true);
+        assert_eq!(mounted_val["isCore"], false);
+        assert_eq!(mounted_val["canonicalToolName"], "polyglot_set_ui_mode");
+
+        // Invalid UTF-8 input returns structured error with JSON-RPC code -32602.
+        let invalid_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        let utf8_err_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_json(
+                invalid_utf8.as_ptr() as *const c_char,
+                valid_args.as_ptr(),
+            ))
+        };
+        let utf8_err_val: Value = serde_json::from_str(&utf8_err_str).unwrap();
+        assert_eq!(utf8_err_val["ok"], false);
+        assert_eq!(utf8_err_val["code"], -32602);
     }
 }

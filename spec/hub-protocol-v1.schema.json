@@ -2736,6 +2736,7 @@
         "workspacePath": { "type": ["string", "null"] },
         "agentId": { "type": ["string", "null"] },
         "title": { "type": ["string", "null"] },
+        "bypassPermissions": { "type": ["boolean", "null"] },
         "prompt": { "type": "string", "minLength": 1 },
         "waitForTurn": { "type": "boolean", "default": false },
         "timeoutSec": { "type": "integer", "minimum": 5, "maximum": 600, "default": 120 },
@@ -2781,6 +2782,7 @@
             "target_busy",
             "approval_required",
             "denied",
+            "permission_escalation_denied",
             null
           ]
         },

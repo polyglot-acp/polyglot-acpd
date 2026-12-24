@@ -5,6 +5,7 @@ Shared Rust core powering both `acpd-ffi` (Desktop embedded C-ABI) and `acpd-dae
 ## Top-Level Architecture (`src/`)
 
 - [`protocol/`](./src/protocol/README.md) — Hub Protocol v1 wire envelopes, typed commands, transcript & branch schemas.
+- [`mcp/`](./src/mcp/README.md) — Single Source of Truth for the standard `polyglot_app` MCP protocol specification, `initialize.instructions`, core tool schemas, argument validation, pluggable `HostExtensionBridge`, and transport-agnostic JSON-RPC 2.0 router ([ADR 0005](../../docs/adr/0005-unified-polyglot-mcp-protocol.md)).
 - [`config/`](./src/config/README.md) — Centralized `RuntimeConfig` timeout/limit budgets and injectable `HostPolicy` (SDK-ready decoupling).
 - [`providers/`](./src/providers/README.md) — Declarative YAML manifests, generic ACP transport/process-tree primitives, and per-vendor quirk adapters (`agy`, `codex`, `grok`, `deepseek`).
 - [`state/`](./src/state/README.md) — Pure, zero-IO in-memory `SessionState`, ACP reducer, L1->L2 semantic aggregator, mainline reset/undo, and side-branch lifecycle/landing state machines.
