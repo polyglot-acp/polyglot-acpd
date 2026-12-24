@@ -159,7 +159,7 @@ impl AcpdEngine {
             };
 
             let old_live = if landed.mutated_existing_mainline {
-                let taken = sess.live.take();
+                let taken = sess.detach_live();
                 sess.live_synced_up_to_entry_id = None;
                 sess.unseen_mainline_entry_ids.clear();
                 sess.state.acp_session_id = None;
@@ -171,6 +171,9 @@ impl AcpdEngine {
                     }
                 }
                 landed.ops.push(sess.affinities_replace_op());
+                if sess.semantic.take_background_dirty() {
+                    landed.ops.push(sess.background_tasks_replace_op());
+                }
                 taken
             } else {
                 if matches!(
@@ -394,7 +397,7 @@ impl AcpdEngine {
             };
 
             let old_live = if landed.mutated_existing_mainline {
-                let taken = sess.live.take();
+                let taken = sess.detach_live();
                 sess.live_synced_up_to_entry_id = None;
                 sess.unseen_mainline_entry_ids.clear();
                 sess.state.acp_session_id = None;
@@ -406,6 +409,9 @@ impl AcpdEngine {
                     }
                 }
                 landed.ops.push(sess.affinities_replace_op());
+                if sess.semantic.take_background_dirty() {
+                    landed.ops.push(sess.background_tasks_replace_op());
+                }
                 taken
             } else {
                 if matches!(

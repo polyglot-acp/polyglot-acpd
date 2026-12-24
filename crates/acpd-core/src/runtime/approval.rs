@@ -95,17 +95,77 @@ impl AcpdEngine {
         };
 
         if let Err(err) = entry.responder.reply_result(wire_result).await {
+            // Even when the upstream transport already closed, clear `NeedsPermission` and
+            // pending-approval flags when no other approvals remain for this session so the
+            // session can never stay permanently wedged in `NeedsPermission`.
+            {
+                let mut map = self.inner.sessions.lock().await;
+                let approvals = self.inner.approvals.lock().await;
+                let remaining_perm = approvals.values().any(|a| {
+                    a.event.session_id == entry.event.session_id
+                        && a.event.kind == ApprovalKind::Permission
+                });
+                let remaining_q = approvals.values().any(|a| {
+                    a.event.session_id == entry.event.session_id
+                        && a.event.kind == ApprovalKind::Question
+                });
+                if let Some(sess) = map.get_mut(&entry.event.session_id) {
+                    sess.state.header.has_pending_permission = remaining_perm;
+                    sess.state.header.has_pending_question = remaining_q;
+                    if !remaining_perm
+                        && !remaining_q
+                        && sess.state.header.status == SessionStatus::NeedsPermission
+                    {
+                        let (next_status, next_activity) = if sess.live.is_some() {
+                            (SessionStatus::Running, AgentActivityState::Working)
+                        } else {
+                            (SessionStatus::Idle, AgentActivityState::Idle)
+                        };
+                        sess.state.header.status = next_status;
+                        sess.state.header.activity_state = next_activity;
+                        sess.state.header.updated_at = Some(now_rfc3339());
+                        self.push_ops_and_maybe_flush(
+                            sess,
+                            vec![TranscriptDeltaOp::StatusUpdate {
+                                status: next_status,
+                                activity_state: next_activity,
+                                detail: None,
+                                last_stop_reason: None,
+                            }],
+                        );
+                        if let Some(batch) = sess
+                            .coalescer
+                            .flush(&entry.event.session_id, sess.state.next_seq())
+                        {
+                            sess.delta_ring.push(batch.clone());
+                            self.emit_delta(batch);
+                        }
+                    }
+                }
+            }
             self.emit_error(corr_id, "approval_reply_failed", err.to_string());
             return;
         }
 
-        // Restore session running status.
+        // Restore session running status only when no other pending approvals remain.
         {
             let mut map = self.inner.sessions.lock().await;
+            let approvals = self.inner.approvals.lock().await;
+            let remaining_perm = approvals.values().any(|a| {
+                a.event.session_id == entry.event.session_id
+                    && a.event.kind == ApprovalKind::Permission
+            });
+            let remaining_q = approvals.values().any(|a| {
+                a.event.session_id == entry.event.session_id
+                    && a.event.kind == ApprovalKind::Question
+            });
             if let Some(sess) = map.get_mut(&entry.event.session_id) {
-                sess.state.header.has_pending_permission = false;
-                sess.state.header.has_pending_question = false;
-                if sess.state.header.status == SessionStatus::NeedsPermission {
+                sess.state.header.has_pending_permission = remaining_perm;
+                sess.state.header.has_pending_question = remaining_q;
+                if !remaining_perm
+                    && !remaining_q
+                    && sess.state.header.status == SessionStatus::NeedsPermission
+                {
                     sess.state.header.status = SessionStatus::Running;
                     sess.state.header.activity_state = AgentActivityState::Working;
                     self.push_ops_and_maybe_flush(
@@ -144,6 +204,7 @@ impl AcpdEngine {
     pub(super) async fn handle_agent_incoming_request(
         &self,
         session_id: &str,
+        expected_conn_id: Option<u64>,
         req: crate::transport::IncomingRequest,
     ) {
         let approval_id = format!("apr_{}", Uuid::new_v4().simple());
@@ -268,6 +329,7 @@ impl AcpdEngine {
                 };
                 self.register_and_emit_approval(
                     session_id,
+                    expected_conn_id,
                     approval_id,
                     event,
                     req.responder,
@@ -307,6 +369,7 @@ impl AcpdEngine {
                 };
                 self.register_and_emit_approval(
                     session_id,
+                    expected_conn_id,
                     approval_id,
                     event,
                     req.responder,
@@ -347,6 +410,7 @@ impl AcpdEngine {
                 };
                 self.register_and_emit_approval(
                     session_id,
+                    expected_conn_id,
                     approval_id,
                     event,
                     req.responder,
@@ -378,44 +442,51 @@ impl AcpdEngine {
         self.emit(env);
     }
 
-    pub(super) async fn cancel_pending_approvals_for_session(&self, session_id: &str) {
-        let drained: Vec<PendingApprovalEntry> = {
-            let mut approvals = self.inner.approvals.lock().await;
-            let keys: Vec<String> = approvals
-                .iter()
-                .filter(|(_, entry)| entry.event.session_id == session_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| approvals.remove(&k))
-                .collect()
-        };
-
-        if drained.is_empty() {
-            return;
+    /// Clears permission/question flags (restoring `NeedsPermission -> Running` while an
+    /// active turn or compaction is winding down) and drains all pending approvals for
+    /// `session_id` while the caller ALREADY holds `self.inner.sessions`, preserving the
+    /// canonical `sessions -> approvals` lock order.
+    pub(super) async fn drain_approvals_for_interrupt_under_sessions_lock(
+        &self,
+        session_id: &str,
+        sess: &mut super::ManagedSession,
+        ops: &mut Vec<TranscriptDeltaOp>,
+    ) -> Vec<PendingApprovalEntry> {
+        sess.state.header.has_pending_permission = false;
+        sess.state.header.has_pending_question = false;
+        if sess.state.header.status == SessionStatus::NeedsPermission {
+            sess.state.header.status = SessionStatus::Running;
+            sess.state.header.activity_state = AgentActivityState::Working;
+            ops.push(TranscriptDeltaOp::StatusUpdate {
+                status: SessionStatus::Running,
+                activity_state: AgentActivityState::Working,
+                detail: None,
+                last_stop_reason: None,
+            });
         }
+        self.drain_pending_approvals_under_sessions_lock(session_id)
+            .await
+    }
 
-        {
-            let mut map = self.inner.sessions.lock().await;
-            if let Some(sess) = map.get_mut(session_id) {
-                sess.state.header.has_pending_permission = false;
-                sess.state.header.has_pending_question = false;
-                if sess.state.header.status == SessionStatus::NeedsPermission {
-                    sess.state.header.status = SessionStatus::Running;
-                    sess.state.header.activity_state = AgentActivityState::Working;
-                    self.push_ops_and_maybe_flush(
-                        sess,
-                        vec![TranscriptDeltaOp::StatusUpdate {
-                            status: SessionStatus::Running,
-                            activity_state: AgentActivityState::Working,
-                            detail: None,
-                            last_stop_reason: None,
-                        }],
-                    );
-                }
-            }
-        }
+    /// Drains all pending approvals for `session_id` while the caller ALREADY holds
+    /// `self.inner.sessions`, preserving the canonical `sessions -> approvals` lock order so no
+    /// concurrent turn starting after teardown can have its newly registered approval cancelled.
+    pub(super) async fn drain_pending_approvals_under_sessions_lock(
+        &self,
+        session_id: &str,
+    ) -> Vec<PendingApprovalEntry> {
+        let mut approvals = self.inner.approvals.lock().await;
+        let keys: Vec<String> = approvals
+            .iter()
+            .filter(|(_, entry)| entry.event.session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| approvals.remove(&k))
+            .collect()
+    }
 
+    pub(super) async fn finish_cancelled_approvals(&self, drained: Vec<PendingApprovalEntry>) {
         for entry in drained {
             let (wire_result, outcome) = match entry.kind {
                 ApprovalResponderKind::Permission => (
@@ -456,42 +527,66 @@ impl AcpdEngine {
     pub(super) async fn register_and_emit_approval(
         &self,
         session_id: &str,
+        expected_conn_id: Option<u64>,
         approval_id: String,
         event: ApprovalRequestedEvent,
         responder: RequestResponder,
         kind: ApprovalResponderKind,
     ) {
-        {
-            let mut map = self.inner.sessions.lock().await;
-            if let Some(sess) = map.get_mut(session_id) {
-                match event.kind {
-                    ApprovalKind::Permission => sess.state.header.has_pending_permission = true,
-                    ApprovalKind::Question => sess.state.header.has_pending_question = true,
-                    ApprovalKind::CrossSessionDispatch => {}
-                }
-                sess.state.header.status = SessionStatus::NeedsPermission;
-                sess.state.header.activity_state = AgentActivityState::NeedsPermission;
-                self.push_ops_and_maybe_flush(
-                    sess,
-                    vec![TranscriptDeltaOp::StatusUpdate {
-                        status: SessionStatus::NeedsPermission,
-                        activity_state: AgentActivityState::NeedsPermission,
-                        detail: None,
-                        last_stop_reason: None,
-                    }],
-                );
-            }
-        }
-
         let event_for_emit = event.clone();
-        self.inner.approvals.lock().await.insert(
-            approval_id,
-            PendingApprovalEntry {
-                event,
-                responder,
-                kind,
-            },
-        );
+        let registered = {
+            let mut map = self.inner.sessions.lock().await;
+            let mut approvals = self.inner.approvals.lock().await;
+            let can_register = if let Some(expected_cid) = expected_conn_id {
+                map.get(session_id).is_some_and(|sess| {
+                    sess.active_conn_id == Some(expected_cid)
+                        && sess.live.is_some()
+                        && (sess.compaction_started
+                            || matches!(
+                                sess.state.header.status,
+                                SessionStatus::Running
+                                    | SessionStatus::Connecting
+                                    | SessionStatus::NeedsPermission
+                            ))
+                })
+            } else {
+                true
+            };
+            if !can_register {
+                false
+            } else {
+                if let Some(sess) = map.get_mut(session_id) {
+                    match event.kind {
+                        ApprovalKind::Permission => sess.state.header.has_pending_permission = true,
+                        ApprovalKind::Question => sess.state.header.has_pending_question = true,
+                        ApprovalKind::CrossSessionDispatch => {}
+                    }
+                    sess.state.header.status = SessionStatus::NeedsPermission;
+                    sess.state.header.activity_state = AgentActivityState::NeedsPermission;
+                    self.push_ops_and_maybe_flush(
+                        sess,
+                        vec![TranscriptDeltaOp::StatusUpdate {
+                            status: SessionStatus::NeedsPermission,
+                            activity_state: AgentActivityState::NeedsPermission,
+                            detail: None,
+                            last_stop_reason: None,
+                        }],
+                    );
+                }
+                approvals.insert(
+                    approval_id,
+                    PendingApprovalEntry {
+                        event,
+                        responder,
+                        kind,
+                    },
+                );
+                true
+            }
+        };
+        if !registered {
+            return;
+        }
         self.emit_approval_requested(&event_for_emit);
     }
 }

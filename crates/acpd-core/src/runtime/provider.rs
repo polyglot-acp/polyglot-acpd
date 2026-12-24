@@ -328,7 +328,7 @@ impl AcpdEngine {
         let mut child = connected.child;
         let client = AcpClient::new(connected.peer);
         let auth_sid = format!("provider_auth:{}", manifest.id);
-        self.spawn_peer_event_pump(auth_sid.clone(), connected.events);
+        self.spawn_peer_event_pump(auth_sid.clone(), None, connected.events);
 
         let stderr_pump = connected.stderr.map(|mut rx| {
             let engine = self.clone();

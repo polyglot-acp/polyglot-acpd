@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use serde_json::json;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::acp::{ContentBlock, SessionPromptResult, StopReason};
@@ -19,10 +20,11 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
 
+use super::connection::ConnectOwner;
 use super::hook::BeforePromptHookOutcome;
 use super::{
-    new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, PendingBoundaryCompaction,
-    QueuedPrompt,
+    new_msg_id, AcpdEngine, CompactionInterrupt, LiveAgentHandle, ManagedSession,
+    PendingBoundaryCompaction, QueuedPrompt, TurnInterrupt,
 };
 
 impl AcpdEngine {
@@ -66,9 +68,20 @@ impl AcpdEngine {
                                 | SessionStatus::NeedsPermission
                         )
                     {
-                        disconnect_live = sess.live.take();
-                        sess.live_synced_up_to_entry_id = None;
-                        sess.state.header.is_connected = false;
+                        disconnect_live = sess.detach_live();
+                        if disconnect_live.is_some() {
+                            let now = now_rfc3339();
+                            let mut ops = sess.state.finalize_all_open_entries(
+                                &now,
+                                crate::acp::ToolCallStatus::Failed,
+                            );
+                            if sess.semantic.take_background_dirty() {
+                                ops.push(sess.background_tasks_replace_op());
+                            }
+                            if !ops.is_empty() {
+                                self.push_ops_and_maybe_flush(sess, ops);
+                            }
+                        }
                     }
                 }
             }
@@ -166,47 +179,191 @@ impl AcpdEngine {
                     return;
                 }
                 if req.dispatch_mode == PromptDispatchMode::Steer && req.force_interrupt {
-                    let (client_opt, acp_sid_opt) = {
+                    enum CompactSteerAction {
+                        Interrupt {
+                            client_opt: Option<crate::client::AcpClient>,
+                            acp_sid_opt: Option<String>,
+                            compact_cancel_tx: Option<oneshot::Sender<CompactionInterrupt>>,
+                            snap_turn_gen: u64,
+                            snap_compact_gen: u64,
+                            drained_approvals: Vec<super::PendingApprovalEntry>,
+                        },
+                        DispatchNow(u64),
+                        Queued,
+                        NotFound,
+                    }
+                    let action = {
                         let mut map = self.inner.sessions.lock().await;
-                        let Some(sess) = map.get_mut(&req.session_id) else {
+                        match map.get_mut(&req.session_id) {
+                            None => CompactSteerAction::NotFound,
+                            Some(sess) if sess.compacting => {
+                                let compact_tx = sess.active_compaction_cancel.take();
+                                // If compaction was pre-reserved by `handle_session_compact` before
+                                // `execute_session_compaction` started (`!sess.compaction_started`),
+                                // release it immediately so `force_interrupt` steer executes right
+                                // away while the stale compaction task sees mismatched gen and exits.
+                                if !sess.compaction_started {
+                                    if let Some(tx) = compact_tx {
+                                        let _ = tx.send(CompactionInterrupt::ForceSteer);
+                                    }
+                                    sess.compacting = false;
+                                    sess.compaction_started = false;
+                                    sess.active_compaction_gen = None;
+                                    if let Some(reserved_gen) = try_reserve_turn_status(sess) {
+                                        CompactSteerAction::DispatchNow(reserved_gen)
+                                    } else {
+                                        sess.queued_prompts.push_back(item.clone());
+                                        sess.state.header.queued_prompt_count =
+                                            sess.queued_prompts.len() as u32;
+                                        let qop = sess.queue_replace_op();
+                                        self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                        CompactSteerAction::Queued
+                                    }
+                                } else {
+                                    sess.steer_buffer.push_back(item.clone());
+                                    sess.steer_phase = SteerPhase::Cancelling;
+                                    let mut ops = vec![sess.steer_state_update_op()];
+                                    let drained_approvals = self
+                                        .drain_approvals_for_interrupt_under_sessions_lock(
+                                            &req.session_id,
+                                            sess,
+                                            &mut ops,
+                                        )
+                                        .await;
+                                    self.push_ops_and_maybe_flush(sess, ops);
+                                    CompactSteerAction::Interrupt {
+                                        client_opt: sess.live.as_ref().map(|l| l.client.clone()),
+                                        acp_sid_opt: sess.state.acp_session_id.clone(),
+                                        compact_cancel_tx: compact_tx,
+                                        snap_turn_gen: sess.active_turn_gen,
+                                        snap_compact_gen: sess.compaction_gen,
+                                        drained_approvals,
+                                    }
+                                }
+                            }
+                            Some(sess) => {
+                                if let Some(reserved_gen) = try_reserve_turn_status(sess) {
+                                    CompactSteerAction::DispatchNow(reserved_gen)
+                                } else {
+                                    sess.queued_prompts.push_back(item.clone());
+                                    sess.state.header.queued_prompt_count =
+                                        sess.queued_prompts.len() as u32;
+                                    let qop = sess.queue_replace_op();
+                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                    CompactSteerAction::Queued
+                                }
+                            }
+                        }
+                    };
+                    match action {
+                        CompactSteerAction::NotFound => {
                             self.emit_error(
                                 corr_id,
                                 "session_not_found",
                                 format!("session \"{}\" not found", req.session_id),
                             );
                             return;
-                        };
-                        sess.steer_buffer.push_back(item);
-                        sess.steer_phase = SteerPhase::Cancelling;
-                        let sop = sess.steer_state_update_op();
-                        self.push_ops_and_maybe_flush(sess, vec![sop]);
-                        (
-                            sess.live.as_ref().map(|l| l.client.clone()),
-                            sess.state.acp_session_id.clone(),
-                        )
-                    };
-                    if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
-                        let _ = client.cancel(&acp_sid).await;
+                        }
+                        CompactSteerAction::DispatchNow(reserved_gen) => {
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
+                            let engine = self.clone();
+                            let session_id = req.session_id;
+                            tokio::spawn(async move {
+                                engine.run_prompt_turn(session_id, item, reserved_gen).await;
+                            });
+                            return;
+                        }
+                        CompactSteerAction::Queued => {
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+                            return;
+                        }
+                        CompactSteerAction::Interrupt {
+                            client_opt,
+                            acp_sid_opt,
+                            compact_cancel_tx,
+                            snap_turn_gen,
+                            snap_compact_gen,
+                            drained_approvals,
+                        } => {
+                            if !drained_approvals.is_empty() {
+                                self.finish_cancelled_approvals(drained_approvals).await;
+                            }
+                            let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
+                            if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
+                                let _ = tokio::time::timeout(cancel_grace, client.cancel(&acp_sid))
+                                    .await;
+                            }
+                            let delivered = compact_cancel_tx
+                                .is_some_and(|tx| tx.send(CompactionInterrupt::ForceSteer).is_ok());
+                            if !delivered {
+                                let engine = self.clone();
+                                let sid = req.session_id.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(cancel_grace).await;
+                                    engine
+                                        .force_settle_cancelled_if_unchanged_inner(
+                                            &sid,
+                                            snap_turn_gen,
+                                            snap_compact_gen,
+                                            true,
+                                        )
+                                        .await;
+                                });
+                            }
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(
+                                corr_id,
+                                Some("steer_cancelling".to_string()),
+                                None,
+                                extra,
+                            );
+                            return;
+                        }
                     }
-                    let mut extra = BTreeMap::new();
-                    if let Some(id) = cmid {
-                        extra.insert("clientMessageId".to_string(), json!(id));
+                }
+                let reserved_gen = {
+                    let mut map = self.inner.sessions.lock().await;
+                    match map.get_mut(&req.session_id) {
+                        Some(sess) => {
+                            if let Some(gen) = try_reserve_turn_status(sess) {
+                                Some(gen)
+                            } else {
+                                sess.queued_prompts.push_back(item.clone());
+                                sess.state.header.queued_prompt_count =
+                                    sess.queued_prompts.len() as u32;
+                                let qop = sess.queue_replace_op();
+                                self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                None
+                            }
+                        }
+                        None => None,
                     }
-                    self.emit_ack_extra(corr_id, Some("steer_cancelling".to_string()), None, extra);
-                    return;
-                }
-                let mut map = self.inner.sessions.lock().await;
-                if let Some(sess) = map.get_mut(&req.session_id) {
-                    sess.queued_prompts.push_back(item);
-                    sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
-                    let qop = sess.queue_replace_op();
-                    self.push_ops_and_maybe_flush(sess, vec![qop]);
-                }
+                };
                 let mut extra = BTreeMap::new();
                 if let Some(id) = cmid {
                     extra.insert("clientMessageId".to_string(), json!(id));
                 }
-                self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+                if let Some(gen) = reserved_gen {
+                    self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
+                    let engine = self.clone();
+                    let session_id = req.session_id;
+                    tokio::spawn(async move {
+                        engine.run_prompt_turn(session_id, item, gen).await;
+                    });
+                } else {
+                    self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+                }
                 return;
             }
             match req.dispatch_mode {
@@ -278,9 +435,18 @@ impl AcpdEngine {
                             } else {
                                 item.blocks.clone()
                             };
-                            let mut steer_res = client
-                                .steer_prompt(&acp_sid, blocks.clone(), &primary_method)
-                                .await;
+                            let rpc_timeout = self.inner.config.runtime.timeouts.control_rpc;
+                            let mut steer_res = match tokio::time::timeout(
+                                rpc_timeout,
+                                client.steer_prompt(&acp_sid, blocks.clone(), &primary_method),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(AcpdError::Timeout(
+                                    "native steer RPC timed out".to_string(),
+                                )),
+                            };
                             if matches!(steer_res, Ok(SteerOutcome::UnsupportedMethod)) {
                                 let fallback_method = self
                                     .find_manifest(&agent_id)
@@ -288,7 +454,17 @@ impl AcpdEngine {
                                     .map(|m| m.extensions.default_steer_method.clone())
                                     .filter(|m| !m.trim().is_empty() && m != &primary_method);
                                 if let Some(fm) = fallback_method {
-                                    steer_res = client.steer_prompt(&acp_sid, blocks, &fm).await;
+                                    steer_res = match tokio::time::timeout(
+                                        rpc_timeout,
+                                        client.steer_prompt(&acp_sid, blocks, &fm),
+                                    )
+                                    .await
+                                    {
+                                        Ok(r) => r,
+                                        Err(_) => Err(AcpdError::Timeout(
+                                            "fallback native steer RPC timed out".to_string(),
+                                        )),
+                                    };
                                 }
                             }
 
@@ -326,12 +502,12 @@ impl AcpdEngine {
                                     // Agent turn finished concurrently before steer landed;
                                     // fall through cleanly to start a normal owned turn if idle,
                                     // or buffer in Tier-2 if another turn is somehow still active.
-                                    let reserved = {
+                                    let reserved_gen = {
                                         let mut map = self.inner.sessions.lock().await;
                                         map.get_mut(&req.session_id)
-                                            .is_some_and(try_reserve_turn_status)
+                                            .and_then(try_reserve_turn_status)
                                     };
-                                    if reserved {
+                                    if let Some(gen) = reserved_gen {
                                         let mut extra = BTreeMap::new();
                                         if let Some(id) = cmid {
                                             extra.insert("clientMessageId".to_string(), json!(id));
@@ -345,7 +521,7 @@ impl AcpdEngine {
                                         let engine = self.clone();
                                         let session_id = req.session_id;
                                         tokio::spawn(async move {
-                                            engine.run_prompt_turn(session_id, item).await;
+                                            engine.run_prompt_turn(session_id, item, gen).await;
                                         });
                                         return;
                                     }
@@ -360,51 +536,356 @@ impl AcpdEngine {
 
                     // Tier 2: Dedicated `steer_buffer` + Tool-Boundary graceful interrupt +
                     // manual hard-interrupt escalation (ADR-0002).
-                    let (detail, should_cancel_now) = {
+                    enum Tier2SteerAction {
+                        NotFound,
+                        IgnoredEmpty,
+                        DispatchNow(u64),
+                        Queued,
+                        InterruptCompaction {
+                            client_opt: Option<crate::client::AcpClient>,
+                            acp_sid_opt: Option<String>,
+                            compact_cancel_tx: Option<oneshot::Sender<CompactionInterrupt>>,
+                            snap_turn_gen: u64,
+                            snap_compact_gen: u64,
+                            drained_approvals: Vec<super::PendingApprovalEntry>,
+                        },
+                        Steer {
+                            detail: &'static str,
+                            should_cancel_now: bool,
+                            client_opt: Option<crate::client::AcpClient>,
+                            acp_sid_opt: Option<String>,
+                            turn_cancel_tx: Option<oneshot::Sender<TurnInterrupt>>,
+                            snap_turn_gen: u64,
+                            snap_compact_gen: u64,
+                            drained_approvals: Vec<super::PendingApprovalEntry>,
+                        },
+                    }
+                    let tier2_action = {
                         let mut map = self.inner.sessions.lock().await;
-                        let Some(sess) = map.get_mut(&req.session_id) else {
+                        match map.get_mut(&req.session_id) {
+                            None => Tier2SteerAction::NotFound,
+                            Some(sess) if sess.compacting => {
+                                // Compaction started while `before_prompt` hook or Tier-1 steer
+                                // was in flight: preserve the invariant that only explicit
+                                // `force_interrupt` cancels active compaction; normal steers
+                                // queue FIFO to run cleanly after compaction settles.
+                                if req.force_interrupt {
+                                    let compact_tx = sess.active_compaction_cancel.take();
+                                    if !sess.compaction_started {
+                                        if let Some(tx) = compact_tx {
+                                            let _ = tx.send(CompactionInterrupt::ForceSteer);
+                                        }
+                                        sess.compacting = false;
+                                        sess.compaction_started = false;
+                                        sess.active_compaction_gen = None;
+                                        if has_prompt_content {
+                                            if let Some(gen) = try_reserve_turn_status(sess) {
+                                                Tier2SteerAction::DispatchNow(gen)
+                                            } else {
+                                                sess.queued_prompts.push_back(item.clone());
+                                                sess.state.header.queued_prompt_count =
+                                                    sess.queued_prompts.len() as u32;
+                                                let qop = sess.queue_replace_op();
+                                                self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                                Tier2SteerAction::Queued
+                                            }
+                                        } else {
+                                            Tier2SteerAction::IgnoredEmpty
+                                        }
+                                    } else {
+                                        if has_prompt_content {
+                                            sess.steer_buffer.push_back(item.clone());
+                                        }
+                                        sess.steer_phase = SteerPhase::Cancelling;
+                                        let mut ops = vec![sess.steer_state_update_op()];
+                                        let drained_approvals = self
+                                            .drain_approvals_for_interrupt_under_sessions_lock(
+                                                &req.session_id,
+                                                sess,
+                                                &mut ops,
+                                            )
+                                            .await;
+                                        self.push_ops_and_maybe_flush(sess, ops);
+                                        Tier2SteerAction::InterruptCompaction {
+                                            client_opt: sess
+                                                .live
+                                                .as_ref()
+                                                .map(|l| l.client.clone()),
+                                            acp_sid_opt: sess.state.acp_session_id.clone(),
+                                            compact_cancel_tx: compact_tx,
+                                            snap_turn_gen: sess.active_turn_gen,
+                                            snap_compact_gen: sess.compaction_gen,
+                                            drained_approvals,
+                                        }
+                                    }
+                                } else if has_prompt_content {
+                                    sess.queued_prompts.push_back(item.clone());
+                                    sess.state.header.queued_prompt_count =
+                                        sess.queued_prompts.len() as u32;
+                                    let qop = sess.queue_replace_op();
+                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                    Tier2SteerAction::Queued
+                                } else {
+                                    Tier2SteerAction::IgnoredEmpty
+                                }
+                            }
+                            Some(sess) => {
+                                let still_running = matches!(
+                                    sess.state.header.status,
+                                    SessionStatus::Running
+                                        | SessionStatus::Connecting
+                                        | SessionStatus::NeedsPermission
+                                );
+                                if !still_running && !has_prompt_content {
+                                    // Turn already settled to Idle before this empty escalation
+                                    // acquired the lock: avoid flipping `steer_phase` on Idle.
+                                    Tier2SteerAction::IgnoredEmpty
+                                } else if has_prompt_content {
+                                    if let Some(gen) = try_reserve_turn_status(sess) {
+                                        // Turn settled while attachments or Tier-1 steer ran: dispatch
+                                        // immediately instead of stranding in `steer_buffer`.
+                                        Tier2SteerAction::DispatchNow(gen)
+                                    } else {
+                                        let escalate = req.force_interrupt
+                                            || sess.steer_phase == SteerPhase::AwaitingToolBoundary;
+                                        if sess.pending_compaction.as_ref().is_some_and(|p| {
+                                            p.trigger == crate::acp::CompactionTrigger::Auto
+                                        }) {
+                                            sess.pending_compaction = None;
+                                        }
+                                        sess.steer_buffer.push_back(item.clone());
+                                        let has_fg_tools =
+                                            sess.semantic.has_active_foreground_tools();
+                                        let (next_phase, detail, cancel_now) =
+                                            if !has_fg_tools || escalate {
+                                                (SteerPhase::Cancelling, "steer_cancelling", true)
+                                            } else {
+                                                (
+                                                    SteerPhase::AwaitingToolBoundary,
+                                                    "steer_awaiting_tool_boundary",
+                                                    false,
+                                                )
+                                            };
+                                        sess.steer_phase = next_phase;
+                                        let mut ops = vec![sess.steer_state_update_op()];
+                                        let (tx, drained_approvals) = if cancel_now {
+                                            let tx = sess.active_turn_cancel.take();
+                                            let drained = self
+                                                .drain_approvals_for_interrupt_under_sessions_lock(
+                                                    &req.session_id,
+                                                    sess,
+                                                    &mut ops,
+                                                )
+                                                .await;
+                                            (tx, drained)
+                                        } else {
+                                            (None, Vec::new())
+                                        };
+                                        self.push_ops_and_maybe_flush(sess, ops);
+                                        Tier2SteerAction::Steer {
+                                            detail,
+                                            should_cancel_now: cancel_now,
+                                            client_opt: sess
+                                                .live
+                                                .as_ref()
+                                                .map(|l| l.client.clone()),
+                                            acp_sid_opt: sess.state.acp_session_id.clone(),
+                                            turn_cancel_tx: tx,
+                                            snap_turn_gen: sess.active_turn_gen,
+                                            snap_compact_gen: sess.compaction_gen,
+                                            drained_approvals,
+                                        }
+                                    }
+                                } else {
+                                    let escalate = req.force_interrupt
+                                        || sess.steer_phase == SteerPhase::AwaitingToolBoundary;
+                                    // Explicit user steering preempts any unattended auto-compaction
+                                    // pending for the next tool boundary.
+                                    if sess.pending_compaction.as_ref().is_some_and(|p| {
+                                        p.trigger == crate::acp::CompactionTrigger::Auto
+                                    }) {
+                                        sess.pending_compaction = None;
+                                    }
+                                    let has_fg_tools = sess.semantic.has_active_foreground_tools();
+                                    let (next_phase, detail, cancel_now) =
+                                        if !has_fg_tools || escalate {
+                                            (SteerPhase::Cancelling, "steer_cancelling", true)
+                                        } else {
+                                            (
+                                                SteerPhase::AwaitingToolBoundary,
+                                                "steer_awaiting_tool_boundary",
+                                                false,
+                                            )
+                                        };
+                                    sess.steer_phase = next_phase;
+                                    let mut ops = vec![sess.steer_state_update_op()];
+                                    let (tx, drained_approvals) = if cancel_now {
+                                        let tx = sess.active_turn_cancel.take();
+                                        let drained = self
+                                            .drain_approvals_for_interrupt_under_sessions_lock(
+                                                &req.session_id,
+                                                sess,
+                                                &mut ops,
+                                            )
+                                            .await;
+                                        (tx, drained)
+                                    } else {
+                                        (None, Vec::new())
+                                    };
+                                    self.push_ops_and_maybe_flush(sess, ops);
+                                    Tier2SteerAction::Steer {
+                                        detail,
+                                        should_cancel_now: cancel_now,
+                                        client_opt: sess.live.as_ref().map(|l| l.client.clone()),
+                                        acp_sid_opt: sess.state.acp_session_id.clone(),
+                                        turn_cancel_tx: tx,
+                                        snap_turn_gen: sess.active_turn_gen,
+                                        snap_compact_gen: sess.compaction_gen,
+                                        drained_approvals,
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    let (
+                        detail,
+                        should_cancel_now,
+                        fresh_client_opt,
+                        fresh_acp_sid_opt,
+                        turn_cancel_tx,
+                        snap_turn_gen,
+                        snap_compact_gen,
+                        drained_approvals,
+                    ) = match tier2_action {
+                        Tier2SteerAction::NotFound => {
                             self.emit_error(
                                 corr_id,
                                 "session_not_found",
                                 format!("session \"{}\" not found", req.session_id),
                             );
                             return;
-                        };
-                        let escalate = req.force_interrupt
-                            || sess.steer_phase == SteerPhase::AwaitingToolBoundary;
-                        // Explicit user steering preempts any unattended auto-compaction pending
-                        // for the next tool boundary.
-                        if sess
-                            .pending_compaction
-                            .as_ref()
-                            .is_some_and(|p| p.trigger == crate::acp::CompactionTrigger::Auto)
-                        {
-                            sess.pending_compaction = None;
                         }
-                        if has_prompt_content {
-                            sess.steer_buffer.push_back(item);
+                        Tier2SteerAction::IgnoredEmpty => {
+                            self.emit_ack(corr_id, Some("ignored_empty".to_string()), None);
+                            return;
                         }
-                        let has_fg_tools = sess.semantic.has_active_foreground_tools();
-                        let (next_phase, detail, cancel_now) = if !has_fg_tools || escalate {
-                            (SteerPhase::Cancelling, "steer_cancelling", true)
-                        } else {
-                            (
-                                SteerPhase::AwaitingToolBoundary,
-                                "steer_awaiting_tool_boundary",
-                                false,
-                            )
-                        };
-                        sess.steer_phase = next_phase;
-                        let sop = sess.steer_state_update_op();
-                        self.push_ops_and_maybe_flush(sess, vec![sop]);
-                        (detail, cancel_now)
+                        Tier2SteerAction::Queued => {
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+                            return;
+                        }
+                        Tier2SteerAction::InterruptCompaction {
+                            client_opt,
+                            acp_sid_opt,
+                            compact_cancel_tx,
+                            snap_turn_gen,
+                            snap_compact_gen,
+                            drained_approvals,
+                        } => {
+                            if !drained_approvals.is_empty() {
+                                self.finish_cancelled_approvals(drained_approvals).await;
+                            }
+                            let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
+                            if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
+                                let _ = tokio::time::timeout(cancel_grace, client.cancel(&acp_sid))
+                                    .await;
+                            }
+                            let delivered = compact_cancel_tx
+                                .is_some_and(|tx| tx.send(CompactionInterrupt::ForceSteer).is_ok());
+                            if !delivered {
+                                let engine = self.clone();
+                                let sid = req.session_id.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(cancel_grace).await;
+                                    engine
+                                        .force_settle_cancelled_if_unchanged_inner(
+                                            &sid,
+                                            snap_turn_gen,
+                                            snap_compact_gen,
+                                            true,
+                                        )
+                                        .await;
+                                });
+                            }
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(
+                                corr_id,
+                                Some("steer_cancelling".to_string()),
+                                None,
+                                extra,
+                            );
+                            return;
+                        }
+                        Tier2SteerAction::DispatchNow(reserved_gen) => {
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
+                            let engine = self.clone();
+                            let session_id = req.session_id;
+                            tokio::spawn(async move {
+                                engine.run_prompt_turn(session_id, item, reserved_gen).await;
+                            });
+                            return;
+                        }
+                        Tier2SteerAction::Steer {
+                            detail,
+                            should_cancel_now,
+                            client_opt: fresh_client_opt,
+                            acp_sid_opt: fresh_acp_sid_opt,
+                            turn_cancel_tx,
+                            snap_turn_gen,
+                            snap_compact_gen,
+                            drained_approvals,
+                        } => (
+                            detail,
+                            should_cancel_now,
+                            fresh_client_opt,
+                            fresh_acp_sid_opt,
+                            turn_cancel_tx,
+                            snap_turn_gen,
+                            snap_compact_gen,
+                            drained_approvals,
+                        ),
                     };
 
                     if should_cancel_now {
-                        self.cancel_pending_approvals_for_session(&req.session_id)
-                            .await;
-                        if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
-                            let _ = client.cancel(&acp_sid).await;
+                        if !drained_approvals.is_empty() {
+                            self.finish_cancelled_approvals(drained_approvals).await;
+                        }
+                        let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
+                        if let (Some(client), Some(acp_sid)) = (fresh_client_opt, fresh_acp_sid_opt)
+                        {
+                            let _ =
+                                tokio::time::timeout(cancel_grace, client.cancel(&acp_sid)).await;
+                        }
+                        let delivered = turn_cancel_tx
+                            .is_some_and(|tx| tx.send(TurnInterrupt::ForceSteer).is_ok());
+                        if !delivered {
+                            // No active turn waiter received the interrupt (e.g. orphaned
+                            // `Running` session or mid-hook wait); arm a bounded fallback
+                            // watchdog that force-settles and dispatches the steered prompt.
+                            let engine = self.clone();
+                            let sid = req.session_id.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(cancel_grace).await;
+                                engine
+                                    .force_settle_cancelled_if_unchanged_inner(
+                                        &sid,
+                                        snap_turn_gen,
+                                        snap_compact_gen,
+                                        true,
+                                    )
+                                    .await;
+                            });
                         }
                     }
 
@@ -420,18 +901,38 @@ impl AcpdEngine {
                         self.emit_ack(corr_id, Some("ignored_empty".to_string()), None);
                         return;
                     }
-                    let mut map = self.inner.sessions.lock().await;
-                    if let Some(sess) = map.get_mut(&req.session_id) {
-                        sess.queued_prompts.push_back(item);
-                        sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
-                        let qop = sess.queue_replace_op();
-                        self.push_ops_and_maybe_flush(sess, vec![qop]);
-                    }
+                    let reserved_gen = {
+                        let mut map = self.inner.sessions.lock().await;
+                        match map.get_mut(&req.session_id) {
+                            Some(sess) => {
+                                if let Some(gen) = try_reserve_turn_status(sess) {
+                                    Some(gen)
+                                } else {
+                                    sess.queued_prompts.push_back(item.clone());
+                                    sess.state.header.queued_prompt_count =
+                                        sess.queued_prompts.len() as u32;
+                                    let qop = sess.queue_replace_op();
+                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    };
                     let mut extra = BTreeMap::new();
                     if let Some(id) = cmid {
                         extra.insert("clientMessageId".to_string(), json!(id));
                     }
-                    self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+                    if let Some(gen) = reserved_gen {
+                        self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
+                        let engine = self.clone();
+                        let session_id = req.session_id;
+                        tokio::spawn(async move {
+                            engine.run_prompt_turn(session_id, item, gen).await;
+                        });
+                    } else {
+                        self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
+                    }
                     return;
                 }
             }
@@ -449,7 +950,7 @@ impl AcpdEngine {
         // Atomically reserve turn execution under the sessions lock before spawning
         // `run_prompt_turn` so concurrent prompts arriving while `before_prompt`
         // awaits a Host RPC are FIFO-queued instead of racing into parallel turns.
-        let reserved = {
+        let reserved_gen = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -459,14 +960,14 @@ impl AcpdEngine {
                 );
                 return;
             };
-            if try_reserve_turn_status(sess) {
-                true
+            if let Some(gen) = try_reserve_turn_status(sess) {
+                Some(gen)
             } else {
                 sess.queued_prompts.push_back(item.clone());
                 sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
                 let qop = sess.queue_replace_op();
                 self.push_ops_and_maybe_flush(sess, vec![qop]);
-                false
+                None
             }
         };
 
@@ -474,30 +975,86 @@ impl AcpdEngine {
         if let Some(id) = cmid {
             extra.insert("clientMessageId".to_string(), json!(id));
         }
-        if !reserved {
+        let Some(reserved_gen) = reserved_gen else {
             self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
             return;
-        }
+        };
         self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
         let engine = self.clone();
         let session_id = req.session_id;
         tokio::spawn(async move {
-            engine.run_prompt_turn(session_id, item).await;
+            engine.run_prompt_turn(session_id, item, reserved_gen).await;
         });
     }
 
     pub(super) async fn handle_prompt_cancel(&self, corr_id: String, req: PromptCancelRequest) {
-        self.cancel_pending_approvals_for_session(&req.session_id)
-            .await;
-        let (client_opt, acp_sid_opt) = {
+        // Persist cancel intent (`cancel_before_turn_start`, taken cancel senders, cleared steer)
+        // under `self.inner.sessions` FIRST before waking pending `before_prompt` hooks so a
+        // `FailOpen` hook returning `Continue` on a hot session always observes
+        // `cancel_before_turn_start == true` in Step 1.
+        let (
+            client_opt,
+            acp_sid_opt,
+            compact_cancel_tx,
+            turn_cancel_tx,
+            was_active,
+            snap_turn_gen,
+            snap_compact_gen,
+            has_live,
+            drained_approvals,
+        ) = {
             let mut map = self.inner.sessions.lock().await;
             match map.get_mut(&req.session_id) {
                 Some(sess) => {
                     let mut ops = Vec::new();
+                    let was_active = sess.compacting
+                        || sess.state.usage.compaction_in_progress
+                        || matches!(
+                            sess.state.header.status,
+                            SessionStatus::Running
+                                | SessionStatus::Connecting
+                                | SessionStatus::NeedsPermission
+                        );
+                    let snap_turn_gen = sess.active_turn_gen;
+                    let snap_compact_gen = sess.compaction_gen;
+                    let has_live = sess.live.is_some();
+                    sess.replaying_load = false;
                     sess.foreground_yield_tx = None;
                     sess.detached_bg_wait_gen = None;
                     sess.pending_compaction = None;
                     sess.mid_turn_auto_compact_streak = 0;
+                    let mut compact_tx = sess.active_compaction_cancel.take();
+                    let turn_tx = sess.active_turn_cancel.take();
+                    // If compaction was pre-reserved by `handle_session_compact` before
+                    // `execute_session_compaction` started (`!sess.compaction_started`), release
+                    // `compacting` and `active_compaction_gen` immediately and notify its channel
+                    // in-place (clearing `compact_tx`) so the stale task observes the generation
+                    // mismatch and exits without falsely suppressing the cancel safety watchdog
+                    // or arming a spurious watchdog/flag on an already-Idle session.
+                    if sess.compacting && !sess.compaction_started {
+                        if let Some(tx) = compact_tx.take() {
+                            let _ = tx.send(CompactionInterrupt::UserCancelled);
+                        }
+                        sess.compacting = false;
+                        sess.compaction_started = false;
+                        sess.active_compaction_gen = None;
+                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        });
+                    }
+                    let still_active_after_release = sess.compacting
+                        || sess.state.usage.compaction_in_progress
+                        || matches!(
+                            sess.state.header.status,
+                            SessionStatus::Running
+                                | SessionStatus::Connecting
+                                | SessionStatus::NeedsPermission
+                        );
+                    if still_active_after_release && turn_tx.is_none() && compact_tx.is_none() {
+                        // Guard against a `FailOpen` `before_prompt` hook returning `Continue`
+                        // after user cancellation on a hot session (`has_live == true`).
+                        sess.cancel_before_turn_start = true;
+                    }
                     // Explicit user Stop clears any pending steer buffer and pauses the FIFO queue.
                     if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
                         sess.steer_buffer.clear();
@@ -509,21 +1066,235 @@ impl AcpdEngine {
                         sess.queue_pause_reason = Some("cancelled".to_string());
                         ops.push(sess.queue_replace_op());
                     }
+                    // Drain pending approvals atomically under `sessions -> approvals` ONLY when
+                    // the session remains active so a redundant idle `prompt.cancel` (or pure
+                    // pre-reserved compaction release on an Idle session) cannot race and cancel
+                    // an approval belonging to a newly started turn.
+                    let drained = if still_active_after_release {
+                        self.drain_approvals_for_interrupt_under_sessions_lock(
+                            &req.session_id,
+                            sess,
+                            &mut ops,
+                        )
+                        .await
+                    } else {
+                        Vec::new()
+                    };
                     if !ops.is_empty() {
                         self.push_ops_and_maybe_flush(sess, ops);
+                        if let Some(batch) =
+                            sess.coalescer.flush(&req.session_id, sess.state.next_seq())
+                        {
+                            sess.delta_ring.push(batch.clone());
+                            self.emit_delta(batch);
+                        }
                     }
                     (
                         sess.live.as_ref().map(|l| l.client.clone()),
                         sess.state.acp_session_id.clone(),
+                        compact_tx,
+                        turn_tx,
+                        still_active_after_release && was_active,
+                        snap_turn_gen,
+                        snap_compact_gen,
+                        has_live,
+                        drained,
                     )
                 }
-                None => (None, None),
+                None => (None, None, None, None, false, 0, 0, false, Vec::new()),
             }
         };
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
+        }
+        self.cancel_pending_hooks_for_session(&req.session_id).await;
+        let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
         if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
-            let _ = client.cancel(&acp_sid).await;
+            let _ = tokio::time::timeout(cancel_grace, client.cancel(&acp_sid)).await;
+        }
+        let mut delivered_to_waiter = false;
+        if let Some(tx) = compact_cancel_tx {
+            if tx.send(CompactionInterrupt::UserCancelled).is_ok() {
+                delivered_to_waiter = true;
+            }
+        }
+        if let Some(tx) = turn_cancel_tx {
+            if tx.send(TurnInterrupt::UserCancelled).is_ok() {
+                delivered_to_waiter = true;
+            }
+        }
+        // Universal Cancel Safety Watchdog: if the session is in any active state
+        // (`Running` / `Connecting` / `NeedsPermission` / `compacting`) without an active
+        // waiter listening to the cancel channel (e.g. reactive wakeup, repeated cancel click,
+        // or orphaned running state), guarantee bounded settlement to `Idle` (`Cancelled`).
+        if was_active && !delivered_to_waiter {
+            if !has_live {
+                self.force_settle_cancelled_if_unchanged(
+                    &req.session_id,
+                    snap_turn_gen,
+                    snap_compact_gen,
+                )
+                .await;
+            } else {
+                let engine = self.clone();
+                let sid = req.session_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(cancel_grace).await;
+                    engine
+                        .force_settle_cancelled_if_unchanged(&sid, snap_turn_gen, snap_compact_gen)
+                        .await;
+                });
+            }
         }
         self.emit_ack(corr_id, Some("cancel_sent".to_string()), None);
+    }
+
+    /// Universal Cancel Safety Watchdog settlement: if the session is still stuck in any active
+    /// state with the exact same turn and compaction generations after `cancel_grace`, detach and
+    /// tear down the wedged live handle and force-settle all open entries back to `Idle`.
+    pub(super) async fn force_settle_cancelled_if_unchanged(
+        &self,
+        session_id: &str,
+        snap_turn_gen: u64,
+        snap_compact_gen: u64,
+    ) {
+        self.force_settle_cancelled_if_unchanged_inner(
+            session_id,
+            snap_turn_gen,
+            snap_compact_gen,
+            false,
+        )
+        .await;
+    }
+
+    async fn force_settle_cancelled_if_unchanged_inner(
+        &self,
+        session_id: &str,
+        snap_turn_gen: u64,
+        snap_compact_gen: u64,
+        dispatch_steered: bool,
+    ) {
+        let settled = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(session_id) else {
+                return;
+            };
+            if sess.active_turn_gen != snap_turn_gen || sess.compaction_gen != snap_compact_gen {
+                return;
+            }
+            let still_active = sess.compacting
+                || sess.state.usage.compaction_in_progress
+                || matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                );
+            if !still_active {
+                return;
+            }
+            // Detach live handle FIRST so closing/killing the child cannot race via `PeerEvent::Closed`
+            // and any concurrent `register_and_emit_approval` sees `active_conn_id == None`.
+            let live = sess.detach_live();
+            sess.state.acp_session_id = None;
+            sess.state.header.has_pending_permission = false;
+            sess.state.header.has_pending_question = false;
+            // Signal any cancel senders that registered between watchdog arming and firing so
+            // waiters abort promptly as `AlreadySettledExternally` rather than seeing dropped senders.
+            if let Some(tx) = sess.active_compaction_cancel.take() {
+                let _ = tx.send(CompactionInterrupt::Disconnected);
+            }
+            if let Some(tx) = sess.active_turn_cancel.take() {
+                let _ = tx.send(TurnInterrupt::Disconnected);
+            }
+            // Bump turn generation so any lingering task that raced with this watchdog cannot
+            // clobber a newly started turn or overwrite settled `Idle` state.
+            sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+            sess.cancel_before_turn_start = false;
+
+            sess.compacting = false;
+            sess.compaction_started = false;
+            sess.active_compaction_gen = None;
+            sess.foreground_yield_tx = None;
+            sess.detached_bg_wait_gen = None;
+            sess.pending_compaction = None;
+            sess.mid_turn_auto_compact_streak = 0;
+            sess.telemetry.reset();
+
+            let now = now_rfc3339();
+            let cancel_res = SessionPromptResult {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+                meta: None,
+            };
+            let mut ops = sess.state.apply_turn_result(&cancel_res, &now, None);
+            let _ = sess.semantic.on_agent_disconnected();
+            if sess.semantic.take_background_dirty() {
+                ops.push(sess.background_tasks_replace_op());
+            }
+            let mut usage_dirty = false;
+            if sess.state.usage.compaction_in_progress {
+                sess.state.usage.compaction_in_progress = false;
+                usage_dirty = true;
+            }
+            if sess.state.usage.live_tps.take().is_some() {
+                usage_dirty = true;
+            }
+            if usage_dirty {
+                ops.push(TranscriptDeltaOp::UsageUpdate {
+                    usage: sess.state.usage.clone(),
+                });
+            }
+            let steered_next = if dispatch_steered && !sess.steer_buffer.is_empty() {
+                let steered = sess.steer_buffer.pop_front();
+                sess.steer_phase = SteerPhase::Idle;
+                ops.push(sess.steer_state_update_op());
+                match steered {
+                    Some(s) => match try_reserve_turn_status(sess) {
+                        Some(gen) => Some((s, gen)),
+                        None => {
+                            sess.steer_buffer.push_front(s);
+                            ops.push(sess.steer_state_update_op());
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
+                    sess.steer_buffer.clear();
+                    sess.steer_phase = SteerPhase::Idle;
+                    ops.push(sess.steer_state_update_op());
+                }
+                None
+            };
+            self.push_ops_and_maybe_flush(sess, ops);
+            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+                sess.delta_ring.push(batch.clone());
+                self.emit_delta(batch);
+            }
+            // Drain approvals atomically under the canonical `sessions -> approvals` lock order
+            // so a follow-up turn starting immediately after settlement never has its approval
+            // cancelled by this watchdog teardown.
+            let drained_approvals = self
+                .drain_pending_approvals_under_sessions_lock(session_id)
+                .await;
+            (live, steered_next, drained_approvals)
+        };
+        if !settled.2.is_empty() {
+            self.finish_cancelled_approvals(settled.2).await;
+        }
+        self.cancel_pending_hooks_for_session(session_id).await;
+        if let Some(live) = settled.0 {
+            close_live_handle(live).await;
+        }
+        if let Some((steered, reserved_gen)) = settled.1 {
+            let engine = self.clone();
+            let sid = session_id.to_string();
+            tokio::spawn(async move {
+                engine.run_prompt_turn(sid, steered, reserved_gen).await;
+            });
+        }
     }
 
     pub(super) async fn handle_prompt_queue_control(
@@ -531,7 +1302,7 @@ impl AcpdEngine {
         corr_id: String,
         req: PromptQueueControlRequest,
     ) {
-        let mut drain_now: Option<QueuedPrompt> = None;
+        let mut drain_now: Option<(QueuedPrompt, u64)> = None;
         {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
@@ -598,10 +1369,11 @@ impl AcpdEngine {
                 "resume" => {
                     sess.is_queue_paused = false;
                     sess.queue_pause_reason = None;
-                    if try_reserve_turn_status(sess) {
-                        drain_now = sess.queued_prompts.pop_front();
-                        if drain_now.is_none() {
-                            sess.state.header.status = SessionStatus::Idle;
+                    if !sess.queued_prompts.is_empty() {
+                        if let Some(reserved_gen) = try_reserve_turn_status(sess) {
+                            if let Some(item) = sess.queued_prompts.pop_front() {
+                                drain_now = Some((item, reserved_gen));
+                            }
                         }
                     }
                 }
@@ -620,11 +1392,11 @@ impl AcpdEngine {
         }
 
         self.emit_ack(corr_id, Some("queue_updated".to_string()), None);
-        if let Some(item) = drain_now {
+        if let Some((item, reserved_gen)) = drain_now {
             let engine = self.clone();
             let sid = req.session_id;
             tokio::spawn(async move {
-                engine.run_prompt_turn(sid, item).await;
+                engine.run_prompt_turn(sid, item, reserved_gen).await;
             });
         }
     }
@@ -773,9 +1545,62 @@ impl AcpdEngine {
             before_prompt_evaluated: false,
         };
 
+        enum SendToSessionAction {
+            NotFound,
+            Busy,
+            Queued,
+            DispatchNow(u64),
+        }
+        let dispatch_action = {
+            let mut map = self.inner.sessions.lock().await;
+            match map.get_mut(&target_session_id) {
+                None => SendToSessionAction::NotFound,
+                Some(sess) => {
+                    if let Some(gen) = try_reserve_turn_status(sess) {
+                        SendToSessionAction::DispatchNow(gen)
+                    } else if wait_for_turn {
+                        SendToSessionAction::Busy
+                    } else {
+                        sess.queued_prompts.push_back(item.clone());
+                        sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+                        let qop = sess.queue_replace_op();
+                        self.push_ops_and_maybe_flush(sess, vec![qop]);
+                        SendToSessionAction::Queued
+                    }
+                }
+            }
+        };
+        let reserved_gen = match dispatch_action {
+            SendToSessionAction::NotFound => {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{target_session_id}\" not found"),
+                );
+                return;
+            }
+            SendToSessionAction::Busy => {
+                self.emit_error(
+                    corr_id,
+                    "session_busy",
+                    format!(
+                        "session \"{target_session_id}\" is busy; cannot waitForTurn right now"
+                    ),
+                );
+                return;
+            }
+            SendToSessionAction::Queued => {
+                self.emit_ack(corr_id, Some(target_session_id), None);
+                return;
+            }
+            SendToSessionAction::DispatchNow(gen) => gen,
+        };
+
         if wait_for_turn {
             tokio::spawn(async move {
-                engine.run_prompt_turn(sid_clone.clone(), item).await;
+                engine
+                    .run_prompt_turn(sid_clone.clone(), item, reserved_gen)
+                    .await;
                 let last_text = {
                     let map = engine.inner.sessions.lock().await;
                     map.get(&sid_clone).and_then(|s| {
@@ -802,7 +1627,7 @@ impl AcpdEngine {
         } else {
             self.emit_ack(corr_id, Some(target_session_id.clone()), None);
             tokio::spawn(async move {
-                engine.run_prompt_turn(sid_clone, item).await;
+                engine.run_prompt_turn(sid_clone, item, reserved_gen).await;
             });
         }
     }
@@ -811,14 +1636,47 @@ impl AcpdEngine {
         &self,
         session_id: String,
         initial_item: QueuedPrompt,
+        initial_gen: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            let mut next_item = Some(initial_item);
+            let mut next_item: Option<(QueuedPrompt, u64)> = Some((initial_item, initial_gen));
 
-            while let Some(mut item) = next_item.take() {
+            while let Some((mut item, reserved_gen)) = next_item.take() {
+                // Verify ownership against the exact generation stamped by
+                // `try_reserve_turn_status` BEFORE arming `TurnGuard` or invoking `before_prompt`,
+                // preventing a cancelled/disconnected pre-spawn turn from hijacking a newer turn.
+                enum PreHookCheck {
+                    Proceed,
+                    CancelBeforeStart,
+                    Superseded,
+                }
+                let pre_hook_check = {
+                    let map = self.inner.sessions.lock().await;
+                    match map.get(&session_id) {
+                        Some(sess) if sess.active_turn_gen == reserved_gen => {
+                            if sess.cancel_before_turn_start {
+                                PreHookCheck::CancelBeforeStart
+                            } else {
+                                PreHookCheck::Proceed
+                            }
+                        }
+                        _ => PreHookCheck::Superseded,
+                    }
+                };
+                if matches!(pre_hook_check, PreHookCheck::Superseded) {
+                    return;
+                }
+                // Arm RAII liveness guard immediately with `reserved_gen` so even a panic or
+                // abort during Step 0 (`before_prompt` hook) settles the reserved status.
+                let mut turn_guard = TurnGuard::new(self.clone(), session_id.clone(), reserved_gen);
+
                 // 0. Evaluate opt-in `before_prompt` protocol hook (skipped for internal compaction
-                //    continuations and items already evaluated during Tier-1 steer fallback).
-                if !item.suppress_user_entry && !item.before_prompt_evaluated {
+                //    continuations, items already evaluated during Tier-1 steer fallback, or turns
+                //    already marked cancelled before start).
+                if matches!(pre_hook_check, PreHookCheck::Proceed)
+                    && !item.suppress_user_entry
+                    && !item.before_prompt_evaluated
+                {
                     match self
                         .evaluate_before_prompt_hook(&session_id, &item.prompt, &item.blocks)
                         .await
@@ -828,39 +1686,223 @@ impl AcpdEngine {
                             item.before_prompt_evaluated = true;
                         }
                         BeforePromptHookOutcome::Reject { reason } => {
-                            let mut map = self.inner.sessions.lock().await;
-                            if let Some(sess) = map.get_mut(&session_id) {
-                                let now = now_rfc3339();
-                                let detail = format!("Prompt blocked by hook: {reason}");
-                                sess.state.header.status = SessionStatus::Idle;
-                                sess.state.header.activity_state = AgentActivityState::Idle;
-                                sess.state.header.updated_at = Some(now);
-                                let mut ops = vec![TranscriptDeltaOp::StatusUpdate {
-                                    status: SessionStatus::Idle,
-                                    activity_state: AgentActivityState::Idle,
-                                    detail: Some(detail),
-                                    last_stop_reason: None,
-                                }];
-                                if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
-                                    sess.is_queue_paused = true;
-                                    sess.queue_pause_reason = Some("error".to_string());
-                                    ops.push(sess.queue_replace_op());
+                            let (steered_next, scheduled_compaction, drained_approvals) = {
+                                let mut map = self.inner.sessions.lock().await;
+                                if let Some(sess) = map.get_mut(&session_id) {
+                                    if sess.active_turn_gen != reserved_gen {
+                                        drop(map);
+                                        turn_guard.disarm();
+                                        return;
+                                    }
+                                    sess.cancel_before_turn_start = false;
+                                    sess.state.header.has_pending_permission = false;
+                                    sess.state.header.has_pending_question = false;
+                                    let pending_compact = sess.pending_compaction.take();
+                                    let now = now_rfc3339();
+                                    let detail = format!("Prompt blocked by hook: {reason}");
+                                    sess.state.header.status = SessionStatus::Idle;
+                                    sess.state.header.activity_state = AgentActivityState::Idle;
+                                    sess.state.header.updated_at = Some(now);
+                                    let mut ops = vec![TranscriptDeltaOp::StatusUpdate {
+                                        status: SessionStatus::Idle,
+                                        activity_state: AgentActivityState::Idle,
+                                        detail: Some(detail),
+                                        last_stop_reason: None,
+                                    }];
+                                    let mut popped = if !sess.steer_buffer.is_empty() {
+                                        let s = sess.steer_buffer.pop_front();
+                                        sess.steer_phase = SteerPhase::Idle;
+                                        ops.push(sess.steer_state_update_op());
+                                        s
+                                    } else {
+                                        if sess.steer_phase != SteerPhase::Idle {
+                                            sess.steer_phase = SteerPhase::Idle;
+                                            ops.push(sess.steer_state_update_op());
+                                        }
+                                        None
+                                    };
+                                    let scheduled_compaction = pending_compact.and_then(|pc| {
+                                        if pc.cancelling
+                                            && !sess.compacting
+                                            && (popped.is_none()
+                                                || pc.trigger
+                                                    == crate::acp::CompactionTrigger::Manual)
+                                        {
+                                            if let Some(steered) = popped.take() {
+                                                sess.steer_buffer.push_front(steered);
+                                                ops.push(sess.steer_state_update_op());
+                                            }
+                                            try_reserve_compaction(sess)
+                                                .map(|reservation| (pc, reservation))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    let steered = match popped {
+                                        Some(item_s) => match try_reserve_turn_status(sess) {
+                                            Some(next_gen) => Some((item_s, next_gen)),
+                                            None => {
+                                                sess.steer_buffer.push_front(item_s);
+                                                ops.push(sess.steer_state_update_op());
+                                                if scheduled_compaction.is_none() {
+                                                    sess.active_turn_gen =
+                                                        sess.active_turn_gen.wrapping_add(1);
+                                                }
+                                                None
+                                            }
+                                        },
+                                        None => {
+                                            if scheduled_compaction.is_none() {
+                                                sess.active_turn_gen =
+                                                    sess.active_turn_gen.wrapping_add(1);
+                                            }
+                                            None
+                                        }
+                                    };
+                                    if steered.is_none()
+                                        && scheduled_compaction.is_none()
+                                        && !sess.queued_prompts.is_empty()
+                                        && !sess.is_queue_paused
+                                    {
+                                        sess.is_queue_paused = true;
+                                        sess.queue_pause_reason = Some("error".to_string());
+                                        ops.push(sess.queue_replace_op());
+                                    }
+                                    self.push_ops_and_maybe_flush(sess, ops);
+                                    if let Some(batch) =
+                                        sess.coalescer.flush(&session_id, sess.state.next_seq())
+                                    {
+                                        sess.delta_ring.push(batch.clone());
+                                        self.emit_delta(batch);
+                                    }
+                                    let drained = self
+                                        .drain_pending_approvals_under_sessions_lock(&session_id)
+                                        .await;
+                                    (steered, scheduled_compaction, drained)
+                                } else {
+                                    (None, None, Vec::new())
                                 }
-                                self.push_ops_and_maybe_flush(sess, ops);
+                            };
+                            turn_guard.disarm();
+                            if !drained_approvals.is_empty() {
+                                self.finish_cancelled_approvals(drained_approvals).await;
+                            }
+                            let mut next_after = steered_next;
+                            if let Some((pc, reservation)) = scheduled_compaction {
+                                let _ = self
+                                    .execute_session_compaction(
+                                        &session_id,
+                                        pc.instructions,
+                                        pc.trigger,
+                                        Some(reservation),
+                                    )
+                                    .await;
+                                if next_after.is_none() {
+                                    next_after = self.pop_next_after_compaction(&session_id).await;
+                                }
+                            }
+                            if let Some(steered) = next_after {
+                                next_item = Some(steered);
+                                continue;
                             }
                             return;
                         }
                     }
                 }
 
-                // 1. Apply user prompt into state & emit delta.
-                let my_gen = {
+                // 1. Apply user prompt into state, register out-of-band turn cancel handle,
+                //    and emit delta.
+                let (my_gen, mut turn_cancel_rx) = {
                     let mut map = self.inner.sessions.lock().await;
                     let Some(sess) = map.get_mut(&session_id) else {
+                        drop(map);
+                        turn_guard.disarm();
                         return;
                     };
-                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
-                    let g = sess.active_turn_gen;
+                    if sess.active_turn_gen != reserved_gen {
+                        drop(map);
+                        turn_guard.disarm();
+                        return;
+                    }
+                    // If `prompt.cancel` or `session.disconnect` settled this reserved turn while
+                    // `before_prompt` hook was awaiting a Host RPC, exit cleanly instead of
+                    // resurrecting a cancelled prompt (including `FailOpen` hooks on hot sessions),
+                    // while still draining any Tier-2 `Steer` that raced into `steer_buffer`
+                    // before Step 1 acquired the lock.
+                    if sess.cancel_before_turn_start {
+                        sess.cancel_before_turn_start = false;
+                        sess.pending_compaction = None;
+                        sess.state.header.has_pending_permission = false;
+                        sess.state.header.has_pending_question = false;
+                        let cancel_res = SessionPromptResult {
+                            stop_reason: StopReason::Cancelled,
+                            usage: None,
+                            meta: None,
+                        };
+                        let mut ops =
+                            sess.state
+                                .apply_turn_result(&cancel_res, &now_rfc3339(), None);
+                        let steered = if !sess.steer_buffer.is_empty() {
+                            let s = sess.steer_buffer.pop_front();
+                            sess.steer_phase = SteerPhase::Idle;
+                            ops.push(sess.steer_state_update_op());
+                            match s {
+                                Some(item_s) => match try_reserve_turn_status(sess) {
+                                    Some(next_gen) => Some((item_s, next_gen)),
+                                    None => {
+                                        sess.steer_buffer.push_front(item_s);
+                                        ops.push(sess.steer_state_update_op());
+                                        sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                                        None
+                                    }
+                                },
+                                None => {
+                                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                                    None
+                                }
+                            }
+                        } else {
+                            if sess.steer_phase != SteerPhase::Idle {
+                                sess.steer_phase = SteerPhase::Idle;
+                                ops.push(sess.steer_state_update_op());
+                            }
+                            sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                            None
+                        };
+                        self.push_ops_and_maybe_flush(sess, ops);
+                        if let Some(batch) =
+                            sess.coalescer.flush(&session_id, sess.state.next_seq())
+                        {
+                            sess.delta_ring.push(batch.clone());
+                            self.emit_delta(batch);
+                        }
+                        let drained = self
+                            .drain_pending_approvals_under_sessions_lock(&session_id)
+                            .await;
+                        drop(map);
+                        turn_guard.disarm();
+                        if !drained.is_empty() {
+                            self.finish_cancelled_approvals(drained).await;
+                        }
+                        if let Some(next_steered) = steered {
+                            next_item = Some(next_steered);
+                            continue;
+                        }
+                        return;
+                    }
+                    if !matches!(
+                        sess.state.header.status,
+                        SessionStatus::Connecting
+                            | SessionStatus::Running
+                            | SessionStatus::NeedsPermission
+                    ) {
+                        drop(map);
+                        turn_guard.disarm();
+                        return;
+                    }
+                    let g = reserved_gen;
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    sess.active_turn_cancel = Some(cancel_tx);
                     sess.detached_bg_wait_gen = None;
                     sess.foreground_yield_tx = None;
                     sess.last_step_turn_usage = None;
@@ -895,35 +1937,226 @@ impl AcpdEngine {
                         )
                     };
                     self.push_ops_and_maybe_flush(sess, ops);
-                    g
+                    (g, cancel_rx)
                 };
 
-                // 2. Ensure live ACP connection via 3-tier cold resume.
-                let (client, acp_sid) = match self.ensure_connected(&session_id).await {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        self.mark_session_error(&session_id, err.to_string()).await;
+                // 2. Ensure live ACP connection via 3-tier cold resume (interruptible by cancel/close).
+                // Scope `connect_fut` so any half-initialized child process drops immediately
+                // before `settle_early_turn_interrupt` or `mark_session_error_if_gen` awaits.
+                let mut turn_cancel_closed = false;
+                enum Step2Outcome {
+                    Connected(crate::client::AcpClient, String),
+                    Failed(String),
+                    AlreadySettled,
+                    EarlyInterrupt(TurnInterrupt),
+                }
+                let step2 = {
+                    let connect_fut =
+                        self.ensure_connected(&session_id, ConnectOwner::Turn(my_gen));
+                    tokio::pin!(connect_fut);
+                    tokio::select! {
+                        res = &mut connect_fut => match res {
+                            Ok((client, acp_sid)) => Step2Outcome::Connected(client, acp_sid),
+                            Err(err) => Step2Outcome::Failed(err.to_string()),
+                        },
+                        interrupt = &mut turn_cancel_rx => match interrupt {
+                            Ok(TurnInterrupt::PeerClosed | TurnInterrupt::Disconnected) => {
+                                Step2Outcome::AlreadySettled
+                            }
+                            Ok(sig @ (TurnInterrupt::UserCancelled | TurnInterrupt::ForceSteer)) => {
+                                Step2Outcome::EarlyInterrupt(sig)
+                            }
+                            Err(_) => {
+                                turn_cancel_closed = true;
+                                let superseded = {
+                                    let map = self.inner.sessions.lock().await;
+                                    map.get(&session_id)
+                                        .map_or(true, |s| s.active_turn_gen != my_gen)
+                                };
+                                if superseded {
+                                    Step2Outcome::AlreadySettled
+                                } else {
+                                    match connect_fut.await {
+                                        Ok((client, acp_sid)) => {
+                                            Step2Outcome::Connected(client, acp_sid)
+                                        }
+                                        Err(err) => Step2Outcome::Failed(err.to_string()),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                let (client, acp_sid) = match step2 {
+                    Step2Outcome::Connected(client, acp_sid) => (client, acp_sid),
+                    Step2Outcome::AlreadySettled => {
+                        turn_guard.disarm();
+                        return;
+                    }
+                    Step2Outcome::EarlyInterrupt(sig) => {
+                        turn_guard.disarm();
+                        if let Some(next_after) = self
+                            .settle_early_turn_interrupt(&session_id, my_gen, sig, true)
+                            .await
+                        {
+                            next_item = Some(next_after);
+                            continue;
+                        }
+                        return;
+                    }
+                    Step2Outcome::Failed(msg) => {
+                        {
+                            let mut map = self.inner.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                if sess.active_turn_gen == my_gen {
+                                    sess.active_turn_cancel = None;
+                                    sess.replaying_load = false;
+                                }
+                            }
+                        }
+                        turn_guard.disarm();
+                        self.mark_session_error_if_gen(&session_id, Some(my_gen), msg)
+                            .await;
                         return;
                     }
                 };
 
-                // 2.5. Apply per-item configOverrides (or staged deferred updates) safely at idle boundary.
+                // 2.5. Apply per-item configOverrides (or staged deferred updates) safely at idle
+                // boundary, racing `turn_cancel_rx` so a hung `set_config_option` RPC never delays
+                // user cancel / force-steer / disconnect beyond `cancel_grace`.
+                let mut cancel_during_config: Option<TurnInterrupt> = None;
+                let mut config_interrupted = false;
                 if !item.config_overrides.is_empty() {
-                    self.apply_config_map_for_turn(
+                    let config_fut = self.apply_config_map_for_turn(
                         &session_id,
                         &client,
                         &acp_sid,
                         &item.config_overrides,
-                    )
-                    .await;
+                    );
+                    tokio::pin!(config_fut);
+                    tokio::select! {
+                        _ = &mut config_fut => {}
+                        interrupt = &mut turn_cancel_rx, if !turn_cancel_closed => {
+                            match interrupt {
+                                Ok(sig) => {
+                                    turn_cancel_closed = true;
+                                    cancel_during_config = Some(sig);
+                                    config_interrupted = true;
+                                }
+                                Err(_) => {
+                                    turn_cancel_closed = true;
+                                    let superseded = {
+                                        let map = self.inner.sessions.lock().await;
+                                        map.get(&session_id)
+                                            .map_or(true, |s| s.active_turn_gen != my_gen)
+                                    };
+                                    if superseded {
+                                        turn_guard.disarm();
+                                        return;
+                                    }
+                                    config_fut.await;
+                                }
+                            }
+                        }
+                    }
                 }
                 let restore_after_turn = item.restore_config_after_turn.clone();
 
-                // 3. Build prompt blocks (prepending cross-provider delta or full handoff preamble).
-                let handoff_prefix = {
+                // Check if user cancel / peer disconnect arrived during step 2.5 config overrides
+                // so we never dispatch a cancelled `session/prompt` onto upstream.
+                // Mark `turn_cancel_closed = true` on `Ok` and `TryRecvError::Closed` alike so
+                // Step 3 never re-polls a completed `oneshot::Receiver`.
+                let pending_interrupt = match cancel_during_config {
+                    Some(sig) => {
+                        turn_cancel_closed = true;
+                        Some(sig)
+                    }
+                    None if turn_cancel_closed => None,
+                    None => match turn_cancel_rx.try_recv() {
+                        Ok(sig) => {
+                            turn_cancel_closed = true;
+                            Some(sig)
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            turn_cancel_closed = true;
+                            None
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => None,
+                    },
+                };
+                if let Some(interrupt) = pending_interrupt {
+                    match interrupt {
+                        TurnInterrupt::PeerClosed | TurnInterrupt::Disconnected => {
+                            turn_guard.disarm();
+                            return;
+                        }
+                        sig @ (TurnInterrupt::UserCancelled | TurnInterrupt::ForceSteer) => {
+                            turn_guard.disarm();
+                            if let Some(next_after) = self
+                                .settle_early_turn_interrupt(
+                                    &session_id,
+                                    my_gen,
+                                    sig,
+                                    config_interrupted,
+                                )
+                                .await
+                            {
+                                next_item = Some(next_after);
+                                continue;
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                // 3. Check for preemption during `Connecting` BEFORE consuming
+                //    `pending_handoff_context` so a preempted turn never drops the handoff
+                //    preamble for the steered prompt.
+                enum PreConnectCheck {
+                    Superseded,
+                    Preempted(Box<QueuedPrompt>, u64),
+                    Proceed(Option<String>),
+                }
+                let pre_connect = {
                     let mut map = self.inner.sessions.lock().await;
-                    map.get_mut(&session_id)
-                        .and_then(|s| s.pending_handoff_context.take())
+                    match map.get_mut(&session_id) {
+                        None => PreConnectCheck::Superseded,
+                        Some(sess) if sess.active_turn_gen != my_gen => PreConnectCheck::Superseded,
+                        Some(sess)
+                            if sess.steer_phase == SteerPhase::Cancelling
+                                && !sess.steer_buffer.is_empty() =>
+                        {
+                            let steered = sess.steer_buffer.pop_front();
+                            sess.steer_phase = SteerPhase::Idle;
+                            sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                            let next_gen = sess.active_turn_gen;
+                            sess.active_turn_cancel = None;
+                            sess.foreground_yield_tx = None;
+                            sess.detached_bg_wait_gen = None;
+                            sess.cancel_before_turn_start = false;
+                            let sop = sess.steer_state_update_op();
+                            self.push_ops_and_maybe_flush(sess, vec![sop]);
+                            match steered {
+                                Some(s) => PreConnectCheck::Preempted(Box::new(s), next_gen),
+                                None => {
+                                    PreConnectCheck::Proceed(sess.pending_handoff_context.take())
+                                }
+                            }
+                        }
+                        Some(sess) => PreConnectCheck::Proceed(sess.pending_handoff_context.take()),
+                    }
+                };
+                let handoff_prefix = match pre_connect {
+                    PreConnectCheck::Superseded => {
+                        turn_guard.disarm();
+                        return;
+                    }
+                    PreConnectCheck::Preempted(steered_item, next_gen) => {
+                        turn_guard.disarm();
+                        next_item = Some((*steered_item, next_gen));
+                        continue;
+                    }
+                    PreConnectCheck::Proceed(prefix) => prefix,
                 };
                 let mut prompt_blocks = if item.blocks.is_empty() {
                     vec![ContentBlock::Text { text: item.prompt }]
@@ -941,34 +2174,16 @@ impl AcpdEngine {
                     }
                 }
 
-                // If a Tier-2 steer arrived during `Connecting` before we dispatched `session/prompt`,
-                // cancel immediately and jump straight to the steer buffer without running stale work.
-                let preempted_during_connect = {
-                    let mut map = self.inner.sessions.lock().await;
-                    map.get_mut(&session_id).and_then(|sess| {
-                        if sess.steer_phase == SteerPhase::Cancelling
-                            && !sess.steer_buffer.is_empty()
-                        {
-                            let steered = sess.steer_buffer.pop_front();
-                            sess.steer_phase = SteerPhase::Idle;
-                            let sop = sess.steer_state_update_op();
-                            self.push_ops_and_maybe_flush(sess, vec![sop]);
-                            steered
-                        } else {
-                            None
-                        }
-                    })
-                };
-                if let Some(steered_item) = preempted_during_connect {
-                    next_item = Some(steered_item);
-                    continue;
-                }
-
                 let yield_rx = {
                     let mut map = self.inner.sessions.lock().await;
                     let Some(sess) = map.get_mut(&session_id) else {
+                        turn_guard.disarm();
                         return;
                     };
+                    if sess.active_turn_gen != my_gen {
+                        turn_guard.disarm();
+                        return;
+                    }
                     if sess.state.header.status == SessionStatus::Connecting {
                         sess.state.header.status = SessionStatus::Running;
                         sess.state.header.activity_state = AgentActivityState::Thinking;
@@ -1000,12 +2215,31 @@ impl AcpdEngine {
                     tokio::spawn(
                         async move { prompt_client.prompt(&prompt_sid, prompt_blocks).await },
                     );
+                let turn_timeout_opt = self.inner.config.runtime.timeouts.prompt_turn;
+                let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
+                let turn_timeout_fut = async move {
+                    match turn_timeout_opt {
+                        Some(dur) => tokio::time::sleep(dur).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(turn_timeout_fut);
+                let yield_fut = async move {
+                    if yield_rx.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::pin!(yield_fut);
 
                 enum PromptSelect {
-                    Completed(crate::error::Result<SessionPromptResult>),
+                    Completed {
+                        res: crate::error::Result<SessionPromptResult>,
+                        forced_disconnect: bool,
+                    },
                     YieldedToBackground(
                         tokio::task::JoinHandle<crate::error::Result<SessionPromptResult>>,
                     ),
+                    AlreadySettledExternally,
                 }
 
                 let select_outcome = tokio::select! {
@@ -1014,42 +2248,173 @@ impl AcpdEngine {
                             Ok(r) => r,
                             Err(err) => Err(AcpdError::Protocol(format!("prompt task aborted: {err}"))),
                         };
-                        PromptSelect::Completed(res)
+                        PromptSelect::Completed { res, forced_disconnect: false }
                     }
-                    _ = yield_rx => PromptSelect::YieldedToBackground(prompt_task),
+                    _ = &mut yield_fut => PromptSelect::YieldedToBackground(prompt_task),
+                    _ = &mut turn_timeout_fut => {
+                        let live_to_kill = self.detach_live_handle_if_gen(&session_id, my_gen).await;
+                        prompt_task.abort();
+                        if let Some(live) = live_to_kill {
+                            close_live_handle(live).await;
+                        }
+                        PromptSelect::Completed {
+                            res: Err(AcpdError::Timeout(
+                                "prompt turn exceeded configured timeout budget".to_string(),
+                            )),
+                            forced_disconnect: true,
+                        }
+                    }
+                    interrupt = &mut turn_cancel_rx, if !turn_cancel_closed => {
+                        match interrupt {
+                            Ok(TurnInterrupt::PeerClosed | TurnInterrupt::Disconnected) => {
+                                prompt_task.abort();
+                                PromptSelect::AlreadySettledExternally
+                            }
+                            Ok(TurnInterrupt::UserCancelled | TurnInterrupt::ForceSteer) => {
+                                match tokio::time::timeout(cancel_grace, &mut prompt_task).await {
+                                    Ok(Ok(res)) => PromptSelect::Completed {
+                                        res,
+                                        forced_disconnect: false,
+                                    },
+                                    Ok(Err(err)) => PromptSelect::Completed {
+                                        res: Err(AcpdError::Protocol(format!(
+                                            "prompt task aborted: {err}"
+                                        ))),
+                                        forced_disconnect: false,
+                                    },
+                                    Err(_) => {
+                                        // Upstream failed to honor cooperative `session/cancel`
+                                        // within `cancel_grace`; tear down the wedged transport
+                                        // ONLY if this turn generation is still active so we can
+                                        // never clobber a newer turn's connection.
+                                        let live_to_kill = self
+                                            .detach_live_handle_if_gen(&session_id, my_gen)
+                                            .await;
+                                        prompt_task.abort();
+                                        if let Some(live) = live_to_kill {
+                                            close_live_handle(live).await;
+                                        }
+                                        PromptSelect::Completed {
+                                            res: Ok(SessionPromptResult {
+                                                stop_reason: StopReason::Cancelled,
+                                                usage: None,
+                                                meta: None,
+                                            }),
+                                            forced_disconnect: true,
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Cancel sender dropped without an explicit signal. Abort
+                                // immediately if our turn generation was already superseded;
+                                // otherwise keep waiting while STILL honoring `turn_timeout_fut`
+                                // and `yield_fut` so timeouts can never be bypassed.
+                                let superseded = {
+                                    let map = self.inner.sessions.lock().await;
+                                    map.get(&session_id)
+                                        .map_or(true, |s| s.active_turn_gen != my_gen)
+                                };
+                                if superseded {
+                                    prompt_task.abort();
+                                    PromptSelect::AlreadySettledExternally
+                                } else {
+                                    tokio::select! {
+                                        join_res = &mut prompt_task => {
+                                            let res = match join_res {
+                                                Ok(r) => r,
+                                                Err(err) => Err(AcpdError::Protocol(format!(
+                                                    "prompt task aborted: {err}"
+                                                ))),
+                                            };
+                                            PromptSelect::Completed { res, forced_disconnect: false }
+                                        }
+                                        _ = &mut yield_fut => PromptSelect::YieldedToBackground(prompt_task),
+                                        _ = &mut turn_timeout_fut => {
+                                            let live_to_kill = self
+                                                .detach_live_handle_if_gen(&session_id, my_gen)
+                                                .await;
+                                            prompt_task.abort();
+                                            if let Some(live) = live_to_kill {
+                                                close_live_handle(live).await;
+                                            }
+                                            PromptSelect::Completed {
+                                                res: Err(AcpdError::Timeout(
+                                                    "prompt turn exceeded configured timeout budget"
+                                                        .to_string(),
+                                                )),
+                                                forced_disconnect: true,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 };
 
-                let (prompt_res, detached_task) = match select_outcome {
-                    PromptSelect::Completed(res) => {
-                        let mut map = self.inner.sessions.lock().await;
-                        if let Some(sess) = map.get_mut(&session_id) {
-                            sess.foreground_yield_tx = None;
+                let (prompt_res, detached_task, forced_disconnect) = match select_outcome {
+                    PromptSelect::AlreadySettledExternally => {
+                        turn_guard.disarm();
+                        return;
+                    }
+                    PromptSelect::Completed {
+                        res,
+                        forced_disconnect,
+                    } => {
+                        let still_mine = {
+                            let mut map = self.inner.sessions.lock().await;
+                            match map.get_mut(&session_id) {
+                                Some(sess) if sess.active_turn_gen == my_gen => {
+                                    sess.foreground_yield_tx = None;
+                                    sess.active_turn_cancel = None;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if !still_mine {
+                            turn_guard.disarm();
+                            return;
                         }
-                        (res, None)
+                        (res, None, forced_disconnect)
                     }
                     PromptSelect::YieldedToBackground(handle) => {
-                        let step_usage = {
+                        let (bg_cancel_tx, bg_cancel_rx) = oneshot::channel();
+                        let (still_mine, step_usage) = {
                             let mut map = self.inner.sessions.lock().await;
-                            map.get_mut(&session_id).and_then(|s| {
-                                s.foreground_yield_tx = None;
-                                s.detached_bg_wait_gen = Some(my_gen);
-                                s.last_step_turn_usage.take()
-                            })
+                            match map.get_mut(&session_id) {
+                                Some(s) if s.active_turn_gen == my_gen => {
+                                    s.foreground_yield_tx = None;
+                                    s.active_turn_cancel = Some(bg_cancel_tx);
+                                    s.detached_bg_wait_gen = Some(my_gen);
+                                    (true, s.last_step_turn_usage.take())
+                                }
+                                _ => (false, None),
+                            }
                         };
+                        if !still_mine {
+                            handle.abort();
+                            turn_guard.disarm();
+                            return;
+                        }
                         (
                             Ok(SessionPromptResult {
                                 stop_reason: StopReason::EndTurn,
                                 usage: step_usage,
                                 meta: None,
                             }),
-                            Some(handle),
+                            Some((handle, bg_cancel_rx)),
+                            false,
                         )
                     }
                 };
 
                 // 4. Finalize turn via the shared settlement state machine (preserving detached
-                //    background tasks), update provider affinity, drain `steer_buffer` first,
-                //    run boundary/post-turn compaction + auto-continue, then FIFO `queued_prompts`.
+                //    background tasks unless forced_disconnect), update provider affinity, drain
+                //    `steer_buffer` first, run boundary/post-turn compaction + auto-continue, then
+                //    FIFO `queued_prompts`.
+                let yielded_to_background = detached_task.is_some();
                 match prompt_res {
                     Ok(res) => {
                         let duration_ms = turn_start.elapsed().as_millis() as u64;
@@ -1058,63 +2423,328 @@ impl AcpdEngine {
                                 &session_id,
                                 res,
                                 Some(duration_ms),
-                                None,
+                                my_gen,
+                                false,
+                                yielded_to_background,
+                                forced_disconnect,
                                 &restore_after_turn,
                                 Some((&client, &acp_sid)),
                             )
                             .await;
+                        turn_guard.disarm();
                         // Spawn detached waiter AFTER foreground yield settlement completes so the
                         // two settlements never race each other if the background task resolves
                         // immediately. Proactive background-timer wakeups execute the exact same
-                        // settlement state machine guarded by `my_gen`, while any newer foreground
-                        // user prompt (`active_turn_gen` incremented) cleanly supersedes stale RPCs.
-                        if let Some(handle) = detached_task {
+                        // settlement state machine guarded by `my_gen`, honor `prompt.cancel`
+                        // within `cancel_grace` even if the upstream agent hangs after a failed
+                        // tool call, and never strand the session in `Running` on RPC errors.
+                        if let Some((mut handle, mut bg_cancel_rx)) = detached_task {
                             let engine_bg = self.clone();
                             let sid_bg = session_id.clone();
+                            let bg_cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
                             tokio::spawn(async move {
-                                let join_res = handle.await;
-                                let Ok(Ok(res)) = join_res else {
-                                    let should_cancel_approvals = {
+                                enum DetachedWaitOutcome {
+                                    Completed(SessionPromptResult),
+                                    Failed(String),
+                                    ForceCancelled { force_steer: bool },
+                                    AlreadySettled,
+                                }
+
+                                let outcome = tokio::select! {
+                                    join_res = &mut handle => match join_res {
+                                        Ok(Ok(res)) => DetachedWaitOutcome::Completed(res),
+                                        Ok(Err(err)) => DetachedWaitOutcome::Failed(err.to_string()),
+                                        Err(err) => DetachedWaitOutcome::Failed(format!(
+                                            "background prompt task aborted: {err}"
+                                        )),
+                                    },
+                                    interrupt = &mut bg_cancel_rx => match interrupt {
+                                        Ok(TurnInterrupt::PeerClosed | TurnInterrupt::Disconnected) => {
+                                            handle.abort();
+                                            DetachedWaitOutcome::AlreadySettled
+                                        }
+                                        Ok(sig @ (TurnInterrupt::UserCancelled | TurnInterrupt::ForceSteer)) => {
+                                            let force_steer = matches!(sig, TurnInterrupt::ForceSteer);
+                                            match tokio::time::timeout(bg_cancel_grace, &mut handle).await {
+                                                Ok(Ok(Ok(res))) => DetachedWaitOutcome::Completed(res),
+                                                _ => {
+                                                    handle.abort();
+                                                    DetachedWaitOutcome::ForceCancelled { force_steer }
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {
+                                            // Cancel sender was replaced or dropped; if superseded by a
+                                            // newer foreground turn, let the old RPC drain quietly without
+                                            // touching session state; otherwise keep waiting on `handle`.
+                                            let superseded = {
+                                                let map = engine_bg.inner.sessions.lock().await;
+                                                map.get(&sid_bg)
+                                                    .map_or(true, |s| s.active_turn_gen != my_gen)
+                                            };
+                                            if superseded {
+                                                return;
+                                            }
+                                            match handle.await {
+                                                Ok(Ok(res)) => DetachedWaitOutcome::Completed(res),
+                                                Ok(Err(err)) => DetachedWaitOutcome::Failed(err.to_string()),
+                                                Err(err) => DetachedWaitOutcome::Failed(format!(
+                                                    "background prompt task aborted: {err}"
+                                                )),
+                                            }
+                                        }
+                                    }
+                                };
+
+                                match outcome {
+                                    DetachedWaitOutcome::AlreadySettled => {
                                         let mut map = engine_bg.inner.sessions.lock().await;
                                         if let Some(sess) = map.get_mut(&sid_bg) {
                                             if sess.active_turn_gen == my_gen {
                                                 sess.detached_bg_wait_gen = None;
-                                                sess.pending_compaction = None;
-                                                true
-                                            } else {
-                                                false
                                             }
-                                        } else {
-                                            false
                                         }
-                                    };
-                                    if should_cancel_approvals {
-                                        engine_bg
-                                            .cancel_pending_approvals_for_session(&sid_bg)
-                                            .await;
                                     }
-                                    return;
-                                };
-                                let empty_restore = BTreeMap::new();
-                                if let Some(next_after_wakeup) = engine_bg
-                                    .settle_turn_result(
-                                        &sid_bg,
-                                        res,
-                                        None,
-                                        Some(my_gen),
-                                        &empty_restore,
-                                        None,
-                                    )
-                                    .await
-                                {
-                                    engine_bg.run_prompt_turn(sid_bg, next_after_wakeup).await;
+                                    DetachedWaitOutcome::Failed(err_msg) => {
+                                        let (should_mark_error, drained_approvals) = {
+                                            let mut map = engine_bg.inner.sessions.lock().await;
+                                            if let Some(sess) = map.get_mut(&sid_bg) {
+                                                if sess.active_turn_gen == my_gen
+                                                    && !sess.compacting
+                                                {
+                                                    sess.detached_bg_wait_gen = None;
+                                                    sess.active_turn_cancel = None;
+                                                    sess.pending_compaction = None;
+                                                    sess.state.header.has_pending_permission =
+                                                        false;
+                                                    sess.state.header.has_pending_question = false;
+                                                    let drained = engine_bg
+                                                        .drain_pending_approvals_under_sessions_lock(
+                                                            &sid_bg,
+                                                        )
+                                                        .await;
+                                                    let active = matches!(
+                                                        sess.state.header.status,
+                                                        SessionStatus::Running
+                                                            | SessionStatus::Connecting
+                                                            | SessionStatus::NeedsPermission
+                                                    );
+                                                    (active, drained)
+                                                } else {
+                                                    (false, Vec::new())
+                                                }
+                                            } else {
+                                                (false, Vec::new())
+                                            }
+                                        };
+                                        if !drained_approvals.is_empty() {
+                                            engine_bg
+                                                .finish_cancelled_approvals(drained_approvals)
+                                                .await;
+                                        }
+                                        if should_mark_error {
+                                            engine_bg
+                                                .mark_session_error_if_gen(
+                                                    &sid_bg,
+                                                    Some(my_gen),
+                                                    err_msg,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                    DetachedWaitOutcome::ForceCancelled { force_steer } => {
+                                        let (
+                                            live_to_kill,
+                                            next_after_wakeup,
+                                            scheduled_compaction,
+                                            drained_approvals,
+                                        ) = {
+                                            let mut map = engine_bg.inner.sessions.lock().await;
+                                            let Some(sess) = map.get_mut(&sid_bg) else {
+                                                return;
+                                            };
+                                            if sess.active_turn_gen != my_gen || sess.compacting {
+                                                return;
+                                            }
+                                            let live = sess.detach_live();
+                                            sess.state.acp_session_id = None;
+                                            sess.state.header.has_pending_permission = false;
+                                            sess.state.header.has_pending_question = false;
+                                            sess.detached_bg_wait_gen = None;
+                                            sess.active_turn_cancel = None;
+                                            let pending_compact = sess.pending_compaction.take();
+                                            sess.telemetry.reset();
+
+                                            let cancel_res = SessionPromptResult {
+                                                stop_reason: StopReason::Cancelled,
+                                                usage: None,
+                                                meta: None,
+                                            };
+                                            let mut ops = sess.state.apply_turn_result(
+                                                &cancel_res,
+                                                &now_rfc3339(),
+                                                None,
+                                            );
+                                            if sess.state.usage.live_tps.take().is_some() {
+                                                ops.push(TranscriptDeltaOp::UsageUpdate {
+                                                    usage: sess.state.usage.clone(),
+                                                });
+                                            }
+                                            let _ = sess.semantic.on_agent_disconnected();
+                                            if sess.semantic.take_background_dirty() {
+                                                ops.push(sess.background_tasks_replace_op());
+                                            }
+                                            let mut popped =
+                                                if force_steer && !sess.steer_buffer.is_empty() {
+                                                    let steered = sess.steer_buffer.pop_front();
+                                                    sess.steer_phase = SteerPhase::Idle;
+                                                    ops.push(sess.steer_state_update_op());
+                                                    steered
+                                                } else {
+                                                    if sess.steer_phase != SteerPhase::Idle
+                                                        || !sess.steer_buffer.is_empty()
+                                                    {
+                                                        sess.steer_buffer.clear();
+                                                        sess.steer_phase = SteerPhase::Idle;
+                                                        ops.push(sess.steer_state_update_op());
+                                                    }
+                                                    None
+                                                };
+                                            let scheduled_compaction = if force_steer {
+                                                pending_compact.and_then(|pc| {
+                                                    if pc.cancelling
+                                                        && !sess.compacting
+                                                        && (popped.is_none()
+                                                            || pc.trigger
+                                                                == crate::acp::CompactionTrigger::Manual)
+                                                    {
+                                                        if let Some(steered) = popped.take() {
+                                                            sess.steer_buffer.push_front(steered);
+                                                            ops.push(sess.steer_state_update_op());
+                                                        }
+                                                        try_reserve_compaction(sess)
+                                                            .map(|reservation| (pc, reservation))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            let popped_reserved =
+                                                if let Some(item_p) = popped.take() {
+                                                    match try_reserve_turn_status(sess) {
+                                                        Some(next_gen) => Some((item_p, next_gen)),
+                                                        None => {
+                                                            sess.steer_buffer.push_front(item_p);
+                                                            ops.push(sess.steer_state_update_op());
+                                                            if scheduled_compaction.is_none() {
+                                                                sess.active_turn_gen = sess
+                                                                    .active_turn_gen
+                                                                    .wrapping_add(1);
+                                                            }
+                                                            None
+                                                        }
+                                                    }
+                                                } else {
+                                                    if scheduled_compaction.is_none() {
+                                                        sess.active_turn_gen =
+                                                            sess.active_turn_gen.wrapping_add(1);
+                                                    }
+                                                    None
+                                                };
+                                            engine_bg.push_ops_and_maybe_flush(sess, ops);
+                                            if let Some(batch) =
+                                                sess.coalescer.flush(&sid_bg, sess.state.next_seq())
+                                            {
+                                                sess.delta_ring.push(batch.clone());
+                                                engine_bg.emit_delta(batch);
+                                            }
+                                            let drained = engine_bg
+                                                .drain_pending_approvals_under_sessions_lock(
+                                                    &sid_bg,
+                                                )
+                                                .await;
+                                            (live, popped_reserved, scheduled_compaction, drained)
+                                        };
+                                        if !drained_approvals.is_empty() {
+                                            engine_bg
+                                                .finish_cancelled_approvals(drained_approvals)
+                                                .await;
+                                        }
+                                        if let Some(live) = live_to_kill {
+                                            close_live_handle(live).await;
+                                        }
+                                        let mut next_after = next_after_wakeup;
+                                        if let Some((pc, reservation)) = scheduled_compaction {
+                                            let _ = engine_bg
+                                                .execute_session_compaction(
+                                                    &sid_bg,
+                                                    pc.instructions,
+                                                    pc.trigger,
+                                                    Some(reservation),
+                                                )
+                                                .await;
+                                            if next_after.is_none() {
+                                                next_after = engine_bg
+                                                    .pop_next_after_compaction(&sid_bg)
+                                                    .await;
+                                            }
+                                        }
+                                        if let Some((next_item, next_gen)) = next_after {
+                                            engine_bg
+                                                .run_prompt_turn(sid_bg, next_item, next_gen)
+                                                .await;
+                                        }
+                                    }
+                                    DetachedWaitOutcome::Completed(res) => {
+                                        let empty_restore = BTreeMap::new();
+                                        if let Some((next_after_wakeup, next_gen)) = engine_bg
+                                            .settle_turn_result(
+                                                &sid_bg,
+                                                res,
+                                                None,
+                                                my_gen,
+                                                true,
+                                                false,
+                                                false,
+                                                &empty_restore,
+                                                None,
+                                            )
+                                            .await
+                                        {
+                                            engine_bg
+                                                .run_prompt_turn(
+                                                    sid_bg,
+                                                    next_after_wakeup,
+                                                    next_gen,
+                                                )
+                                                .await;
+                                        }
+                                    }
                                 }
                             });
                         }
                     }
                     Err(err) => {
-                        self.cancel_pending_approvals_for_session(&session_id).await;
-                        if !restore_after_turn.is_empty() {
+                        let (still_my_gen, drained_approvals) = {
+                            let mut map = self.inner.sessions.lock().await;
+                            match map.get_mut(&session_id) {
+                                Some(sess) if sess.active_turn_gen == my_gen => {
+                                    sess.state.header.has_pending_permission = false;
+                                    sess.state.header.has_pending_question = false;
+                                    let drained = self
+                                        .drain_pending_approvals_under_sessions_lock(&session_id)
+                                        .await;
+                                    (true, drained)
+                                }
+                                _ => (false, Vec::new()),
+                            }
+                        };
+                        if !drained_approvals.is_empty() {
+                            self.finish_cancelled_approvals(drained_approvals).await;
+                        }
+                        if still_my_gen && !forced_disconnect && !restore_after_turn.is_empty() {
                             self.apply_config_map_for_turn(
                                 &session_id,
                                 &client,
@@ -1123,7 +2753,15 @@ impl AcpdEngine {
                             )
                             .await;
                         }
-                        self.mark_session_error(&session_id, err.to_string()).await;
+                        turn_guard.disarm();
+                        if still_my_gen {
+                            self.mark_session_error_if_gen(
+                                &session_id,
+                                Some(my_gen),
+                                err.to_string(),
+                            )
+                            .await;
+                        }
                         return;
                     }
                 }
@@ -1134,46 +2772,76 @@ impl AcpdEngine {
     /// Single-source-of-truth turn settlement state machine shared by foreground turns
     /// (`run_prompt_turn`) and detached background-waiter completions (`ADR 0002`, `ADR 0004 v2`).
     ///
-    /// Guarantees both paths consistently cancel orphaned approvals, settle transcript &
-    /// telemetry state, advance `live_synced_up_to_entry_id` and `provider_affinities`,
-    /// drain `steer_buffer`, execute scheduled mid-turn/post-turn compaction and silent
-    /// `auto_continue_after_compaction`, apply `deferred_config_updates`, and pop FIFO
-    /// `queued_prompts`. Never holds `self.inner.sessions` across an `.await`.
+    /// Guarantees both paths atomically drain orphaned approvals under canonical `sessions` ->
+    /// `approvals` lock order, settle transcript & telemetry state, advance
+    /// `live_synced_up_to_entry_id` and `provider_affinities`, drain `steer_buffer`, execute
+    /// scheduled mid-turn/post-turn compaction (via generation-checked `try_reserve_compaction`)
+    /// and silent `auto_continue_after_compaction`, apply `deferred_config_updates`, and reserve
+    /// the next FIFO turn via `try_reserve_turn_status`. Never holds `self.inner.sessions` across
+    /// an external RPC `.await`.
     ///
     /// # Callers (upstream)
     /// - `AcpdEngine::run_prompt_turn` (foreground completion and soft background yield)
     /// - Spawned detached background-waiter task in `AcpdEngine::run_prompt_turn`
     ///
     /// # Callees (downstream)
-    /// - `AcpdEngine::cancel_pending_approvals_for_session`,
-    ///   `AcpdEngine::apply_config_map_for_turn`, `SessionState::apply_turn_result_with_background`,
-    ///   `TurnTelemetryTracker::on_turn_settle`, `SemanticEventAggregator::on_turn_settled`,
-    ///   `AcpdEngine::execute_session_compaction`, `AcpdEngine::pop_next_after_compaction`.
+    /// - `AcpdEngine::drain_pending_approvals_under_sessions_lock`,
+    ///   `AcpdEngine::finish_cancelled_approvals`, `AcpdEngine::apply_config_map_for_turn`,
+    ///   `SessionState::apply_turn_result_with_background`, `TurnTelemetryTracker::on_turn_settle`,
+    ///   `SemanticEventAggregator::on_turn_settled`, `AcpdEngine::execute_session_compaction`,
+    ///   `AcpdEngine::pop_next_after_compaction`.
+    #[allow(clippy::too_many_arguments)]
     async fn settle_turn_result(
         &self,
         session_id: &str,
         res: SessionPromptResult,
         duration_ms: Option<u64>,
-        expected_turn_gen: Option<u64>,
+        my_gen: u64,
+        is_detached_completion: bool,
+        yielded_to_background: bool,
+        forced_disconnect: bool,
         restore_after_turn: &BTreeMap<String, String>,
         turn_client: Option<(&crate::client::AcpClient, &str)>,
-    ) -> Option<QueuedPrompt> {
-        // 1. Guard stale detached completion before cancelling approvals or mutating state.
-        if let Some(my_gen) = expected_turn_gen {
+    ) -> Option<(QueuedPrompt, u64)> {
+        // 1. Guard stale completion and atomically drain orphaned pending approvals under the
+        //    canonical `sessions` -> `approvals` lock order so a late-waking turn can never cancel
+        //    a newer turn's approval prompt.
+        let drained_approvals = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map.get_mut(session_id)?;
             if sess.active_turn_gen != my_gen {
                 // Superseded by a newer foreground prompt turn — ignore stale completion.
                 return None;
             }
-            sess.detached_bg_wait_gen = None;
+            if is_detached_completion && sess.compacting {
+                return None;
+            }
+            if yielded_to_background
+                && (sess.detached_bg_wait_gen != Some(my_gen) || sess.active_turn_cancel.is_none())
+            {
+                // `prompt.cancel`, `session.compact`, or Tier-2 `Steer` already claimed the
+                // yielded detached background waiter; let the detached waiter own settling
+                // `my_gen` and tearing down any unresponsive peer.
+                return None;
+            }
+            if is_detached_completion {
+                sess.detached_bg_wait_gen = None;
+                sess.active_turn_cancel = None;
+            }
+            sess.state.header.has_pending_permission = false;
+            sess.state.header.has_pending_question = false;
+            self.drain_pending_approvals_under_sessions_lock(session_id)
+                .await
+        };
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
         }
 
-        // 2. Ensure no orphaned pending approvals linger after a turn settles or aborts.
-        self.cancel_pending_approvals_for_session(session_id).await;
-
-        // Restore any single-turn mode overrides (e.g. queued `/plan <args>`) safely after turn.
-        if !restore_after_turn.is_empty() {
+        // 2. Restore any single-turn mode overrides (e.g. queued `/plan <args>`) safely after turn.
+        if !forced_disconnect
+            && !restore_after_turn.is_empty()
+            && res.stop_reason != StopReason::Cancelled
+        {
             if let Some((client, acp_sid)) = turn_client {
                 self.apply_config_map_for_turn(session_id, client, acp_sid, restore_after_turn)
                     .await;
@@ -1182,23 +2850,44 @@ impl AcpdEngine {
 
         // 3. Apply turn settlement state transitions atomically under the session lock.
         let settle_now = Instant::now();
-        let (queued_next, deferred_flush, deferred_client, scheduled_compaction) = {
+        let (queued_next, deferred_flush, deferred_client, scheduled_compaction, late_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map.get_mut(session_id)?;
-            if let Some(my_gen) = expected_turn_gen {
-                if sess.active_turn_gen != my_gen {
-                    // Superseded while awaiting approval cleanup.
-                    return None;
-                }
-                sess.detached_bg_wait_gen = None;
+            if sess.active_turn_gen != my_gen {
+                // Superseded while awaiting config restoration.
+                return None;
             }
-            let bg_ids = sess.semantic.background_tool_call_ids().clone();
-            let mut ops = sess.state.apply_turn_result_with_background(
-                &res,
-                &now_rfc3339(),
-                duration_ms,
-                &bg_ids,
-            );
+            if is_detached_completion && sess.compacting {
+                return None;
+            }
+            if yielded_to_background
+                && (sess.detached_bg_wait_gen != Some(my_gen) || sess.active_turn_cancel.is_none())
+            {
+                // Claimed by `prompt.cancel` / `session.compact` / `Steer` while awaiting
+                // `restore_after_turn`; let the detached waiter settle `my_gen`.
+                return None;
+            }
+            if is_detached_completion {
+                sess.detached_bg_wait_gen = None;
+                sess.active_turn_cancel = None;
+            }
+            let full_disconnect_settle = forced_disconnect
+                || (is_detached_completion && res.stop_reason == StopReason::Cancelled);
+            let mut ops = if full_disconnect_settle {
+                // Live peer was detached & killed (suppressing `PeerEvent::Closed`) or a detached
+                // background wakeup was cancelled; finalize ALL open entries (including killed
+                // background daemons) instead of excluding `bg_ids`.
+                sess.state
+                    .apply_turn_result(&res, &now_rfc3339(), duration_ms)
+            } else {
+                let bg_ids = sess.semantic.background_tool_call_ids().clone();
+                sess.state.apply_turn_result_with_background(
+                    &res,
+                    &now_rfc3339(),
+                    duration_ms,
+                    &bg_ids,
+                )
+            };
             let settled_tel = sess.telemetry.on_turn_settle(
                 settle_now,
                 res.usage.as_ref(),
@@ -1215,7 +2904,11 @@ impl AcpdEngine {
                     usage: sess.state.usage.clone(),
                 });
             }
-            let _ = sess.semantic.on_turn_settled(res.stop_reason);
+            if full_disconnect_settle {
+                let _ = sess.semantic.on_agent_disconnected();
+            } else {
+                let _ = sess.semantic.on_turn_settled(res.stop_reason);
+            }
             if sess.semantic.take_background_dirty() {
                 ops.push(sess.background_tasks_replace_op());
             }
@@ -1295,11 +2988,15 @@ impl AcpdEngine {
                         sess.steer_buffer.push_front(steered);
                         ops.push(sess.steer_state_update_op());
                     }
-                    sess.compacting = true;
-                    if pc.trigger == crate::acp::CompactionTrigger::Auto {
-                        sess.last_auto_compacted_context_used = Some(sess.state.usage.context_used);
+                    if let Some(reservation) = try_reserve_compaction(sess) {
+                        if pc.trigger == crate::acp::CompactionTrigger::Auto {
+                            sess.last_auto_compacted_context_used =
+                                Some(sess.state.usage.context_used);
+                        }
+                        Some((pc, reservation))
+                    } else {
+                        None
                     }
-                    Some(pc)
                 } else {
                     None
                 }
@@ -1317,14 +3014,20 @@ impl AcpdEngine {
                                     != Some(sess.state.usage.context_used)
                         });
                 if post_turn_auto {
-                    sess.compacting = true;
-                    sess.last_auto_compacted_context_used = Some(sess.state.usage.context_used);
-                    Some(PendingBoundaryCompaction {
-                        instructions: None,
-                        trigger: crate::acp::CompactionTrigger::Auto,
-                        auto_continue: false,
-                        cancelling: false,
-                    })
+                    if let Some(reservation) = try_reserve_compaction(sess) {
+                        sess.last_auto_compacted_context_used = Some(sess.state.usage.context_used);
+                        Some((
+                            PendingBoundaryCompaction {
+                                instructions: None,
+                                trigger: crate::acp::CompactionTrigger::Auto,
+                                auto_continue: false,
+                                cancelling: false,
+                            },
+                            reservation,
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1333,6 +3036,7 @@ impl AcpdEngine {
             // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
             // Defer popping when compaction is about to run so the queued prompt
             // remains visible & editable until compaction settles.
+            let mut popped_from_queue = false;
             if popped.is_none()
                 && scheduled_compaction.is_none()
                 && res.stop_reason != crate::acp::StopReason::Cancelled
@@ -1340,13 +3044,16 @@ impl AcpdEngine {
             {
                 let next_q = sess.queued_prompts.pop_front();
                 if next_q.is_some() {
+                    popped_from_queue = true;
                     sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
                     ops.push(sess.queue_replace_op());
                 }
                 popped = next_q;
             }
 
-            let deferred_to_apply = if popped.is_none() && !sess.deferred_config_updates.is_empty()
+            let deferred_to_apply = if !forced_disconnect
+                && popped.is_none()
+                && !sess.deferred_config_updates.is_empty()
             {
                 std::mem::take(&mut sess.deferred_config_updates)
             } else {
@@ -1367,58 +3074,105 @@ impl AcpdEngine {
                     })
             };
 
+            let popped_reserved = if let Some(item_p) = popped.take() {
+                match try_reserve_turn_status(sess) {
+                    Some(next_gen) => Some((item_p, next_gen)),
+                    None => {
+                        if popped_from_queue {
+                            sess.queued_prompts.push_front(item_p);
+                            sess.state.header.queued_prompt_count =
+                                sess.queued_prompts.len() as u32;
+                            ops.push(sess.queue_replace_op());
+                        } else {
+                            sess.steer_buffer.push_front(item_p);
+                            ops.push(sess.steer_state_update_op());
+                        }
+                        if scheduled_compaction.is_none()
+                            && !yielded_to_background
+                            && sess.detached_bg_wait_gen != Some(my_gen)
+                        {
+                            sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                        }
+                        None
+                    }
+                }
+            } else {
+                if scheduled_compaction.is_none()
+                    && !yielded_to_background
+                    && sess.detached_bg_wait_gen != Some(my_gen)
+                {
+                    // Only advance `active_turn_gen` once `my_gen` has fully settled;
+                    // if this turn yielded to a detached background waiter, that waiter
+                    // still owns `my_gen` until wakeup completes or is cancelled.
+                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                }
+                None
+            };
+
             self.push_ops_and_maybe_flush(sess, ops);
             if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
                 sess.delta_ring.push(batch.clone());
                 self.emit_delta(batch);
             }
-            if popped.is_some() {
-                try_reserve_turn_status(sess);
-            }
+            let late_drained = self
+                .drain_pending_approvals_under_sessions_lock(session_id)
+                .await;
             (
-                popped,
+                popped_reserved,
                 deferred_to_apply,
                 deferred_target,
                 scheduled_compaction,
+                late_drained,
             )
         };
+        if !late_approvals.is_empty() {
+            self.finish_cancelled_approvals(late_approvals).await;
+        }
 
         // 4. Apply deferred config updates and execute scheduled compaction + auto-continue
         //    strictly outside the `sessions` lock.
-        if !deferred_flush.is_empty() {
+        if !forced_disconnect && !deferred_flush.is_empty() {
             if let Some((client, acp_sid)) = deferred_client {
                 self.apply_config_map_for_turn(session_id, &client, &acp_sid, &deferred_flush)
                     .await;
             }
         }
         let mut next_after = queued_next;
-        if let Some(pc) = scheduled_compaction {
+        if let Some((pc, reservation)) = scheduled_compaction {
             let compact_completed = matches!(
-                self.execute_session_compaction(session_id, pc.instructions, pc.trigger, true)
-                    .await,
+                self.execute_session_compaction(
+                    session_id,
+                    pc.instructions,
+                    pc.trigger,
+                    Some(reservation),
+                )
+                .await,
                 Ok(true)
             );
             if pc.auto_continue && compact_completed {
-                let should_continue = {
+                let continue_gen = {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(session_id) {
                         if sess.steer_buffer.is_empty()
                             && !sess.compacting
                             && sess.state.header.status == SessionStatus::Idle
-                            && try_reserve_turn_status(sess)
                         {
-                            sess.mid_turn_auto_compact_streak =
-                                sess.mid_turn_auto_compact_streak.saturating_add(1);
-                            true
+                            if let Some(next_gen) = try_reserve_turn_status(sess) {
+                                sess.mid_turn_auto_compact_streak =
+                                    sess.mid_turn_auto_compact_streak.saturating_add(1);
+                                Some(next_gen)
+                            } else {
+                                None
+                            }
                         } else {
-                            false
+                            None
                         }
                     } else {
-                        false
+                        None
                     }
                 };
-                if should_continue {
-                    next_after = Some(QueuedPrompt::auto_continue_after_compaction());
+                if let Some(next_gen) = continue_gen {
+                    next_after = Some((QueuedPrompt::auto_continue_after_compaction(), next_gen));
                 }
             }
             if next_after.is_none() {
@@ -1441,9 +3195,16 @@ impl AcpdEngine {
     ) {
         let trigger = req.trigger.unwrap_or(crate::acp::CompactionTrigger::Manual);
         enum CompactDispatch {
-            Immediate,
+            Immediate((u64, oneshot::Receiver<CompactionInterrupt>)),
             ScheduledAwaitingBoundary,
-            ScheduledCancelNow(crate::client::AcpClient, String),
+            ScheduledCancelNow {
+                client: crate::client::AcpClient,
+                acp_sid: String,
+                turn_cancel_tx: Option<oneshot::Sender<TurnInterrupt>>,
+                snap_turn_gen: u64,
+                snap_compact_gen: u64,
+                drained_approvals: Vec<super::PendingApprovalEntry>,
+            },
         }
 
         let dispatch = {
@@ -1492,13 +3253,34 @@ impl AcpdEngine {
                     };
                     if !sess.semantic.has_active_foreground_tools() {
                         let client = live.client.clone();
+                        let turn_cancel_tx = sess.active_turn_cancel.take();
+                        let snap_turn_gen = sess.active_turn_gen;
+                        let snap_compact_gen = sess.compaction_gen;
                         sess.pending_compaction = Some(PendingBoundaryCompaction {
                             instructions: req.instructions.clone(),
                             trigger,
                             auto_continue: false,
                             cancelling: true,
                         });
-                        CompactDispatch::ScheduledCancelNow(client, acp_sid)
+                        let mut ops = Vec::new();
+                        let drained_approvals = self
+                            .drain_approvals_for_interrupt_under_sessions_lock(
+                                &req.session_id,
+                                sess,
+                                &mut ops,
+                            )
+                            .await;
+                        if !ops.is_empty() {
+                            self.push_ops_and_maybe_flush(sess, ops);
+                        }
+                        CompactDispatch::ScheduledCancelNow {
+                            client,
+                            acp_sid,
+                            turn_cancel_tx,
+                            snap_turn_gen,
+                            snap_compact_gen,
+                            drained_approvals,
+                        }
                     } else {
                         sess.pending_compaction = Some(PendingBoundaryCompaction {
                             instructions: req.instructions.clone(),
@@ -1510,32 +3292,69 @@ impl AcpdEngine {
                     }
                 }
                 _ => {
-                    // Atomically reserve compaction before releasing lock so concurrent prompts queue.
-                    sess.compacting = true;
-                    CompactDispatch::Immediate
+                    // Atomically reserve compaction with a unique monotonic generation and
+                    // interrupt channel before releasing lock so concurrent prompts queue,
+                    // any lingering detached background waiter is superseded, and a cancelled
+                    // pre-reserved task can never ABA-steal a subsequent compaction pass.
+                    let Some(reservation) = try_reserve_compaction(sess) else {
+                        self.emit_error(
+                            corr_id,
+                            "already_compacting",
+                            "session compaction is already in progress".to_string(),
+                        );
+                        return;
+                    };
+                    CompactDispatch::Immediate(reservation)
                 }
             }
         };
 
         match dispatch {
-            CompactDispatch::Immediate => {
+            CompactDispatch::Immediate(reservation) => {
                 let engine = self.clone();
                 let sid = req.session_id.clone();
                 let instructions = req.instructions.clone();
                 self.emit_ack(corr_id, Some("compaction_started".to_string()), None);
                 tokio::spawn(async move {
                     let _ = engine
-                        .execute_session_compaction(&sid, instructions, trigger, true)
+                        .execute_session_compaction(&sid, instructions, trigger, Some(reservation))
                         .await;
-                    if let Some(next_item) = engine.pop_next_after_compaction(&sid).await {
-                        engine.run_prompt_turn(sid, next_item).await;
+                    if let Some((next_item, next_gen)) =
+                        engine.pop_next_after_compaction(&sid).await
+                    {
+                        engine.run_prompt_turn(sid, next_item, next_gen).await;
                     }
                 });
             }
-            CompactDispatch::ScheduledCancelNow(client, acp_sid) => {
-                self.cancel_pending_approvals_for_session(&req.session_id)
-                    .await;
-                let _ = client.cancel(&acp_sid).await;
+            CompactDispatch::ScheduledCancelNow {
+                client,
+                acp_sid,
+                turn_cancel_tx,
+                snap_turn_gen,
+                snap_compact_gen,
+                drained_approvals,
+            } => {
+                if !drained_approvals.is_empty() {
+                    self.finish_cancelled_approvals(drained_approvals).await;
+                }
+                let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
+                let _ = tokio::time::timeout(cancel_grace, client.cancel(&acp_sid)).await;
+                let delivered =
+                    turn_cancel_tx.is_some_and(|tx| tx.send(TurnInterrupt::ForceSteer).is_ok());
+                if !delivered {
+                    let engine = self.clone();
+                    let sid = req.session_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(cancel_grace).await;
+                        engine
+                            .force_settle_cancelled_if_unchanged(
+                                &sid,
+                                snap_turn_gen,
+                                snap_compact_gen,
+                            )
+                            .await;
+                    });
+                }
                 self.emit_ack(corr_id, Some("compaction_scheduled".to_string()), None);
             }
             CompactDispatch::ScheduledAwaitingBoundary => {
@@ -1544,8 +3363,9 @@ impl AcpdEngine {
         }
     }
 
-    /// Pops the highest-priority prompt queued or force-steered while a compaction pass ran.
-    async fn pop_next_after_compaction(&self, session_id: &str) -> Option<QueuedPrompt> {
+    /// Pops the highest-priority prompt queued or force-steered while a compaction pass ran,
+    /// atomically reserving its turn generation.
+    async fn pop_next_after_compaction(&self, session_id: &str) -> Option<(QueuedPrompt, u64)> {
         let mut map = self.inner.sessions.lock().await;
         let sess = map.get_mut(session_id)?;
         if sess.compacting
@@ -1557,6 +3377,7 @@ impl AcpdEngine {
             return None;
         }
         let mut ops = Vec::new();
+        let mut popped_from_queue = false;
         let popped = if !sess.steer_buffer.is_empty() {
             let steered = sess.steer_buffer.pop_front();
             if sess.steer_phase != SteerPhase::Idle {
@@ -1572,6 +3393,7 @@ impl AcpdEngine {
             if !sess.is_queue_paused {
                 let next_q = sess.queued_prompts.pop_front();
                 if next_q.is_some() {
+                    popped_from_queue = true;
                     sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
                     ops.push(sess.queue_replace_op());
                 }
@@ -1580,6 +3402,23 @@ impl AcpdEngine {
                 None
             }
         };
+        let reserved = match popped {
+            Some(item) => match try_reserve_turn_status(sess) {
+                Some(gen) => Some((item, gen)),
+                None => {
+                    if popped_from_queue {
+                        sess.queued_prompts.push_front(item);
+                        sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+                        ops.push(sess.queue_replace_op());
+                    } else {
+                        sess.steer_buffer.push_front(item);
+                        ops.push(sess.steer_state_update_op());
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
         if !ops.is_empty() {
             self.push_ops_and_maybe_flush(sess, ops);
             if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
@@ -1587,46 +3426,75 @@ impl AcpdEngine {
                 self.emit_delta(batch);
             }
         }
-        if popped.is_some() {
-            try_reserve_turn_status(sess);
-        }
-        popped
+        reserved
     }
 
     /// Executes unified session compaction via native RPC (when advertised/configured) with
     /// automatic `-32601` fallback to the provider's `/compact` slash command (`ADR 0004`).
+    ///
+    /// Bounded by `TimeoutBudget::compaction` and interruptible via `active_compaction_cancel`
+    /// (`prompt.cancel`, `force_interrupt` steer, `PeerEvent::Closed`, `session.disconnect`),
+    /// with an RAII `CompactionGuard` guaranteeing lock release on panic/abort.
     pub(super) async fn execute_session_compaction(
         &self,
         session_id: &str,
         instructions: Option<String>,
         trigger: crate::acp::CompactionTrigger,
-        pre_reserved: bool,
+        reservation: Option<(u64, oneshot::Receiver<CompactionInterrupt>)>,
     ) -> crate::error::Result<bool> {
-        enum CompactionOutcome {
-            Completed(Option<String>),
-            Cancelled,
-            Failed(AcpdError),
-        }
-
-        let (agent_id, tokens_before, compact_entry_id, my_compact_gen) = {
+        let (
+            agent_id,
+            tokens_before,
+            compact_entry_id,
+            my_compact_gen,
+            mut cancel_rx,
+            mut cancel_rx_closed,
+        ) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(session_id) else {
                 return Err(AcpdError::NotFound(format!("session \"{session_id}\"")));
             };
-            if !pre_reserved && sess.compacting {
-                return Ok(false);
-            }
-            sess.compacting = true;
-            sess.compaction_gen = sess.compaction_gen.wrapping_add(1);
-            let gen = sess.compaction_gen;
-            sess.active_compaction_gen = Some(gen);
+            let (gen, cancel_rx, cancel_rx_closed) = match reservation {
+                Some((expected_gen, mut rx)) => {
+                    if !sess.compacting || sess.active_compaction_gen != Some(expected_gen) {
+                        return Ok(false);
+                    }
+                    let mut closed = false;
+                    match rx.try_recv() {
+                        Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
+                            return Ok(false)
+                        }
+                        Ok(
+                            CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer,
+                        ) => {
+                            sess.compacting = false;
+                            sess.compaction_started = false;
+                            sess.active_compaction_gen = None;
+                            sess.active_compaction_cancel = None;
+                            return Ok(false);
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            closed = true;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    (expected_gen, rx, closed)
+                }
+                None => {
+                    let Some((gen, rx)) = try_reserve_compaction(sess) else {
+                        return Ok(false);
+                    };
+                    (gen, rx, false)
+                }
+            };
+            sess.compaction_started = true;
             sess.compaction_summary_buf.clear();
             let before =
                 (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
             sess.compaction_tokens_before = before;
             let cid = sess.state.next_entry_id("compact");
             let now = now_rfc3339();
-            let ops = sess.state.apply_compaction_transition(
+            let mut ops = sess.state.apply_compaction_transition(
                 Some(&cid),
                 Some(crate::acp::CompactionStatus::InProgress),
                 trigger,
@@ -1636,13 +3504,41 @@ impl AcpdEngine {
                 None,
                 &now,
             );
+            let next_status = if sess.live.is_some() {
+                SessionStatus::Running
+            } else {
+                SessionStatus::Connecting
+            };
+            if sess.state.header.status != next_status
+                || sess.state.header.activity_state != AgentActivityState::Working
+            {
+                sess.state.header.status = next_status;
+                sess.state.header.activity_state = AgentActivityState::Working;
+                sess.state.header.updated_at = Some(now);
+                ops.push(TranscriptDeltaOp::StatusUpdate {
+                    status: next_status,
+                    activity_state: AgentActivityState::Working,
+                    detail: None,
+                    last_stop_reason: None,
+                });
+            }
             self.push_ops_and_maybe_flush(sess, ops);
             if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
                 sess.delta_ring.push(batch.clone());
                 self.emit_delta(batch);
             }
-            (sess.state.header.agent_id.clone(), before, cid, gen)
+            (
+                sess.state.header.agent_id.clone(),
+                before,
+                cid,
+                gen,
+                cancel_rx,
+                cancel_rx_closed,
+            )
         };
+
+        let mut compact_guard =
+            CompactionGuard::new(self.clone(), session_id.to_string(), my_compact_gen);
 
         let manifest = self.find_manifest(&agent_id).await;
         let slash_cmd = manifest
@@ -1654,198 +3550,662 @@ impl AcpdEngine {
             .as_ref()
             .and_then(|m| m.extensions.compaction.rpc_method.clone());
 
-        let connect_res = self.ensure_connected(session_id).await;
-        let outcome = match connect_res {
-            Err(err) => CompactionOutcome::Failed(err),
-            Ok((client, acp_sid)) => {
-                let advertised_rpc = {
-                    let map = self.inner.sessions.lock().await;
-                    map.get(session_id)
-                        .and_then(|s| s.live.as_ref())
-                        .and_then(|l| l.init_result.resolved_compact_method())
-                };
-                let rpc_method = advertised_rpc.or(manifest_rpc);
-                let mut rpc_completed = false;
-                let mut summary_from_rpc: Option<String> = None;
-                let mut rpc_hard_err: Option<AcpdError> = None;
+        let compaction_timeout = self.inner.config.runtime.timeouts.compaction;
+        let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
+        let compaction_timeout_fut = tokio::time::sleep(compaction_timeout);
+        tokio::pin!(compaction_timeout_fut);
 
-                if let Some(method) = rpc_method {
-                    match client
-                        .compact_session(&method, &acp_sid, instructions.as_deref())
-                        .await
-                    {
-                        Ok(val) => {
-                            rpc_completed = true;
-                            summary_from_rpc = val
-                                .get("summary")
-                                .or_else(|| val.get("retainedSummary"))
-                                .and_then(|v| {
-                                    crate::providers::acp::wire::extract_compaction_summary_value(
-                                        v, true,
-                                    )
-                                });
+        // Phase 1: Ensure live ACP connection directly (never inside `work_task`), so
+        // `UserCancelled` / `ForceSteer` / `PeerClosed` / timeout immediately drop `connect_fut`
+        // without parking for `cancel_grace` or dispatching compaction onto a late-connecting peer.
+        enum ConnectPhase {
+            Connected(crate::client::AcpClient, String),
+            Settled(CompactionOutcome, bool),
+        }
+        let connect_phase = {
+            let connect_fut =
+                self.ensure_connected(session_id, ConnectOwner::Compaction(my_compact_gen));
+            tokio::pin!(connect_fut);
+            let connect_res = tokio::select! {
+                res = &mut connect_fut => Some(res),
+                _ = &mut compaction_timeout_fut => {
+                    None
+                }
+                interrupt = &mut cancel_rx, if !cancel_rx_closed => {
+                    match interrupt {
+                        Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
+                            compact_guard.disarm();
+                            return Ok(false);
                         }
-                        Err(err) if err.is_method_not_found() => {
-                            rpc_completed = false;
+                        Ok(CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer) => {
+                            return self
+                                .finish_compaction_settlement(
+                                    session_id,
+                                    my_compact_gen,
+                                    &compact_entry_id,
+                                    trigger,
+                                    tokens_before,
+                                    CompactionOutcome::Cancelled,
+                                    true,
+                                    None,
+                                    &mut compact_guard,
+                                )
+                                .await;
                         }
-                        Err(err) => {
-                            rpc_hard_err = Some(err);
+                        Err(_) => {
+                            cancel_rx_closed = true;
+                            let superseded = {
+                                let map = self.inner.sessions.lock().await;
+                                map.get(session_id)
+                                    .map_or(true, |s| s.active_compaction_gen != Some(my_compact_gen))
+                            };
+                            if superseded {
+                                compact_guard.disarm();
+                                return Ok(false);
+                            }
+                            tokio::select! {
+                                res = &mut connect_fut => Some(res),
+                                _ = &mut compaction_timeout_fut => None,
+                            }
                         }
                     }
                 }
-
-                if let Some(err) = rpc_hard_err {
-                    CompactionOutcome::Failed(err)
-                } else if rpc_completed {
-                    CompactionOutcome::Completed(summary_from_rpc)
-                } else {
-                    let prompt_text = match instructions
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(instr) => format!("{slash_cmd} {instr}"),
-                        None => slash_cmd,
+            };
+            match connect_res {
+                Some(Ok((client, acp_sid))) => ConnectPhase::Connected(client, acp_sid),
+                Some(Err(err)) => {
+                    let superseded = {
+                        let map = self.inner.sessions.lock().await;
+                        map.get(session_id)
+                            .map_or(true, |s| s.active_compaction_gen != Some(my_compact_gen))
                     };
-                    let blocks = vec![ContentBlock::Text { text: prompt_text }];
-                    match client.prompt(&acp_sid, blocks).await {
-                        Ok(res) if res.stop_reason == StopReason::Cancelled => {
-                            CompactionOutcome::Cancelled
-                        }
-                        Ok(_) => CompactionOutcome::Completed(None),
-                        Err(err) => CompactionOutcome::Failed(err),
+                    if superseded {
+                        ConnectPhase::Settled(CompactionOutcome::AlreadySettledExternally, false)
+                    } else {
+                        ConnectPhase::Settled(CompactionOutcome::Failed(err), false)
                     }
+                }
+                None => ConnectPhase::Settled(
+                    CompactionOutcome::Failed(AcpdError::Timeout(format!(
+                        "session compaction timed out after {}ms",
+                        compaction_timeout.as_millis()
+                    ))),
+                    true,
+                ),
+            }
+        };
+
+        let mut work_task: Option<tokio::task::JoinHandle<CompactionOutcome>> = None;
+        let (outcome, need_abort_and_kill) = match connect_phase {
+            ConnectPhase::Settled(out, kill) => (out, kill),
+            ConnectPhase::Connected(client, acp_sid) => {
+                // Re-verify cancellation & compaction ownership BEFORE dispatching any upstream
+                // compaction RPC or `/compact` prompt.
+                let mut pre_dispatch_settled: Option<(CompactionOutcome, bool)> = None;
+                if !cancel_rx_closed {
+                    match cancel_rx.try_recv() {
+                        Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
+                            pre_dispatch_settled =
+                                Some((CompactionOutcome::AlreadySettledExternally, false));
+                        }
+                        Ok(
+                            CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer,
+                        ) => {
+                            pre_dispatch_settled = Some((CompactionOutcome::Cancelled, false));
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => {
+                            cancel_rx_closed = true;
+                        }
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                }
+                let advertised_rpc = if pre_dispatch_settled.is_none() {
+                    let map = self.inner.sessions.lock().await;
+                    match map.get(session_id) {
+                        Some(s) if s.active_compaction_gen == Some(my_compact_gen) => s
+                            .live
+                            .as_ref()
+                            .and_then(|l| l.init_result.resolved_compact_method()),
+                        _ => {
+                            pre_dispatch_settled =
+                                Some((CompactionOutcome::AlreadySettledExternally, false));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((out, kill)) = pre_dispatch_settled {
+                    (out, kill)
+                } else {
+                    // Phase 2: Dispatch compaction RPC / `/compact` prompt on the live connection.
+                    let rpc_method = advertised_rpc.or(manifest_rpc);
+                    let mut spawned = tokio::spawn(async move {
+                        let mut rpc_completed = false;
+                        let mut summary_from_rpc: Option<String> = None;
+                        let mut rpc_hard_err: Option<AcpdError> = None;
+
+                        if let Some(method) = rpc_method {
+                            match client
+                                .compact_session(&method, &acp_sid, instructions.as_deref())
+                                .await
+                            {
+                                Ok(val) => {
+                                    rpc_completed = true;
+                                    summary_from_rpc = val
+                                        .get("summary")
+                                        .or_else(|| val.get("retainedSummary"))
+                                        .and_then(|v| {
+                                            crate::providers::acp::wire::extract_compaction_summary_value(
+                                                v, true,
+                                            )
+                                        });
+                                }
+                                Err(err) if err.is_method_not_found() => {
+                                    rpc_completed = false;
+                                }
+                                Err(err) => {
+                                    rpc_hard_err = Some(err);
+                                }
+                            }
+                        }
+
+                        if let Some(err) = rpc_hard_err {
+                            CompactionOutcome::Failed(err)
+                        } else if rpc_completed {
+                            CompactionOutcome::Completed(summary_from_rpc)
+                        } else {
+                            let prompt_text = match instructions
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(instr) => format!("{slash_cmd} {instr}"),
+                                None => slash_cmd,
+                            };
+                            let blocks = vec![ContentBlock::Text { text: prompt_text }];
+                            match client.prompt(&acp_sid, blocks).await {
+                                Ok(res) if res.stop_reason == StopReason::Cancelled => {
+                                    CompactionOutcome::Cancelled
+                                }
+                                Ok(_) => CompactionOutcome::Completed(None),
+                                Err(err) => CompactionOutcome::Failed(err),
+                            }
+                        }
+                    });
+
+                    let res_pair = tokio::select! {
+                        join_res = &mut spawned => {
+                            let out = match join_res {
+                                Ok(o) => o,
+                                Err(err) => CompactionOutcome::Failed(AcpdError::Protocol(format!(
+                                    "compaction task aborted: {err}"
+                                ))),
+                            };
+                            (out, false)
+                        }
+                        _ = &mut compaction_timeout_fut => {
+                            (
+                                CompactionOutcome::Failed(AcpdError::Timeout(format!(
+                                    "session compaction timed out after {}ms",
+                                    compaction_timeout.as_millis()
+                                ))),
+                                true,
+                            )
+                        }
+                        interrupt = &mut cancel_rx, if !cancel_rx_closed => {
+                            match interrupt {
+                                Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
+                                    (CompactionOutcome::AlreadySettledExternally, false)
+                                }
+                                Ok(CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer) => {
+                                    match tokio::time::timeout(cancel_grace, &mut spawned).await {
+                                        Ok(Ok(CompactionOutcome::Completed(summary))) => {
+                                            (CompactionOutcome::Completed(summary), false)
+                                        }
+                                        Ok(Ok(_)) => (CompactionOutcome::Cancelled, false),
+                                        Ok(Err(_)) | Err(_) => (CompactionOutcome::Cancelled, true),
+                                    }
+                                }
+                                Err(_) => {
+                                    // Cancel sender dropped without an explicit signal. Exit immediately if
+                                    // compaction ownership was already superseded; otherwise keep waiting
+                                    // while STILL racing `compaction_timeout_fut`.
+                                    let superseded = {
+                                        let map = self.inner.sessions.lock().await;
+                                        map.get(session_id)
+                                            .map_or(true, |s| s.active_compaction_gen != Some(my_compact_gen))
+                                    };
+                                    if superseded {
+                                        (CompactionOutcome::AlreadySettledExternally, false)
+                                    } else {
+                                        tokio::select! {
+                                            join_res = &mut spawned => {
+                                                let out = match join_res {
+                                                    Ok(o) => o,
+                                                    Err(err) => CompactionOutcome::Failed(AcpdError::Protocol(format!(
+                                                        "compaction task aborted: {err}"
+                                                    ))),
+                                                };
+                                                (out, false)
+                                            }
+                                            _ = &mut compaction_timeout_fut => {
+                                                (
+                                                    CompactionOutcome::Failed(AcpdError::Timeout(format!(
+                                                        "session compaction timed out after {}ms",
+                                                        compaction_timeout.as_millis()
+                                                    ))),
+                                                    true,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    work_task = Some(spawned);
+                    res_pair
                 }
             }
         };
 
-        let mut map = self.inner.sessions.lock().await;
-        if let Some(sess) = map.get_mut(session_id) {
-            if sess.active_compaction_gen != Some(my_compact_gen) {
-                return match outcome {
-                    CompactionOutcome::Completed(_) | CompactionOutcome::Cancelled => Ok(false),
-                    CompactionOutcome::Failed(err) => Err(err),
-                };
+        self.finish_compaction_settlement(
+            session_id,
+            my_compact_gen,
+            &compact_entry_id,
+            trigger,
+            tokens_before,
+            outcome,
+            need_abort_and_kill,
+            work_task,
+            &mut compact_guard,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_compaction_settlement(
+        &self,
+        session_id: &str,
+        my_compact_gen: u64,
+        compact_entry_id: &str,
+        trigger: crate::acp::CompactionTrigger,
+        tokens_before: Option<u64>,
+        outcome: CompactionOutcome,
+        need_abort_and_kill: bool,
+        work_task: Option<tokio::task::JoinHandle<CompactionOutcome>>,
+        compact_guard: &mut CompactionGuard,
+    ) -> crate::error::Result<bool> {
+        if matches!(outcome, CompactionOutcome::AlreadySettledExternally) {
+            if let Some(wt) = work_task {
+                wt.abort();
             }
-            sess.active_compaction_gen = None;
-            sess.compacting = false;
-            let captured_fallback_summary = {
-                let raw = std::mem::take(&mut sess.compaction_summary_buf);
-                let trimmed = raw.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            };
-            let baseline_before = sess.compaction_tokens_before.take().or(tokens_before);
-            let now = now_rfc3339();
-            let raw_after =
-                (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
-            // When synthesizing completion after a `/compact` fallback without a native upstream
-            // `compaction_update`, omit `tokens_after` if the observed `usage_update` did not shrink
-            // (typically the summarization prompt itself), avoiding a misleading "X -> larger Y" delta.
-            let display_after = match (baseline_before, raw_after) {
-                (Some(before), Some(after)) if after >= before => None,
-                (_, after) => after,
-            };
-            // When compaction completed cleanly on a provider that does not emit a post-compaction
-            // shrunk `usage_update` until the next prompt turn (e.g. `/compact` prompt fallback),
-            // clear the stale pre-compaction occupancy and mark it pending refresh so the status
-            // bar does not stay glowing red at the pre-compaction level.
-            // Retain `baseline_before` as the anti-loop watermark so a non-shrinking provider
-            // cannot immediately re-trigger back-to-back auto-compaction on the very next turn.
-            let needs_pending_refresh = matches!(outcome, CompactionOutcome::Completed(_))
-                && baseline_before.is_some()
-                && display_after.is_none();
-            if needs_pending_refresh {
-                sess.state.usage.context_used = 0;
-                sess.state.usage.context_usage_pending_refresh = true;
-                sess.last_auto_compacted_context_used = baseline_before;
-            } else if let Some(cur) = raw_after {
-                // Advance the anti-loop watermark to the post-compaction `context_used` so the
-                // very next turn cannot immediately re-trigger back-to-back auto-compaction.
-                sess.last_auto_compacted_context_used = Some(cur);
-            }
-            // If upstream already emitted a terminal CompactionUpdate, only reconcile flag/usage.
-            let still_in_progress = sess.state.entries.iter().rev().any(|e| {
-                matches!(
-                    e,
-                    crate::hub::TranscriptEntry::Compaction {
-                        id,
-                        status: crate::acp::CompactionStatus::InProgress,
-                        ..
-                    } if id == &compact_entry_id
-                )
-            });
-            let mut ops = match &outcome {
-                CompactionOutcome::Completed(summary) if still_in_progress => {
-                    sess.state.apply_compaction_transition(
-                        Some(&compact_entry_id),
-                        Some(crate::acp::CompactionStatus::Completed),
-                        trigger,
-                        summary.clone().or(captured_fallback_summary),
-                        baseline_before,
-                        display_after,
-                        None,
-                        &now,
-                    )
-                }
-                CompactionOutcome::Cancelled if still_in_progress => {
-                    sess.state.apply_compaction_transition(
-                        Some(&compact_entry_id),
-                        Some(crate::acp::CompactionStatus::Cancelled),
-                        trigger,
-                        None,
-                        baseline_before,
-                        display_after,
-                        None,
-                        &now,
-                    )
-                }
-                CompactionOutcome::Failed(err) if still_in_progress => {
-                    sess.state.apply_compaction_transition(
-                        Some(&compact_entry_id),
-                        Some(crate::acp::CompactionStatus::Failed),
-                        trigger,
-                        None,
-                        baseline_before,
-                        display_after,
-                        Some(err.to_string()),
-                        &now,
-                    )
-                }
-                _ => {
-                    if sess.state.usage.compaction_in_progress || needs_pending_refresh {
-                        sess.state.usage.compaction_in_progress = false;
-                        vec![TranscriptDeltaOp::UsageUpdate {
-                            usage: sess.state.usage.clone(),
-                        }]
-                    } else {
-                        Vec::new()
+            compact_guard.disarm();
+            return Ok(false);
+        }
+
+        // Settle session state, detach any wedged live handle, and atomically drain lingering
+        // approvals under the canonical `sessions` -> `approvals` lock order BEFORE aborting
+        // `work_task` or closing the peer so neither `PeerEvent::Closed` nor a late
+        // `PeerEvent::IncomingRequest` can race and leak an approval or clobber terminal state.
+        let mut live_to_kill: Option<LiveAgentHandle> = None;
+        let mut drained_approvals: Vec<super::PendingApprovalEntry> = Vec::new();
+        {
+            let mut map = self.inner.sessions.lock().await;
+            if let Some(sess) = map.get_mut(session_id) {
+                if sess.active_compaction_gen != Some(my_compact_gen) {
+                    drop(map);
+                    if need_abort_and_kill {
+                        if let Some(wt) = work_task {
+                            wt.abort();
+                        }
                     }
+                    compact_guard.disarm();
+                    return match outcome {
+                        CompactionOutcome::Completed(_)
+                        | CompactionOutcome::Cancelled
+                        | CompactionOutcome::AlreadySettledExternally => Ok(false),
+                        CompactionOutcome::Failed(err) => Err(err),
+                    };
                 }
-            };
-            // If `ensure_connected` transitioned a cold session into `Connecting`, settle back
-            // to `Idle` so queued prompts and subsequent turns are never wedged.
-            if sess.state.header.status == SessionStatus::Connecting {
-                sess.state.header.status = SessionStatus::Idle;
-                sess.state.header.activity_state = AgentActivityState::Idle;
-                sess.state.header.updated_at = Some(now.clone());
-                ops.push(TranscriptDeltaOp::StatusUpdate {
-                    status: SessionStatus::Idle,
-                    activity_state: AgentActivityState::Idle,
-                    detail: None,
-                    last_stop_reason: None,
+                sess.active_compaction_gen = None;
+                sess.active_compaction_cancel = None;
+                sess.compacting = false;
+                sess.compaction_started = false;
+                sess.state.header.has_pending_permission = false;
+                sess.state.header.has_pending_question = false;
+                if need_abort_and_kill {
+                    sess.state.acp_session_id = None;
+                    live_to_kill = sess.detach_live();
+                }
+                drained_approvals = self
+                    .drain_pending_approvals_under_sessions_lock(session_id)
+                    .await;
+                let captured_fallback_summary = {
+                    let raw = std::mem::take(&mut sess.compaction_summary_buf);
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                };
+                let baseline_before = sess.compaction_tokens_before.take().or(tokens_before);
+                let now = now_rfc3339();
+                let raw_after =
+                    (sess.state.usage.context_used > 0).then_some(sess.state.usage.context_used);
+                // When synthesizing completion after a `/compact` fallback without a native upstream
+                // `compaction_update`, omit `tokens_after` if the observed `usage_update` did not shrink
+                // (typically the summarization prompt itself), avoiding a misleading "X -> larger Y" delta.
+                let display_after = match (baseline_before, raw_after) {
+                    (Some(before), Some(after)) if after >= before => None,
+                    (_, after) => after,
+                };
+                // When compaction completed cleanly on a provider that does not emit a post-compaction
+                // shrunk `usage_update` until the next prompt turn (e.g. `/compact` prompt fallback),
+                // clear the stale pre-compaction occupancy and mark it pending refresh so the status
+                // bar does not stay glowing red at the pre-compaction level.
+                // Retain `baseline_before` as the anti-loop watermark so a non-shrinking provider
+                // cannot immediately re-trigger back-to-back auto-compaction on the very next turn.
+                let needs_pending_refresh = matches!(outcome, CompactionOutcome::Completed(_))
+                    && baseline_before.is_some()
+                    && display_after.is_none();
+                if needs_pending_refresh {
+                    sess.state.usage.context_used = 0;
+                    sess.state.usage.context_usage_pending_refresh = true;
+                    sess.last_auto_compacted_context_used = baseline_before;
+                } else if let Some(cur) = raw_after {
+                    // Advance the anti-loop watermark to the post-compaction `context_used` so the
+                    // very next turn cannot immediately re-trigger back-to-back auto-compaction.
+                    sess.last_auto_compacted_context_used = Some(cur);
+                }
+                // If upstream already emitted a terminal CompactionUpdate, only reconcile flag/usage.
+                let still_in_progress = sess.state.entries.iter().rev().any(|e| {
+                    matches!(
+                        e,
+                        crate::hub::TranscriptEntry::Compaction {
+                            id,
+                            status: crate::acp::CompactionStatus::InProgress,
+                            ..
+                        } if id == compact_entry_id
+                    )
                 });
+                let mut ops = match &outcome {
+                    CompactionOutcome::Completed(summary) if still_in_progress => {
+                        sess.state.apply_compaction_transition(
+                            Some(compact_entry_id),
+                            Some(crate::acp::CompactionStatus::Completed),
+                            trigger,
+                            summary.clone().or(captured_fallback_summary),
+                            baseline_before,
+                            display_after,
+                            None,
+                            &now,
+                        )
+                    }
+                    CompactionOutcome::Cancelled if still_in_progress => {
+                        sess.state.apply_compaction_transition(
+                            Some(compact_entry_id),
+                            Some(crate::acp::CompactionStatus::Cancelled),
+                            trigger,
+                            None,
+                            baseline_before,
+                            display_after,
+                            None,
+                            &now,
+                        )
+                    }
+                    CompactionOutcome::Failed(err) if still_in_progress => {
+                        sess.state.apply_compaction_transition(
+                            Some(compact_entry_id),
+                            Some(crate::acp::CompactionStatus::Failed),
+                            trigger,
+                            None,
+                            baseline_before,
+                            display_after,
+                            Some(err.to_string()),
+                            &now,
+                        )
+                    }
+                    _ => {
+                        if sess.state.usage.compaction_in_progress || needs_pending_refresh {
+                            sess.state.usage.compaction_in_progress = false;
+                            vec![TranscriptDeltaOp::UsageUpdate {
+                                usage: sess.state.usage.clone(),
+                            }]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                // Also sweep any stray open entries (e.g. `ToolCall` / streaming chunks emitted
+                // during a `/compact` slash-prompt fallback) so zero entries stay `in_progress`
+                // after compaction completes, cancels, or times out.
+                let stray_status = match outcome {
+                    CompactionOutcome::Completed(_) => crate::acp::ToolCallStatus::Completed,
+                    _ => crate::acp::ToolCallStatus::Failed,
+                };
+                ops.extend(sess.state.finalize_all_open_entries(&now, stray_status));
+                if need_abort_and_kill {
+                    let _ = sess.semantic.on_agent_disconnected();
+                } else {
+                    let stop_reason = match outcome {
+                        CompactionOutcome::Completed(_) => StopReason::EndTurn,
+                        _ => StopReason::Cancelled,
+                    };
+                    let _ = sess.semantic.on_turn_settled(stop_reason);
+                }
+                if sess.semantic.take_background_dirty() {
+                    ops.push(sess.background_tasks_replace_op());
+                }
+                // Settle session status back to `Idle` so queued prompts, inventory sync, and
+                // subsequent turns are never wedged (including `NeedsPermission` triggered during
+                // a `/compact` prompt fallback).
+                if matches!(
+                    sess.state.header.status,
+                    SessionStatus::Connecting
+                        | SessionStatus::Running
+                        | SessionStatus::NeedsPermission
+                ) {
+                    sess.state.header.status = SessionStatus::Idle;
+                    sess.state.header.activity_state = AgentActivityState::Idle;
+                    sess.state.header.has_pending_permission = false;
+                    sess.state.header.has_pending_question = false;
+                    sess.state.header.updated_at = Some(now.clone());
+                    ops.push(TranscriptDeltaOp::StatusUpdate {
+                        status: SessionStatus::Idle,
+                        activity_state: AgentActivityState::Idle,
+                        detail: None,
+                        last_stop_reason: None,
+                    });
+                }
+                self.push_ops_and_maybe_flush(sess, ops);
+                if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+                    sess.delta_ring.push(batch.clone());
+                    self.emit_delta(batch);
+                }
             }
-            self.push_ops_and_maybe_flush(sess, ops);
-            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
-                sess.delta_ring.push(batch.clone());
-                self.emit_delta(batch);
+        }
+        compact_guard.disarm();
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
+        }
+        if need_abort_and_kill {
+            if let Some(wt) = work_task {
+                wt.abort();
             }
+        }
+        if let Some(live) = live_to_kill {
+            close_live_handle(live).await;
         }
         match outcome {
             CompactionOutcome::Completed(_) => Ok(true),
-            CompactionOutcome::Cancelled => Ok(false),
+            CompactionOutcome::Cancelled | CompactionOutcome::AlreadySettledExternally => Ok(false),
             CompactionOutcome::Failed(err) => Err(err),
         }
+    }
+
+    /// Settles an early `UserCancelled` or `ForceSteer` interrupt during Step 2 (`ensure_connected`)
+    /// or Step 2.5 (`config_overrides`), atomically draining pending approvals, consuming any
+    /// scheduled `pending_compaction` (so it can never strand on `Idle`), executing scheduled
+    /// compaction when `ForceSteer` triggered it, and returning the next reserved prompt (if any).
+    async fn settle_early_turn_interrupt(
+        &self,
+        session_id: &str,
+        my_gen: u64,
+        interrupt: TurnInterrupt,
+        detach_live: bool,
+    ) -> Option<(QueuedPrompt, u64)> {
+        let force_steer = matches!(interrupt, TurnInterrupt::ForceSteer);
+        let (live_to_kill, steered_next, scheduled_compaction, drained_approvals) = {
+            let mut map = self.inner.sessions.lock().await;
+            if let Some(sess) = map.get_mut(session_id) {
+                if sess.active_turn_gen != my_gen {
+                    (None, None, None, Vec::new())
+                } else {
+                    let live = if detach_live {
+                        sess.state.acp_session_id = None;
+                        sess.detach_live()
+                    } else {
+                        None
+                    };
+                    sess.active_turn_cancel = None;
+                    sess.foreground_yield_tx = None;
+                    sess.detached_bg_wait_gen = None;
+                    sess.cancel_before_turn_start = false;
+                    sess.state.header.has_pending_permission = false;
+                    sess.state.header.has_pending_question = false;
+                    let pending_compact = sess.pending_compaction.take();
+                    let cancel_res = SessionPromptResult {
+                        stop_reason: StopReason::Cancelled,
+                        usage: None,
+                        meta: None,
+                    };
+                    let mut ops = if detach_live {
+                        // Peer was detached & killed (suppressing `PeerEvent::Closed`), so
+                        // finalize ALL open entries including killed background daemons.
+                        let ops = sess
+                            .state
+                            .apply_turn_result(&cancel_res, &now_rfc3339(), None);
+                        let _ = sess.semantic.on_agent_disconnected();
+                        ops
+                    } else {
+                        let bg_ids = sess.semantic.background_tool_call_ids().clone();
+                        let ops = sess.state.apply_turn_result_with_background(
+                            &cancel_res,
+                            &now_rfc3339(),
+                            None,
+                            &bg_ids,
+                        );
+                        let _ = sess.semantic.on_turn_settled(StopReason::Cancelled);
+                        ops
+                    };
+                    if sess.semantic.take_background_dirty() {
+                        ops.push(sess.background_tasks_replace_op());
+                    }
+                    let mut popped = if force_steer
+                        && !sess.steer_buffer.is_empty()
+                        && sess.steer_phase == SteerPhase::Cancelling
+                    {
+                        let s = sess.steer_buffer.pop_front();
+                        sess.steer_phase = SteerPhase::Idle;
+                        ops.push(sess.steer_state_update_op());
+                        s
+                    } else {
+                        if sess.steer_phase != SteerPhase::Idle {
+                            sess.steer_phase = SteerPhase::Idle;
+                            ops.push(sess.steer_state_update_op());
+                        }
+                        None
+                    };
+                    let scheduled_compaction = if force_steer {
+                        pending_compact.and_then(|pc| {
+                            if pc.cancelling
+                                && !sess.compacting
+                                && (popped.is_none()
+                                    || pc.trigger == crate::acp::CompactionTrigger::Manual)
+                            {
+                                if let Some(steered) = popped.take() {
+                                    sess.steer_buffer.push_front(steered);
+                                    ops.push(sess.steer_state_update_op());
+                                }
+                                try_reserve_compaction(sess).map(|reservation| (pc, reservation))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let steered = match popped {
+                        Some(item_s) => match try_reserve_turn_status(sess) {
+                            Some(next_gen) => Some((item_s, next_gen)),
+                            None => {
+                                sess.steer_buffer.push_front(item_s);
+                                ops.push(sess.steer_state_update_op());
+                                if scheduled_compaction.is_none() {
+                                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                                }
+                                None
+                            }
+                        },
+                        None => {
+                            if scheduled_compaction.is_none() {
+                                sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                            }
+                            None
+                        }
+                    };
+                    self.push_ops_and_maybe_flush(sess, ops);
+                    if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+                        sess.delta_ring.push(batch.clone());
+                        self.emit_delta(batch);
+                    }
+                    let drained = self
+                        .drain_pending_approvals_under_sessions_lock(session_id)
+                        .await;
+                    (live, steered, scheduled_compaction, drained)
+                }
+            } else {
+                (None, None, None, Vec::new())
+            }
+        };
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
+        }
+        if let Some(live) = live_to_kill {
+            close_live_handle(live).await;
+        }
+        let mut next_after = steered_next;
+        if let Some((pc, reservation)) = scheduled_compaction {
+            let _ = self
+                .execute_session_compaction(
+                    session_id,
+                    pc.instructions,
+                    pc.trigger,
+                    Some(reservation),
+                )
+                .await;
+            if next_after.is_none() {
+                next_after = self.pop_next_after_compaction(session_id).await;
+            }
+        }
+        next_after
+    }
+
+    /// Detaches and returns the session's live upstream handle under lock ONLY if
+    /// `active_turn_gen == expected_turn_gen`, preventing a late-waking turn from killing a newer
+    /// turn's live connection.
+    async fn detach_live_handle_if_gen(
+        &self,
+        session_id: &str,
+        expected_turn_gen: u64,
+    ) -> Option<LiveAgentHandle> {
+        let mut map = self.inner.sessions.lock().await;
+        let sess = map.get_mut(session_id)?;
+        if sess.active_turn_gen != expected_turn_gen {
+            return None;
+        }
+        sess.state.acp_session_id = None;
+        sess.detach_live()
     }
 
     /// Applies a map of `(configId -> value)` overrides onto a live ACP session cleanly
@@ -1863,6 +4223,7 @@ impl AcpdEngine {
             .host_policy
             .bypass_permissions_mode_id
             .as_str();
+        let rpc_timeout = self.inner.config.runtime.timeouts.control_rpc;
         for (config_id, value) in overrides {
             if config_id == "mode" && value == bypass_mode_id {
                 let mut map = self.inner.sessions.lock().await;
@@ -1872,7 +4233,16 @@ impl AcpdEngine {
                 }
                 continue;
             }
-            match client.set_config_option(acp_sid, config_id, value).await {
+            let set_res = match tokio::time::timeout(
+                rpc_timeout,
+                client.set_config_option(acp_sid, config_id, value),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            match set_res {
                 Ok(res) => {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(session_id) {
@@ -1891,9 +4261,11 @@ impl AcpdEngine {
                 }
                 Err(err) if err.is_method_not_found() => {
                     if config_id == "model" {
-                        let _ = client.set_model(acp_sid, value).await;
+                        let _ = tokio::time::timeout(rpc_timeout, client.set_model(acp_sid, value))
+                            .await;
                     } else if config_id == "mode" {
-                        let _ = client.set_mode(acp_sid, value).await;
+                        let _ = tokio::time::timeout(rpc_timeout, client.set_mode(acp_sid, value))
+                            .await;
                     }
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(session_id) {
@@ -1907,13 +4279,39 @@ impl AcpdEngine {
         }
     }
 
-    pub(super) async fn mark_session_error(&self, session_id: &str, message: String) {
-        self.cancel_pending_approvals_for_session(session_id).await;
+    pub(super) async fn mark_session_error_if_gen(
+        &self,
+        session_id: &str,
+        expected_turn_gen: Option<u64>,
+        message: String,
+    ) {
         let mut map = self.inner.sessions.lock().await;
-        if let Some(sess) = map.get_mut(session_id) {
-            let now = now_rfc3339();
+        let Some(sess) = map.get_mut(session_id) else {
+            return;
+        };
+        if let Some(gen) = expected_turn_gen {
+            if sess.active_turn_gen != gen {
+                return;
+            }
+        }
+        sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+        sess.active_turn_cancel = None;
+        sess.foreground_yield_tx = None;
+        sess.detached_bg_wait_gen = None;
+        sess.cancel_before_turn_start = false;
+        sess.replaying_load = false;
+        let now = now_rfc3339();
+        let mut ops = if sess.live.is_none() {
+            // No live peer remains (e.g. forced timeout disconnect or failed connect), so
+            // finalize ALL open entries including killed background daemons.
+            let ops = sess
+                .state
+                .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
+            let _ = sess.semantic.on_agent_disconnected();
+            ops
+        } else {
             let bg_ids = sess.semantic.background_tool_call_ids().clone();
-            let mut ops = sess.state.finalize_open_entries_excluding(
+            let ops = sess.state.finalize_open_entries_excluding(
                 &now,
                 crate::acp::ToolCallStatus::Failed,
                 &bg_ids,
@@ -1921,37 +4319,54 @@ impl AcpdEngine {
             let _ = sess
                 .semantic
                 .on_turn_settled(crate::acp::StopReason::Cancelled);
-            if sess.semantic.take_background_dirty() {
-                ops.push(sess.background_tasks_replace_op());
-            }
-            if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
-                sess.steer_buffer.clear();
-                sess.steer_phase = SteerPhase::Idle;
-                ops.push(sess.steer_state_update_op());
-            }
-            sess.telemetry.reset();
-            sess.pending_compaction = None;
-            sess.mid_turn_auto_compact_streak = 0;
-            if sess.state.usage.live_tps.take().is_some() {
-                ops.push(TranscriptDeltaOp::UsageUpdate {
-                    usage: sess.state.usage.clone(),
-                });
-            }
-            sess.state.header.status = SessionStatus::Error;
-            sess.state.header.activity_state = AgentActivityState::Error;
-            sess.state.header.updated_at = Some(now);
-            ops.push(TranscriptDeltaOp::StatusUpdate {
-                status: SessionStatus::Error,
-                activity_state: AgentActivityState::Error,
-                detail: Some(message),
-                last_stop_reason: None,
+            ops
+        };
+        if sess.semantic.take_background_dirty() {
+            ops.push(sess.background_tasks_replace_op());
+        }
+        if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
+            sess.steer_buffer.clear();
+            sess.steer_phase = SteerPhase::Idle;
+            ops.push(sess.steer_state_update_op());
+        }
+        sess.telemetry.reset();
+        sess.pending_compaction = None;
+        sess.mid_turn_auto_compact_streak = 0;
+        if sess.state.usage.live_tps.take().is_some() {
+            ops.push(TranscriptDeltaOp::UsageUpdate {
+                usage: sess.state.usage.clone(),
             });
-            if !sess.queued_prompts.is_empty() {
-                sess.is_queue_paused = true;
-                sess.queue_pause_reason = Some("error".to_string());
-                ops.push(sess.queue_replace_op());
-            }
-            self.push_ops_and_maybe_flush(sess, ops);
+        }
+        sess.state.header.status = SessionStatus::Error;
+        sess.state.header.activity_state = AgentActivityState::Error;
+        sess.state.header.has_pending_permission = false;
+        sess.state.header.has_pending_question = false;
+        sess.state.header.updated_at = Some(now);
+        ops.push(TranscriptDeltaOp::StatusUpdate {
+            status: SessionStatus::Error,
+            activity_state: AgentActivityState::Error,
+            detail: Some(message),
+            last_stop_reason: None,
+        });
+        if !sess.queued_prompts.is_empty() {
+            sess.is_queue_paused = true;
+            sess.queue_pause_reason = Some("error".to_string());
+            ops.push(sess.queue_replace_op());
+        }
+        self.push_ops_and_maybe_flush(sess, ops);
+        if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+            sess.delta_ring.push(batch.clone());
+            self.emit_delta(batch);
+        }
+        // Drain matching approvals atomically under the canonical `sessions` -> `approvals` lock
+        // order so an immediately starting Turn 2 on a still-hot connection cannot have its new
+        // approval cancelled by Turn 1's error cleanup.
+        let drained_approvals = self
+            .drain_pending_approvals_under_sessions_lock(session_id)
+            .await;
+        drop(map);
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
         }
     }
 }
@@ -2168,25 +4583,439 @@ pub(super) fn build_blocks_from_attachments(
     blocks
 }
 
+/// Closes the JSON-RPC peer and terminates any owned subprocess tree for a detached handle.
+async fn close_live_handle(mut live: LiveAgentHandle) {
+    live.client.close().await;
+    if let Some(mut child) = live.child.take() {
+        child.kill_tree().await;
+    }
+}
+
+/// Generation-checked RAII safety guard guaranteeing `sess.compacting` and active compaction
+/// state are always released if `execute_session_compaction` panics or is externally aborted.
+struct CompactionGuard {
+    engine: AcpdEngine,
+    session_id: String,
+    my_gen: u64,
+    armed: bool,
+}
+
+impl CompactionGuard {
+    fn new(engine: AcpdEngine, session_id: String, my_gen: u64) -> Self {
+        Self {
+            engine,
+            session_id,
+            my_gen,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+enum CompactionOutcome {
+    Completed(Option<String>),
+    Cancelled,
+    Failed(AcpdError),
+    AlreadySettledExternally,
+}
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.engine.inner.sessions.try_lock() {
+            let owned = map.get_mut(&self.session_id).is_some_and(|sess| {
+                cleanup_aborted_compaction(&self.engine, &self.session_id, self.my_gen, sess)
+            });
+            if owned {
+                if let Ok(mut approvals) = self.engine.inner.approvals.try_lock() {
+                    let keys: Vec<String> = approvals
+                        .iter()
+                        .filter(|(_, entry)| entry.event.session_id == self.session_id)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let drained: Vec<super::PendingApprovalEntry> = keys
+                        .into_iter()
+                        .filter_map(|k| approvals.remove(&k))
+                        .collect();
+                    drop(approvals);
+                    drop(map);
+                    if !drained.is_empty() {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let eng = self.engine.clone();
+                            handle.spawn(async move {
+                                eng.finish_cancelled_approvals(drained).await;
+                            });
+                        }
+                    }
+                    return;
+                }
+                // `approvals` lock was briefly contended: only drain if no newer active turn or
+                // compaction has started by the time we re-acquire `sessions -> approvals`.
+                drop(map);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let eng = self.engine.clone();
+                    let sid = self.session_id.clone();
+                    handle.spawn(async move {
+                        let drained = {
+                            let map = eng.inner.sessions.lock().await;
+                            let still_settled = map.get(&sid).map_or(true, |s| {
+                                !s.compacting
+                                    && !matches!(
+                                        s.state.header.status,
+                                        SessionStatus::Connecting
+                                            | SessionStatus::Running
+                                            | SessionStatus::NeedsPermission
+                                    )
+                            });
+                            if still_settled {
+                                eng.drain_pending_approvals_under_sessions_lock(&sid).await
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        if !drained.is_empty() {
+                            eng.finish_cancelled_approvals(drained).await;
+                        }
+                    });
+                }
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let engine = self.engine.clone();
+            let sid = self.session_id.clone();
+            let my_gen = self.my_gen;
+            handle.spawn(async move {
+                let drained = {
+                    let mut map = engine.inner.sessions.lock().await;
+                    let owned = map.get_mut(&sid).is_some_and(|sess| {
+                        cleanup_aborted_compaction(&engine, &sid, my_gen, sess)
+                    });
+                    if owned {
+                        engine
+                            .drain_pending_approvals_under_sessions_lock(&sid)
+                            .await
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !drained.is_empty() {
+                    engine.finish_cancelled_approvals(drained).await;
+                }
+            });
+        }
+    }
+}
+
+fn cleanup_aborted_compaction(
+    engine: &AcpdEngine,
+    sid: &str,
+    my_gen: u64,
+    sess: &mut ManagedSession,
+) -> bool {
+    if sess.active_compaction_gen != Some(my_gen) {
+        return false;
+    }
+    sess.active_compaction_gen = None;
+    sess.active_compaction_cancel = None;
+    sess.compacting = false;
+    sess.compaction_started = false;
+    sess.replaying_load = false;
+    sess.compaction_summary_buf.clear();
+    sess.compaction_tokens_before = None;
+    sess.state.usage.compaction_in_progress = false;
+    let now = now_rfc3339();
+    let mut ops = sess
+        .state
+        .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
+    let _ = sess
+        .semantic
+        .on_turn_settled(crate::acp::StopReason::Cancelled);
+    if sess.semantic.take_background_dirty() {
+        ops.push(sess.background_tasks_replace_op());
+    }
+    if matches!(
+        sess.state.header.status,
+        SessionStatus::Connecting | SessionStatus::Running | SessionStatus::NeedsPermission
+    ) {
+        sess.state.header.status = SessionStatus::Error;
+        sess.state.header.activity_state = AgentActivityState::Error;
+        sess.state.header.has_pending_permission = false;
+        sess.state.header.has_pending_question = false;
+        sess.state.header.updated_at = Some(now);
+        ops.push(TranscriptDeltaOp::StatusUpdate {
+            status: SessionStatus::Error,
+            activity_state: AgentActivityState::Error,
+            detail: Some("Session compaction terminated unexpectedly.".to_string()),
+            last_stop_reason: None,
+        });
+    }
+    ops.push(TranscriptDeltaOp::UsageUpdate {
+        usage: sess.state.usage.clone(),
+    });
+    engine.push_ops_and_maybe_flush(sess, ops);
+    if let Some(batch) = sess.coalescer.flush(sid, sess.state.next_seq()) {
+        sess.delta_ring.push(batch.clone());
+        engine.emit_delta(batch);
+    }
+    true
+}
+
+/// Generation-checked RAII safety guard guaranteeing foreground turn status is always released
+/// if `run_prompt_turn` panics or is externally aborted.
+struct TurnGuard {
+    engine: AcpdEngine,
+    session_id: String,
+    my_gen: u64,
+    armed: bool,
+}
+
+impl TurnGuard {
+    fn new(engine: AcpdEngine, session_id: String, my_gen: u64) -> Self {
+        Self {
+            engine,
+            session_id,
+            my_gen,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.engine.inner.sessions.try_lock() {
+            let owned = map.get_mut(&self.session_id).is_some_and(|sess| {
+                cleanup_aborted_turn(&self.engine, &self.session_id, self.my_gen, sess)
+            });
+            if owned {
+                if let Ok(mut approvals) = self.engine.inner.approvals.try_lock() {
+                    let keys: Vec<String> = approvals
+                        .iter()
+                        .filter(|(_, entry)| entry.event.session_id == self.session_id)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let drained: Vec<super::PendingApprovalEntry> = keys
+                        .into_iter()
+                        .filter_map(|k| approvals.remove(&k))
+                        .collect();
+                    drop(approvals);
+                    drop(map);
+                    if !drained.is_empty() {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let eng = self.engine.clone();
+                            handle.spawn(async move {
+                                eng.finish_cancelled_approvals(drained).await;
+                            });
+                        }
+                    }
+                    return;
+                }
+                drop(map);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let eng = self.engine.clone();
+                    let sid = self.session_id.clone();
+                    handle.spawn(async move {
+                        let drained = {
+                            let map = eng.inner.sessions.lock().await;
+                            let still_settled = map.get(&sid).map_or(true, |s| {
+                                !s.compacting
+                                    && !matches!(
+                                        s.state.header.status,
+                                        SessionStatus::Connecting
+                                            | SessionStatus::Running
+                                            | SessionStatus::NeedsPermission
+                                    )
+                            });
+                            if still_settled {
+                                eng.drain_pending_approvals_under_sessions_lock(&sid).await
+                            } else {
+                                Vec::new()
+                            }
+                        };
+                        if !drained.is_empty() {
+                            eng.finish_cancelled_approvals(drained).await;
+                        }
+                    });
+                }
+            }
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let engine = self.engine.clone();
+            let sid = self.session_id.clone();
+            let my_gen = self.my_gen;
+            handle.spawn(async move {
+                let drained = {
+                    let mut map = engine.inner.sessions.lock().await;
+                    let owned = map
+                        .get_mut(&sid)
+                        .is_some_and(|sess| cleanup_aborted_turn(&engine, &sid, my_gen, sess));
+                    if owned {
+                        engine
+                            .drain_pending_approvals_under_sessions_lock(&sid)
+                            .await
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !drained.is_empty() {
+                    engine.finish_cancelled_approvals(drained).await;
+                }
+            });
+        }
+    }
+}
+
+fn cleanup_aborted_turn(
+    engine: &AcpdEngine,
+    sid: &str,
+    my_gen: u64,
+    sess: &mut ManagedSession,
+) -> bool {
+    if sess.active_turn_gen != my_gen {
+        return false;
+    }
+    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+    sess.active_turn_cancel = None;
+    sess.foreground_yield_tx = None;
+    sess.detached_bg_wait_gen = None;
+    sess.cancel_before_turn_start = false;
+    sess.replaying_load = false;
+    sess.pending_compaction = None;
+    sess.mid_turn_auto_compact_streak = 0;
+    sess.telemetry.reset();
+    let now = now_rfc3339();
+    let mut ops = sess
+        .state
+        .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
+    let _ = sess
+        .semantic
+        .on_turn_settled(crate::acp::StopReason::Cancelled);
+    if sess.semantic.take_background_dirty() {
+        ops.push(sess.background_tasks_replace_op());
+    }
+    if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
+        sess.steer_buffer.clear();
+        sess.steer_phase = SteerPhase::Idle;
+        ops.push(sess.steer_state_update_op());
+    }
+    if sess.state.usage.live_tps.take().is_some() {
+        ops.push(TranscriptDeltaOp::UsageUpdate {
+            usage: sess.state.usage.clone(),
+        });
+    }
+    if matches!(
+        sess.state.header.status,
+        SessionStatus::Connecting | SessionStatus::Running | SessionStatus::NeedsPermission
+    ) {
+        sess.state.header.status = SessionStatus::Error;
+        sess.state.header.activity_state = AgentActivityState::Error;
+        sess.state.header.has_pending_permission = false;
+        sess.state.header.has_pending_question = false;
+        sess.state.header.updated_at = Some(now);
+        ops.push(TranscriptDeltaOp::StatusUpdate {
+            status: SessionStatus::Error,
+            activity_state: AgentActivityState::Error,
+            detail: Some("Prompt turn terminated unexpectedly.".to_string()),
+            last_stop_reason: None,
+        });
+    }
+    if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+        sess.is_queue_paused = true;
+        sess.queue_pause_reason = Some("error".to_string());
+        ops.push(sess.queue_replace_op());
+    }
+    engine.push_ops_and_maybe_flush(sess, ops);
+    if let Some(batch) = sess.coalescer.flush(sid, sess.state.next_seq()) {
+        sess.delta_ring.push(batch.clone());
+        engine.emit_delta(batch);
+    }
+    true
+}
+
+/// Atomically reserves session-exclusive compaction ownership under the `sessions` lock,
+/// stamping `compaction_gen`, `active_compaction_gen`, and `active_compaction_cancel`
+/// immediately so a cancelled pre-reserved compaction can never ABA-steal a later pass.
+fn try_reserve_compaction(
+    sess: &mut ManagedSession,
+) -> Option<(u64, oneshot::Receiver<CompactionInterrupt>)> {
+    if sess.compacting || sess.active_compaction_gen.is_some() {
+        return None;
+    }
+    sess.compacting = true;
+    sess.compaction_started = false;
+    // Supersede any lingering detached background waiter so it can never clobber an
+    // active compaction pass or pop queued prompts out from under `sess.compacting`.
+    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+    sess.detached_bg_wait_gen = None;
+    sess.foreground_yield_tx = None;
+    sess.cancel_before_turn_start = false;
+    if let Some(tx) = sess.active_turn_cancel.take() {
+        let _ = tx.send(TurnInterrupt::Disconnected);
+    }
+    sess.compaction_gen = sess.compaction_gen.wrapping_add(1);
+    let gen = sess.compaction_gen;
+    sess.active_compaction_gen = Some(gen);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    sess.active_compaction_cancel = Some(cancel_tx);
+    Some((gen, cancel_rx))
+}
+
 /// Atomically reserves turn execution under the `sessions` lock so concurrent
 /// `prompt.send` / `switch_provider` / `compact` commands arriving while an
 /// async `before_prompt` hook awaits a Host RPC see a busy session and queue
 /// cleanly instead of racing into duplicate turns.
-fn try_reserve_turn_status(sess: &mut ManagedSession) -> bool {
+///
+/// Returns `Some(reserved_turn_gen)` to pass explicitly into `run_prompt_turn`.
+fn try_reserve_turn_status(sess: &mut ManagedSession) -> Option<u64> {
     if sess.compacting
         || matches!(
             sess.state.header.status,
             SessionStatus::Running | SessionStatus::Connecting | SessionStatus::NeedsPermission
         )
     {
-        return false;
+        return None;
     }
+    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+    sess.detached_bg_wait_gen = None;
+    sess.foreground_yield_tx = None;
+    sess.active_turn_cancel = None;
+    sess.cancel_before_turn_start = false;
     sess.state.header.status = if sess.live.is_some() {
         SessionStatus::Running
     } else {
         SessionStatus::Connecting
     };
-    true
+    Some(sess.active_turn_gen)
+}
+
+#[cfg(test)]
+pub(super) fn try_reserve_turn_status_for_test(sess: &mut ManagedSession) -> bool {
+    try_reserve_turn_status(sess).is_some()
+}
+
+#[cfg(test)]
+pub(super) fn try_reserve_turn_status_gen_for_test(sess: &mut ManagedSession) -> Option<u64> {
+    try_reserve_turn_status(sess)
+}
+
+#[cfg(test)]
+pub(super) fn try_reserve_compaction_for_test(
+    sess: &mut ManagedSession,
+) -> Option<(u64, oneshot::Receiver<CompactionInterrupt>)> {
+    try_reserve_compaction(sess)
 }
 
 /// Applies `before_prompt` hook rewrites consistently across `item.prompt` and

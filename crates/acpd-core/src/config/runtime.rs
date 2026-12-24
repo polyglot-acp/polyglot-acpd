@@ -19,6 +19,18 @@ pub struct TimeoutBudget {
     pub stream_drain_grace: Duration,
     /// Minimum floor applied to provider manifest `connect_timeout_secs` during ACP `initialize`.
     pub min_connect_init: Duration,
+    /// Timeout for ACP session establishment RPCs (`session/resume`, `session/load`, `session/new`).
+    pub session_setup: Duration,
+    /// End-to-end wall-clock timeout for a single `session.compact` pass (RPC or `/compact` fallback).
+    pub compaction: Duration,
+    /// Grace window after cooperative `session/cancel` before force-aborting a hung RPC and tearing
+    /// down the unresponsive live transport so the session is guaranteed to unlock.
+    pub cancel_grace: Duration,
+    /// Timeout for foreground session control RPCs (`session/set_config_option`, `set_model`, `set_mode`).
+    pub control_rpc: Duration,
+    /// Optional wall-clock watchdog for foreground `session/prompt` turns (`None` by default;
+    /// injectable by embedders and liveness/chaos tests).
+    pub prompt_turn: Option<Duration>,
     /// Minimum floor applied during one-shot `provider.probe` capability inspection.
     pub provider_probe_min: Duration,
     /// Timeout for each `session/set_config_option` call during model capability probing.
@@ -54,6 +66,11 @@ impl Default for TimeoutBudget {
             upstream_disposal: Duration::from_secs(3),
             stream_drain_grace: Duration::from_millis(120),
             min_connect_init: Duration::from_secs(5),
+            session_setup: Duration::from_secs(30),
+            compaction: Duration::from_secs(120),
+            cancel_grace: Duration::from_millis(1500),
+            control_rpc: Duration::from_secs(15),
+            prompt_turn: None,
             provider_probe_min: Duration::from_secs(10),
             provider_probe_model_config: Duration::from_secs(5),
             provider_probe_commands_drain: Duration::from_millis(80),
