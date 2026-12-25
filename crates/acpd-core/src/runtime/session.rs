@@ -474,22 +474,13 @@ impl AcpdEngine {
         self.cancel_pending_hooks_for_session(&req.session_id).await;
         let mut child_completed = None;
         if let Some(mut sess) = removed {
-            if let Some(target) = sess.active_turn_parent_target.take() {
-                let now = now_rfc3339();
-                child_completed = Some(super::prompt::build_child_completed_event(
-                    &sess,
-                    target,
-                    ChildCompletionStatus::Cancelled,
-                    Some("Session deleted."),
-                    &now,
-                    self.inner
-                        .config
-                        .runtime
-                        .limits
-                        .max_child_completion_summary_chars,
-                    self.node_id(),
-                ));
-            }
+            let now = now_rfc3339();
+            child_completed = self.take_child_completed_event(
+                &mut sess,
+                ChildCompletionStatus::Cancelled,
+                Some("Session deleted."),
+                &now,
+            );
             if let Some(tx) = sess.active_compaction_cancel.take() {
                 let _ = tx.send(CompactionInterrupt::Disconnected);
             }
@@ -533,22 +524,13 @@ impl AcpdEngine {
             if req.evict {
                 if let Some(mut s) = map.remove(&req.session_id) {
                     should_drain = true;
-                    if let Some(target) = s.active_turn_parent_target.take() {
-                        let now = now_rfc3339();
-                        child_completed = Some(super::prompt::build_child_completed_event(
-                            &s,
-                            target,
-                            ChildCompletionStatus::Cancelled,
-                            Some("Session disconnected."),
-                            &now,
-                            self.inner
-                                .config
-                                .runtime
-                                .limits
-                                .max_child_completion_summary_chars,
-                            self.node_id(),
-                        ));
-                    }
+                    let now = now_rfc3339();
+                    child_completed = self.take_child_completed_event(
+                        &mut s,
+                        ChildCompletionStatus::Cancelled,
+                        Some("Session disconnected."),
+                        &now,
+                    );
                     if let Some(tx) = s.active_compaction_cancel.take() {
                         let _ = tx.send(CompactionInterrupt::Disconnected);
                     }
@@ -608,21 +590,12 @@ impl AcpdEngine {
                     sess.steer_phase = SteerPhase::Idle;
                 }
                 let now = now_rfc3339();
-                if let Some(target) = sess.active_turn_parent_target.take() {
-                    child_completed = Some(super::prompt::build_child_completed_event(
-                        sess,
-                        target,
-                        ChildCompletionStatus::Cancelled,
-                        Some("Session disconnected."),
-                        &now,
-                        self.inner
-                            .config
-                            .runtime
-                            .limits
-                            .max_child_completion_summary_chars,
-                        self.node_id(),
-                    ));
-                }
+                child_completed = self.take_child_completed_event(
+                    sess,
+                    ChildCompletionStatus::Cancelled,
+                    Some("Session disconnected."),
+                    &now,
+                );
                 let mut ops = sess
                     .state
                     .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);

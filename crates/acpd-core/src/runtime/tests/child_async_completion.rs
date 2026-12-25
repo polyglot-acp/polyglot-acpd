@@ -16,6 +16,7 @@ use super::*;
 enum DetachedRelease {
     EndTurn,
     RpcError(String),
+    DropTransport,
 }
 
 enum PromptScript {
@@ -81,8 +82,11 @@ impl ScriptedAcpFactory {
     }
 }
 
-async fn write_frames(writer: &Arc<Mutex<tokio::io::DuplexStream>>, frames: &[Value]) {
-    let mut w = writer.lock().await;
+async fn write_frames(writer: &Arc<Mutex<Option<tokio::io::DuplexStream>>>, frames: &[Value]) {
+    let mut guard = writer.lock().await;
+    let Some(w) = guard.as_mut() else {
+        return;
+    };
     for f in frames {
         let _ = w.write_all(format!("{f}\n").as_bytes()).await;
     }
@@ -122,7 +126,7 @@ impl AgentTransportFactory for ScriptedAcpFactory {
         Box::pin(async move {
             let (client_read, server_write) = tokio::io::duplex(64 * 1024);
             let (server_read, client_write) = tokio::io::duplex(64 * 1024);
-            let writer = Arc::new(Mutex::new(server_write));
+            let writer = Arc::new(Mutex::new(Some(server_write)));
             let cancel_slot: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
 
             tokio::spawn(async move {
@@ -243,16 +247,22 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                                         .await;
                                         let final_frame = tokio::select! {
                                             res = release_rx => match res.unwrap_or(DetachedRelease::EndTurn) {
-                                                DetachedRelease::EndTurn => prompt_result(&fid, "end_turn"),
-                                                DetachedRelease::RpcError(msg) => json!({
+                                                DetachedRelease::EndTurn => Some(prompt_result(&fid, "end_turn")),
+                                                DetachedRelease::RpcError(msg) => Some(json!({
                                                     "jsonrpc": "2.0",
                                                     "id": fid,
                                                     "error": { "code": -32000, "message": msg }
-                                                }),
+                                                })),
+                                                DetachedRelease::DropTransport => {
+                                                    *w.lock().await = None;
+                                                    None
+                                                }
                                             },
-                                            _ = &mut c_rx => prompt_result(&fid, "cancelled"),
+                                            _ = &mut c_rx => Some(prompt_result(&fid, "cancelled")),
                                         };
-                                        write_frames(&w, &[final_frame]).await;
+                                        if let Some(frame) = final_frame {
+                                            write_frames(&w, &[frame]).await;
+                                        }
                                     }
                                     PromptScript::Blocked {
                                         reply,
@@ -1097,5 +1107,125 @@ async fn inbound_cross_node_child_completed_routes_only_to_matching_parent_node(
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains("sess-remote-worker-7"));
     assert!(prompts[0].contains("Remote build failed on node-worker-2."));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn soft_yielded_child_peer_eof_emits_failed_child_completed() {
+    let factory = Arc::new(ScriptedAcpFactory::new());
+    let (eof_tx, eof_rx) = oneshot::channel();
+    factory
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackground {
+                tool_call_id: "child-bg-eof".into(),
+                title: "schedule crashable job".into(),
+                reply: "Started background work.".into(),
+                release_rx: eof_rx,
+            },
+        )
+        .await;
+
+    let engine = make_engine(Arc::clone(&factory)).await;
+    let mut rx = engine.subscribe_events();
+    hydrate(&engine, "parent-eof", "Parent").await;
+
+    let child_id = dispatch_child(
+        &engine,
+        &mut rx,
+        "d-eof",
+        "parent-eof",
+        "Run bg",
+        Some(false),
+    )
+    .await;
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
+    assert_eq!(
+        bg_len(&snapshot(&engine, &mut rx, "sub-eof-run", "parent-eof").await),
+        1
+    );
+
+    // Drop the child transport stream to trigger real `PeerEvent::Closed` while soft-yielded.
+    eof_tx.send(DetachedRelease::DropTransport).unwrap();
+    let ev = next_matching(&mut rx, |e| {
+        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
+    })
+    .await;
+    assert_eq!(ev.payload["status"], "failed");
+    assert!(ev.payload["summary"]
+        .as_str()
+        .unwrap()
+        .contains("closed unexpectedly"));
+
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "session.delta"
+            && e.payload["sessionId"] == "parent-eof"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter().any(|op| {
+                    op["op"] == "background_tasks_replace"
+                        && op["tasks"].as_array().is_some_and(Vec::is_empty)
+                })
+            })
+    })
+    .await;
+    assert_eq!(
+        bg_len(&snapshot(&engine, &mut rx, "sub-eof-after", "parent-eof").await),
+        0
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_task_cancel_of_existing_delegated_local_session_cancels_active_turn() {
+    let factory = Arc::new(ScriptedAcpFactory::new());
+    let (w_started_tx, w_started_rx) = oneshot::channel();
+    let (_w_release_tx, w_release_rx) = oneshot::channel();
+    factory
+        .push(
+            "acp-1",
+            PromptScript::Blocked {
+                reply: "Should be cancelled".into(),
+                started_tx: Some(w_started_tx),
+                release_rx: w_release_rx,
+            },
+        )
+        .await;
+
+    let engine = make_engine(Arc::clone(&factory)).await;
+    let mut rx = engine.subscribe_events();
+    hydrate(&engine, "parent-del", "Parent").await;
+    // Standalone existing session with `parent_session_id == None`.
+    hydrate(&engine, "worker-existing", "Standalone Worker").await;
+
+    send(
+        &engine,
+        "disp-existing",
+        "orchestration.send_to_session",
+        json!({
+            "callerNodeId": "node-desktop-1",
+            "callerSessionId": "parent-del",
+            "sessionId": "worker-existing",
+            "prompt": "Run delegated work",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx, "disp-existing").await;
+    w_started_rx.await.expect("worker started");
+
+    send(
+        &engine,
+        "cancel-existing",
+        "session.background_task.cancel",
+        json!({ "sessionId": "parent-del", "taskId": "worker-existing" }),
+    )
+    .await;
+    let ev = next_matching(&mut rx, |e| {
+        e.message_type == "orchestration.child_completed"
+            && e.payload["childSessionId"] == "worker-existing"
+    })
+    .await;
+    assert_eq!(ev.payload["status"], "cancelled");
+    assert_eq!(factory.cancels_for("acp-1").await, 1);
     engine.shutdown().await;
 }

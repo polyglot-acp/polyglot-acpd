@@ -76,7 +76,12 @@ pub async fn serve_hub_peer_with_node_id(
             }
             maybe_in = inbound_rx.recv() => {
                 match maybe_in {
-                    Some(env) => {
+                    Some(mut env) => {
+                        normalize_inbound_for_node_id_override(
+                            &mut env,
+                            override_ref,
+                            engine.node_id(),
+                        );
                         let eng = engine.clone();
                         tokio::spawn(async move {
                             eng.handle_envelope(env).await;
@@ -107,6 +112,31 @@ pub async fn serve_hub_peer_with_node_id(
                 if send_envelope(&outbound_tx, &hb).await.is_err() {
                     break;
                 }
+            }
+        }
+    }
+}
+
+fn normalize_inbound_for_node_id_override(
+    env: &mut Envelope,
+    node_id_override: Option<&str>,
+    engine_node_id: &str,
+) {
+    let Some(override_id) = node_id_override else {
+        return;
+    };
+    if env.message_type == "orchestration.child_completed" {
+        if let Some(obj) = env.payload.as_object_mut() {
+            if obj
+                .get("parentNodeId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                == Some(override_id)
+            {
+                obj.insert(
+                    "parentNodeId".to_string(),
+                    serde_json::Value::String(engine_node_id.to_string()),
+                );
             }
         }
     }
@@ -1157,5 +1187,37 @@ mod tests {
             "worker-override-9"
         );
         assert_eq!(rewritten_remote.payload["parentNodeId"], "desktop-home-1");
+    }
+
+    #[test]
+    fn normalize_inbound_maps_overridden_parent_node_id_back_to_engine_node_id() {
+        let mut matching = Envelope::new(
+            "msg-in-1",
+            "orchestration.child_completed",
+            "2026-12-26T00:00:00Z",
+            serde_json::json!({
+                "parentNodeId": "worker-override-9",
+                "parentSessionId": "parent-1",
+                "childSessionId": "child-remote",
+                "sourceNodeId": "desktop-home-1",
+                "sourceSessionId": "child-remote",
+                "status": "completed",
+                "summary": "done",
+                "completedAt": "2026-12-26T00:00:00Z",
+                "notifyParentOnComplete": true
+            }),
+        );
+        normalize_inbound_for_node_id_override(
+            &mut matching,
+            Some("worker-override-9"),
+            "acpd-local",
+        );
+        assert_eq!(matching.payload["parentNodeId"], "acpd-local");
+
+        // Mismatched parentNodeId targeting a different node must remain untouched.
+        let mut other = matching.clone();
+        other.payload["parentNodeId"] = serde_json::json!("other-node-2");
+        normalize_inbound_for_node_id_override(&mut other, Some("worker-override-9"), "acpd-local");
+        assert_eq!(other.payload["parentNodeId"], "other-node-2");
     }
 }

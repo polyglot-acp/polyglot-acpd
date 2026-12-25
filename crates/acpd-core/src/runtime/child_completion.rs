@@ -22,6 +22,32 @@ use super::prompt::try_reserve_turn_status;
 use super::{new_msg_id, AcpdEngine, ActiveChildParentTarget, ManagedSession, QueuedPrompt};
 
 impl AcpdEngine {
+    /// Atomically takes `sess.active_turn_parent_target` (if any) and constructs a bounded,
+    /// schema-valid [`ChildCompletedEvent`] stamped with this engine's `node_id` and configured
+    /// summary budget (`TD-002a`).
+    pub(super) fn take_child_completed_event(
+        &self,
+        sess: &mut ManagedSession,
+        status: ChildCompletionStatus,
+        override_summary: Option<&str>,
+        completed_at: &str,
+    ) -> Option<ChildCompletedEvent> {
+        let target = sess.active_turn_parent_target.take()?;
+        Some(build_child_completed_event(
+            sess,
+            target,
+            status,
+            override_summary,
+            completed_at,
+            self.inner
+                .config
+                .runtime
+                .limits
+                .max_child_completion_summary_chars,
+            self.node_id(),
+        ))
+    }
+
     /// Returns true if `parent_node_id` targets this engine's node (or is unspecified).
     pub(super) fn is_local_parent_node(&self, parent_node_id: Option<&str>) -> bool {
         parent_node_id
@@ -58,6 +84,10 @@ impl AcpdEngine {
             }
             let is_local_child = map.get(&task_id).is_some_and(|child| {
                 child.state.header.parent_session_id.as_deref() == Some(req.session_id.as_str())
+                    || child.active_turn_parent_target.as_ref().is_some_and(|t| {
+                        t.parent_session_id == req.session_id
+                            && self.is_local_parent_node(t.parent_node_id.as_deref())
+                    })
             });
             let sess = map.get_mut(&req.session_id).expect("checked above");
             let stopped_task = sess.semantic.cancel_background_task(&task_id);

@@ -21,7 +21,6 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
 
-pub(super) use super::child_completion::build_child_completed_event;
 use super::child_completion::resolve_turn_parent_target;
 use super::connection::ConnectOwner;
 use super::hook::BeforePromptHookOutcome;
@@ -1208,21 +1207,12 @@ impl AcpdEngine {
                         return None;
                     }
                     let now = now_rfc3339();
-                    sess.active_turn_parent_target.take().map(|target| {
-                        build_child_completed_event(
-                            sess,
-                            target,
-                            ChildCompletionStatus::Cancelled,
-                            Some("Background child session cancelled."),
-                            &now,
-                            self.inner
-                                .config
-                                .runtime
-                                .limits
-                                .max_child_completion_summary_chars,
-                            self.node_id(),
-                        )
-                    })
+                    self.take_child_completed_event(
+                        sess,
+                        ChildCompletionStatus::Cancelled,
+                        Some("Background child session cancelled."),
+                        &now,
+                    )
                 })
             };
             if let Some(ev) = child_completed {
@@ -1309,21 +1299,12 @@ impl AcpdEngine {
                 usage: None,
                 meta: None,
             };
-            let child_completed = sess.active_turn_parent_target.take().map(|target| {
-                build_child_completed_event(
-                    sess,
-                    target,
-                    ChildCompletionStatus::Cancelled,
-                    Some("Turn cancelled."),
-                    &now,
-                    self.inner
-                        .config
-                        .runtime
-                        .limits
-                        .max_child_completion_summary_chars,
-                    self.node_id(),
-                )
-            });
+            let child_completed = self.take_child_completed_event(
+                sess,
+                ChildCompletionStatus::Cancelled,
+                Some("Turn cancelled."),
+                &now,
+            );
             let mut ops = sess.state.apply_turn_result(&cancel_res, &now, None);
             let _ = sess.semantic.on_agent_disconnected();
             if sess.semantic.take_background_dirty() {
@@ -1886,22 +1867,12 @@ impl AcpdEngine {
                                     let pending_compact = sess.pending_compaction.take();
                                     let now = now_rfc3339();
                                     let detail = format!("Prompt blocked by hook: {reason}");
-                                    let child_completed =
-                                        sess.active_turn_parent_target.take().map(|target| {
-                                            build_child_completed_event(
-                                                sess,
-                                                target,
-                                                ChildCompletionStatus::Failed,
-                                                Some(&detail),
-                                                &now,
-                                                self.inner
-                                                    .config
-                                                    .runtime
-                                                    .limits
-                                                    .max_child_completion_summary_chars,
-                                                self.node_id(),
-                                            )
-                                        });
+                                    let child_completed = self.take_child_completed_event(
+                                        sess,
+                                        ChildCompletionStatus::Failed,
+                                        Some(&detail),
+                                        &now,
+                                    );
                                     sess.state.header.status = SessionStatus::Idle;
                                     sess.state.header.activity_state = AgentActivityState::Idle;
                                     sess.state.header.updated_at = Some(now);
@@ -2040,21 +2011,12 @@ impl AcpdEngine {
                         sess.state.header.has_pending_permission = false;
                         sess.state.header.has_pending_question = false;
                         let now = now_rfc3339();
-                        let child_completed = sess.active_turn_parent_target.take().map(|target| {
-                            build_child_completed_event(
-                                sess,
-                                target,
-                                ChildCompletionStatus::Cancelled,
-                                Some("Turn cancelled before start."),
-                                &now,
-                                self.inner
-                                    .config
-                                    .runtime
-                                    .limits
-                                    .max_child_completion_summary_chars,
-                                self.node_id(),
-                            )
-                        });
+                        let child_completed = self.take_child_completed_event(
+                            sess,
+                            ChildCompletionStatus::Cancelled,
+                            Some("Turn cancelled before start."),
+                            &now,
+                        );
                         let cancel_res = SessionPromptResult {
                             stop_reason: StopReason::Cancelled,
                             usage: None,
@@ -2758,24 +2720,12 @@ impl AcpdEngine {
                                                     // never dropped.
                                                     let child_ev = if !active {
                                                         let now = now_rfc3339();
-                                                        sess.active_turn_parent_target
-                                                            .take()
-                                                            .map(|target| {
-                                                                build_child_completed_event(
-                                                                    sess,
-                                                                    target,
-                                                                    ChildCompletionStatus::Failed,
-                                                                    Some(&err_msg),
-                                                                    &now,
-                                                                    engine_bg
-                                                                        .inner
-                                                                        .config
-                                                                        .runtime
-                                                                        .limits
-                                                                        .max_child_completion_summary_chars,
-                                                                    engine_bg.node_id(),
-                                                                )
-                                                            })
+                                                        engine_bg.take_child_completed_event(
+                                                            sess,
+                                                            ChildCompletionStatus::Failed,
+                                                            Some(&err_msg),
+                                                            &now,
+                                                        )
                                                     } else {
                                                         None
                                                     };
@@ -2829,25 +2779,13 @@ impl AcpdEngine {
                                             sess.telemetry.reset();
 
                                             let now = now_rfc3339();
-                                            let child_completed = sess
-                                                .active_turn_parent_target
-                                                .take()
-                                                .map(|target| {
-                                                    build_child_completed_event(
-                                                        sess,
-                                                        target,
-                                                        ChildCompletionStatus::Cancelled,
-                                                        Some("Turn cancelled."),
-                                                        &now,
-                                                        engine_bg
-                                                            .inner
-                                                            .config
-                                                            .runtime
-                                                            .limits
-                                                            .max_child_completion_summary_chars,
-                                                        engine_bg.node_id(),
-                                                    )
-                                                });
+                                            let child_completed = engine_bg
+                                                .take_child_completed_event(
+                                                    sess,
+                                                    ChildCompletionStatus::Cancelled,
+                                                    Some("Turn cancelled."),
+                                                    &now,
+                                                );
                                             let cancel_res = SessionPromptResult {
                                                 stop_reason: StopReason::Cancelled,
                                                 usage: None,
@@ -3174,26 +3112,12 @@ impl AcpdEngine {
                     .apply_turn_result_with_background(&res, &now, duration_ms, &bg_ids)
             };
             let child_completed = if !yielded_to_background {
-                sess.active_turn_parent_target.take().map(|target| {
-                    let (status, override_summary) = if res.stop_reason == StopReason::Cancelled {
-                        (ChildCompletionStatus::Cancelled, Some("Turn cancelled."))
-                    } else {
-                        (ChildCompletionStatus::Completed, None)
-                    };
-                    build_child_completed_event(
-                        sess,
-                        target,
-                        status,
-                        override_summary,
-                        &now,
-                        self.inner
-                            .config
-                            .runtime
-                            .limits
-                            .max_child_completion_summary_chars,
-                        self.node_id(),
-                    )
-                })
+                let (status, override_summary) = if res.stop_reason == StopReason::Cancelled {
+                    (ChildCompletionStatus::Cancelled, Some("Turn cancelled."))
+                } else {
+                    (ChildCompletionStatus::Completed, None)
+                };
+                self.take_child_completed_event(sess, status, override_summary, &now)
             } else {
                 None
             };
@@ -3520,7 +3444,10 @@ impl AcpdEngine {
     ) {
         let trigger = req.trigger.unwrap_or(crate::acp::CompactionTrigger::Manual);
         enum CompactDispatch {
-            Immediate((u64, oneshot::Receiver<CompactionInterrupt>)),
+            Immediate {
+                reservation: (u64, oneshot::Receiver<CompactionInterrupt>),
+                superseded_child: Option<crate::hub::ChildCompletedEvent>,
+            },
             ScheduledAwaitingBoundary,
             ScheduledCancelNow {
                 client: crate::client::AcpClient,
@@ -3621,6 +3548,7 @@ impl AcpdEngine {
                     // interrupt channel before releasing lock so concurrent prompts queue,
                     // any lingering detached background waiter is superseded, and a cancelled
                     // pre-reserved task can never ABA-steal a subsequent compaction pass.
+                    let had_detached_waiter = sess.detached_bg_wait_gen.is_some();
                     let Some(reservation) = try_reserve_compaction(sess) else {
                         self.emit_error(
                             corr_id,
@@ -3629,13 +3557,33 @@ impl AcpdEngine {
                         );
                         return;
                     };
-                    CompactDispatch::Immediate(reservation)
+                    let superseded_child = if had_detached_waiter {
+                        let now = now_rfc3339();
+                        self.take_child_completed_event(
+                            sess,
+                            ChildCompletionStatus::Cancelled,
+                            Some("Session compaction superseded detached background work."),
+                            &now,
+                        )
+                    } else {
+                        None
+                    };
+                    CompactDispatch::Immediate {
+                        reservation,
+                        superseded_child,
+                    }
                 }
             }
         };
 
         match dispatch {
-            CompactDispatch::Immediate(reservation) => {
+            CompactDispatch::Immediate {
+                reservation,
+                superseded_child,
+            } => {
+                if let Some(ev) = superseded_child {
+                    self.emit_and_deliver_child_completed(ev).await;
+                }
                 let engine = self.clone();
                 let sid = req.session_id.clone();
                 let instructions = req.instructions.clone();
@@ -4400,21 +4348,12 @@ impl AcpdEngine {
                     sess.state.header.has_pending_question = false;
                     let pending_compact = sess.pending_compaction.take();
                     let now = now_rfc3339();
-                    let child_completed = sess.active_turn_parent_target.take().map(|target| {
-                        build_child_completed_event(
-                            sess,
-                            target,
-                            ChildCompletionStatus::Cancelled,
-                            Some("Turn cancelled."),
-                            &now,
-                            self.inner
-                                .config
-                                .runtime
-                                .limits
-                                .max_child_completion_summary_chars,
-                            self.node_id(),
-                        )
-                    });
+                    let child_completed = self.take_child_completed_event(
+                        sess,
+                        ChildCompletionStatus::Cancelled,
+                        Some("Turn cancelled."),
+                        &now,
+                    );
                     let cancel_res = SessionPromptResult {
                         stop_reason: StopReason::Cancelled,
                         usage: None,
@@ -4649,21 +4588,12 @@ impl AcpdEngine {
         sess.cancel_before_turn_start = false;
         sess.replaying_load = false;
         let now = now_rfc3339();
-        let child_completed = sess.active_turn_parent_target.take().map(|target| {
-            build_child_completed_event(
-                sess,
-                target,
-                ChildCompletionStatus::Failed,
-                Some(&message),
-                &now,
-                self.inner
-                    .config
-                    .runtime
-                    .limits
-                    .max_child_completion_summary_chars,
-                self.node_id(),
-            )
-        });
+        let child_completed = self.take_child_completed_event(
+            sess,
+            ChildCompletionStatus::Failed,
+            Some(&message),
+            &now,
+        );
         let mut ops = if sess.live.is_none() {
             // No live peer remains (e.g. forced timeout disconnect or failed connect), so
             // finalize ALL open entries including killed background daemons.

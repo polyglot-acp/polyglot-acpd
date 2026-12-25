@@ -1302,25 +1302,17 @@ impl AcpdEngine {
                                     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
                                     sess.cancel_before_turn_start = false;
                                 }
+                                if was_busy || was_compacting || had_detached_bg_wait {
+                                    let now = now_rfc3339();
+                                    child_completed = engine.take_child_completed_event(
+                                        sess,
+                                        crate::hub::ChildCompletionStatus::Failed,
+                                        Some("Agent connection closed unexpectedly."),
+                                        &now,
+                                    );
+                                }
                                 if was_busy || was_compacting {
                                     let now = now_rfc3339();
-                                    if let Some(target) = sess.active_turn_parent_target.take() {
-                                        child_completed =
-                                            Some(super::prompt::build_child_completed_event(
-                                                sess,
-                                                target,
-                                                crate::hub::ChildCompletionStatus::Failed,
-                                                Some("Agent connection closed unexpectedly."),
-                                                &now,
-                                                engine
-                                                    .inner
-                                                    .config
-                                                    .runtime
-                                                    .limits
-                                                    .max_child_completion_summary_chars,
-                                                engine.node_id(),
-                                            ));
-                                    }
                                     let mut ops = sess.state.finalize_all_open_entries(
                                         &now,
                                         crate::acp::ToolCallStatus::Failed,
