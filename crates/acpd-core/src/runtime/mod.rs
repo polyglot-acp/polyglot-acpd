@@ -11,6 +11,7 @@
 
 mod approval;
 mod branch;
+mod child_completion;
 mod connection;
 mod hook;
 mod inventory;

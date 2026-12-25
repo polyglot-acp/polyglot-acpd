@@ -13,20 +13,21 @@ use crate::config::HostPolicy;
 use crate::error::AcpdError;
 use crate::hub::{
     AgentActivityState, BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus,
-    ChildCompletedEvent, ChildCompletionStatus, ComposerAttachmentKind, Envelope,
-    PromptAttachmentInput, PromptCancelRequest, PromptDispatchMode, PromptQueueControlRequest,
-    PromptSendRequest, ProviderAffinityRecord, SendToSessionRequest,
-    SessionBackgroundTaskCancelRequest, SessionStatus, SteerPhase, TranscriptDeltaOp,
+    ChildCompletionStatus, ComposerAttachmentKind, Envelope, PromptAttachmentInput,
+    PromptCancelRequest, PromptDispatchMode, PromptQueueControlRequest, PromptSendRequest,
+    ProviderAffinityRecord, SendToSessionRequest, SessionStatus, SteerPhase, TranscriptDeltaOp,
     TranscriptEntry,
 };
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
 
+pub(super) use super::child_completion::build_child_completed_event;
+use super::child_completion::resolve_turn_parent_target;
 use super::connection::ConnectOwner;
 use super::hook::BeforePromptHookOutcome;
 use super::{
-    new_msg_id, AcpdEngine, ActiveChildParentTarget, CompactionInterrupt, LiveAgentHandle,
-    ManagedSession, PendingBoundaryCompaction, QueuedPrompt, TurnInterrupt,
+    new_msg_id, AcpdEngine, CompactionInterrupt, LiveAgentHandle, ManagedSession,
+    PendingBoundaryCompaction, QueuedPrompt, TurnInterrupt,
 };
 
 impl AcpdEngine {
@@ -993,14 +994,21 @@ impl AcpdEngine {
     }
 
     pub(super) async fn handle_prompt_cancel(&self, corr_id: String, req: PromptCancelRequest) {
-        self.cancel_session_turn(&req.session_id).await;
+        self.cancel_session_turn_inner(&req.session_id, false).await;
         self.emit_ack(corr_id, Some("cancel_sent".to_string()), None);
     }
 
-    /// Cancels an actively running foreground turn or compaction pass for `session_id`
-    /// without disturbing detached background tasks when the foreground session is already `Idle`
-    /// (`TD-002a`).
-    async fn cancel_session_turn(&self, session_id: &str) {
+    /// Cancels an actively running foreground turn or compaction pass for `session_id`.
+    /// When `include_detached_waiter == false` (normal `prompt.cancel`), an already-`Idle`
+    /// foreground session with detached background tasks is left untouched (`TD-002a`).
+    /// When `include_detached_waiter == true` (explicit `session.background_task.cancel` of a
+    /// local child session), an active `detached_bg_wait_gen` waiter is also cancelled so the
+    /// child stops cleanly and emits `orchestration.child_completed(cancelled)`.
+    pub(super) async fn cancel_session_turn_inner(
+        &self,
+        session_id: &str,
+        include_detached_waiter: bool,
+    ) {
         // Persist cancel intent (`cancel_before_turn_start`, taken cancel senders, cleared steer)
         // under `self.inner.sessions` FIRST before waking pending `before_prompt` hooks so a
         // `FailOpen` hook returning `Continue` on a hot session always observes
@@ -1011,6 +1019,7 @@ impl AcpdEngine {
             compact_cancel_tx,
             turn_cancel_tx,
             was_active,
+            detached_wait_active,
             snap_turn_gen,
             snap_compact_gen,
             has_live,
@@ -1030,12 +1039,15 @@ impl AcpdEngine {
                         );
                     let snap_turn_gen = sess.active_turn_gen;
                     let snap_compact_gen = sess.compaction_gen;
+                    let detached_wait_active =
+                        include_detached_waiter && sess.detached_bg_wait_gen == Some(snap_turn_gen);
+                    let should_cancel = was_active || detached_wait_active;
                     let has_live = sess.live.is_some();
                     // When the foreground session has already soft-yielded to `Idle` while
-                    // detached background tasks continue running, `prompt.cancel` must NOT tear
-                    // down `detached_bg_wait_gen`, take the detached waiter's cancel handle, or
-                    // issue upstream `session/cancel` that would nuke background tasks (`TD-002a`).
-                    let (mut compact_tx, turn_tx) = if was_active {
+                    // detached background tasks continue running, `prompt.cancel` (`!include_detached_waiter`)
+                    // must NOT tear down `detached_bg_wait_gen`, take the detached waiter's cancel
+                    // handle, or issue upstream `session/cancel` (`TD-002a`).
+                    let (mut compact_tx, turn_tx) = if should_cancel {
                         sess.replaying_load = false;
                         sess.foreground_yield_tx = None;
                         sess.detached_bg_wait_gen = None;
@@ -1109,27 +1121,40 @@ impl AcpdEngine {
                             self.emit_delta(batch);
                         }
                     }
-                    let (client_opt, acp_sid_opt) = if still_active_after_release {
-                        (
-                            sess.live.as_ref().map(|l| l.client.clone()),
-                            sess.state.acp_session_id.clone(),
-                        )
-                    } else {
-                        (None, None)
-                    };
+                    let (client_opt, acp_sid_opt) =
+                        if still_active_after_release || detached_wait_active {
+                            (
+                                sess.live.as_ref().map(|l| l.client.clone()),
+                                sess.state.acp_session_id.clone(),
+                            )
+                        } else {
+                            (None, None)
+                        };
                     (
                         client_opt,
                         acp_sid_opt,
                         compact_tx,
                         turn_tx,
                         still_active_after_release && was_active,
+                        detached_wait_active,
                         snap_turn_gen,
                         snap_compact_gen,
                         has_live,
                         drained,
                     )
                 }
-                None => (None, None, None, None, false, 0, 0, false, Vec::new()),
+                None => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    0,
+                    0,
+                    false,
+                    Vec::new(),
+                ),
             }
         };
         if !drained_approvals.is_empty() {
@@ -1175,119 +1200,35 @@ impl AcpdEngine {
                         .await;
                 });
             }
-        }
-    }
-
-    /// Cancels a single detached background task (or tracked local child session) without
-    /// interrupting or tearing down the parent session's foreground turn or connection (`TD-002a`).
-    pub(super) async fn handle_session_background_task_cancel(
-        &self,
-        corr_id: String,
-        req: SessionBackgroundTaskCancelRequest,
-    ) {
-        let task_id = req.task_id.trim().to_string();
-        if task_id.is_empty() {
-            self.emit_error(
-                corr_id,
-                "invalid_payload",
-                "taskId must not be empty".to_string(),
-            );
-            return;
-        }
-        let cancel_local_child = {
-            let mut map = self.inner.sessions.lock().await;
-            if !map.contains_key(&req.session_id) {
-                self.emit_error(
-                    corr_id,
-                    "session_not_found",
-                    format!("session \"{}\" not found", req.session_id),
-                );
-                return;
-            }
-            let is_local_child = map.get(&task_id).is_some_and(|child| {
-                child.state.header.parent_session_id.as_deref() == Some(req.session_id.as_str())
-            });
-            let sess = map.get_mut(&req.session_id).expect("checked above");
-            let stopped_task = sess.semantic.cancel_background_task(&task_id);
-            if stopped_task.is_none() && !is_local_child {
-                self.emit_error(
-                    corr_id,
-                    "not_found",
-                    format!(
-                        "background task \"{task_id}\" is not running in session \"{}\"",
-                        req.session_id
-                    ),
-                );
-                return;
-            }
-            let mut ops = Vec::new();
-            if let Some(ref stopped) = stopped_task {
-                if let Some(ref tcid) = stopped.tool_call_id {
-                    for entry in sess.state.entries.iter_mut().rev() {
-                        if let TranscriptEntry::ToolCall {
-                            id,
-                            tool_call_id,
-                            status,
-                            branch_id,
-                            detached,
-                            ..
-                        } = entry
-                        {
-                            if !*detached
-                                && branch_id.is_none()
-                                && tool_call_id == tcid
-                                && matches!(
-                                    status,
-                                    crate::acp::ToolCallStatus::Pending
-                                        | crate::acp::ToolCallStatus::InProgress
-                                )
-                            {
-                                *status = crate::acp::ToolCallStatus::Failed;
-                                ops.push(TranscriptDeltaOp::ToolCallPatch {
-                                    entry_id: id.clone(),
-                                    tool_call_id: tool_call_id.clone(),
-                                    title: None,
-                                    kind: None,
-                                    status: Some(crate::acp::ToolCallStatus::Failed),
-                                    locations: None,
-                                    content: None,
-                                    raw_input: None,
-                                    raw_output: None,
-                                    terminal_output_delta: None,
-                                    terminal_meta_id: None,
-                                    terminal_exit_code: None,
-                                });
-                                break;
-                            }
-                        }
+        } else if detached_wait_active && !delivered_to_waiter {
+            let child_completed = {
+                let mut map = self.inner.sessions.lock().await;
+                map.get_mut(session_id).and_then(|sess| {
+                    if sess.active_turn_gen != snap_turn_gen {
+                        return None;
                     }
-                }
+                    let now = now_rfc3339();
+                    sess.active_turn_parent_target.take().map(|target| {
+                        build_child_completed_event(
+                            sess,
+                            target,
+                            ChildCompletionStatus::Cancelled,
+                            Some("Background child session cancelled."),
+                            &now,
+                            self.inner
+                                .config
+                                .runtime
+                                .limits
+                                .max_child_completion_summary_chars,
+                            self.node_id(),
+                        )
+                    })
+                })
+            };
+            if let Some(ev) = child_completed {
+                self.emit_and_deliver_child_completed(ev).await;
             }
-            if sess.semantic.take_background_dirty() {
-                ops.push(sess.background_tasks_replace_op());
-            }
-            if !ops.is_empty() {
-                self.push_ops_and_maybe_flush(sess, ops);
-                if let Some(batch) = sess.coalescer.flush(&req.session_id, sess.state.next_seq()) {
-                    sess.delta_ring.push(batch.clone());
-                    self.emit_delta(batch);
-                }
-            }
-            is_local_child
-        };
-
-        if cancel_local_child {
-            self.cancel_session_turn(&task_id).await;
         }
-        let mut extra = BTreeMap::new();
-        extra.insert("sessionId".to_string(), json!(req.session_id));
-        extra.insert("taskId".to_string(), json!(task_id));
-        self.emit_ack_extra(
-            corr_id,
-            Some("background_task_cancelled".to_string()),
-            None,
-            extra,
-        );
     }
 
     /// Universal Cancel Safety Watchdog settlement: if the session is still stuck in any active
@@ -2787,7 +2728,7 @@ impl AcpdEngine {
                                         }
                                     }
                                     DetachedWaitOutcome::Failed(err_msg) => {
-                                        let (should_mark_error, drained_approvals) = {
+                                        let (should_mark_error, drained_approvals, child_completed) = {
                                             let mut map = engine_bg.inner.sessions.lock().await;
                                             if let Some(sess) = map.get_mut(&sid_bg) {
                                                 if sess.active_turn_gen == my_gen
@@ -2810,12 +2751,40 @@ impl AcpdEngine {
                                                             | SessionStatus::Connecting
                                                             | SessionStatus::NeedsPermission
                                                     );
-                                                    (active, drained)
+                                                    // If the child had already soft-yielded foreground
+                                                    // to `Idle`, `mark_session_error_if_gen` is skipped;
+                                                    // atomically take `active_turn_parent_target` here
+                                                    // so `orchestration.child_completed(failed)` is
+                                                    // never dropped.
+                                                    let child_ev = if !active {
+                                                        let now = now_rfc3339();
+                                                        sess.active_turn_parent_target
+                                                            .take()
+                                                            .map(|target| {
+                                                                build_child_completed_event(
+                                                                    sess,
+                                                                    target,
+                                                                    ChildCompletionStatus::Failed,
+                                                                    Some(&err_msg),
+                                                                    &now,
+                                                                    engine_bg
+                                                                        .inner
+                                                                        .config
+                                                                        .runtime
+                                                                        .limits
+                                                                        .max_child_completion_summary_chars,
+                                                                    engine_bg.node_id(),
+                                                                )
+                                                            })
+                                                    } else {
+                                                        None
+                                                    };
+                                                    (active, drained, child_ev)
                                                 } else {
-                                                    (false, Vec::new())
+                                                    (false, Vec::new(), None)
                                                 }
                                             } else {
-                                                (false, Vec::new())
+                                                (false, Vec::new(), None)
                                             }
                                         };
                                         if !drained_approvals.is_empty() {
@@ -2831,6 +2800,8 @@ impl AcpdEngine {
                                                     err_msg,
                                                 )
                                                 .await;
+                                        } else if let Some(ev) = child_completed {
+                                            engine_bg.emit_and_deliver_child_completed(ev).await;
                                         }
                                     }
                                     DetachedWaitOutcome::ForceCancelled { force_steer } => {
@@ -4764,235 +4735,6 @@ impl AcpdEngine {
             self.emit_and_deliver_child_completed(ev).await;
         }
     }
-
-    /// Handles an inbound cross-node `orchestration.child_completed` event forwarded by the Relay
-    /// Hub. Updates local parent state and triggers opt-in parent LLM wakeup without re-emitting
-    /// `orchestration.child_completed` back onto the bus (`TD-002a`).
-    pub(super) async fn handle_child_completed(&self, ev: ChildCompletedEvent) {
-        self.deliver_child_completion_to_local_parent(&ev).await;
-    }
-
-    /// Emits `orchestration.child_completed` onto the outbound event stream (so Relay Hub and
-    /// connected Desktop/Mobile clients update immediately with zero polling) and, when the
-    /// parent session resides on this node, delivers settlement / opt-in wakeup locally.
-    pub(super) async fn emit_and_deliver_child_completed(&self, ev: ChildCompletedEvent) {
-        let mut env = Envelope::new(
-            new_msg_id(),
-            "orchestration.child_completed",
-            ev.completed_at.clone(),
-            serde_json::to_value(&ev).unwrap_or_default(),
-        );
-        env.node_id = Some(self.inner.config.node_id.clone());
-        self.emit(env);
-
-        let is_local_parent = ev
-            .parent_node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or(true, |nid| nid == self.node_id());
-        if is_local_parent {
-            self.deliver_child_completion_to_local_parent(&ev).await;
-        }
-    }
-
-    /// Applies an `orchestration.child_completed` push event to a local parent session:
-    /// 1. Always settles any matching tracked `backgroundTasks` entry and emits
-    ///    `background_tasks_replace`.
-    /// 2. Only when `ev.notify_parent_on_complete == true` (explicit opt-in), routes a compact
-    ///    completion notification into the parent — starting a turn immediately if idle, or
-    ///    enqueuing FIFO into `queued_prompts` if busy (never interrupting an active turn).
-    async fn deliver_child_completion_to_local_parent(&self, ev: &ChildCompletedEvent) {
-        if ev.parent_session_id.trim().is_empty()
-            || ev.child_session_id.trim().is_empty()
-            || ev.parent_session_id == ev.child_session_id
-        {
-            return;
-        }
-
-        let dispatch_turn = {
-            let mut map = self.inner.sessions.lock().await;
-            let child_title = map
-                .get(&ev.child_session_id)
-                .map(|c| c.state.header.title.clone());
-            let Some(parent) = map.get_mut(&ev.parent_session_id) else {
-                return;
-            };
-            let bg_status = match ev.status {
-                ChildCompletionStatus::Completed => BackgroundTaskStatus::Completed,
-                ChildCompletionStatus::Failed => BackgroundTaskStatus::Failed,
-                ChildCompletionStatus::Cancelled => BackgroundTaskStatus::Stopped,
-            };
-            let mut ops = Vec::new();
-            parent
-                .semantic
-                .settle_background_task(&ev.child_session_id, bg_status);
-            if parent.semantic.take_background_dirty() {
-                ops.push(parent.background_tasks_replace_op());
-            }
-
-            let dispatch = if ev.notify_parent_on_complete {
-                let status_label = match ev.status {
-                    ChildCompletionStatus::Completed => "completed",
-                    ChildCompletionStatus::Failed => "failed",
-                    ChildCompletionStatus::Cancelled => "cancelled",
-                };
-                let summary_trimmed = ev.summary.trim();
-                let notification_text = if summary_trimmed.is_empty() {
-                    format!(
-                        "[Child session {} ({}) {}]",
-                        ev.child_session_id, ev.source_node_id, status_label
-                    )
-                } else {
-                    format!(
-                        "[Child session {} ({}) {}]\n{}",
-                        ev.child_session_id, ev.source_node_id, status_label, summary_trimmed
-                    )
-                };
-                let item = QueuedPrompt {
-                    id: format!("q_{}", Uuid::new_v4().simple()),
-                    prompt: notification_text,
-                    blocks: Vec::new(),
-                    attachments: Vec::new(),
-                    invoked_skill_label: None,
-                    compat_notice: None,
-                    workflow_mode_name: None,
-                    sender_device_name: None,
-                    source_node_id: Some(ev.source_node_id.clone()),
-                    source_session_id: Some(ev.source_session_id.clone()),
-                    source_session_title: child_title,
-                    delegation_depth: None,
-                    delegation_chain: Vec::new(),
-                    notify_parent_on_complete: Some(false),
-                    is_child_completion_notification: true,
-                    config_overrides: BTreeMap::new(),
-                    restore_config_after_turn: BTreeMap::new(),
-                    created_at: ev.completed_at.clone(),
-                    suppress_user_entry: false,
-                    before_prompt_evaluated: false,
-                };
-                if let Some(reserved_gen) = try_reserve_turn_status(parent) {
-                    Some((ev.parent_session_id.clone(), item, reserved_gen))
-                } else {
-                    parent.queued_prompts.push_back(item);
-                    parent.state.header.queued_prompt_count = parent.queued_prompts.len() as u32;
-                    ops.push(parent.queue_replace_op());
-                    None
-                }
-            } else {
-                None
-            };
-
-            if !ops.is_empty() {
-                self.push_ops_and_maybe_flush(parent, ops);
-                if let Some(batch) = parent
-                    .coalescer
-                    .flush(&ev.parent_session_id, parent.state.next_seq())
-                {
-                    parent.delta_ring.push(batch.clone());
-                    self.emit_delta(batch);
-                }
-            }
-            dispatch
-        };
-
-        if let Some((parent_sid, item, reserved_gen)) = dispatch_turn {
-            let engine = self.clone();
-            tokio::spawn(async move {
-                engine.run_prompt_turn(parent_sid, item, reserved_gen).await;
-            });
-        }
-    }
-}
-
-/// Resolves the parent notification target for a child turn, enforcing strict anti-loop guards so
-/// synthesized child-completion wakeups or internal compaction continuations NEVER bounce
-/// `orchestration.child_completed` back to the child or cascade upstream (`TD-002a`).
-fn resolve_turn_parent_target(
-    sess: &ManagedSession,
-    item: &QueuedPrompt,
-) -> Option<ActiveChildParentTarget> {
-    if item.is_child_completion_notification || item.suppress_user_entry {
-        return None;
-    }
-    let parent_session_id = item
-        .source_session_id
-        .as_deref()
-        .or(sess.state.header.parent_session_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != sess.state.header.id.as_str())?
-        .to_string();
-    let parent_node_id = item
-        .source_node_id
-        .as_deref()
-        .or(sess.parent_node_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let notify_parent_on_complete = item
-        .notify_parent_on_complete
-        .unwrap_or(sess.notify_parent_on_complete);
-    Some(ActiveChildParentTarget {
-        parent_node_id,
-        parent_session_id,
-        notify_parent_on_complete,
-    })
-}
-
-/// Constructs a bounded, schema-valid [`ChildCompletedEvent`] from a settling child session.
-pub(super) fn build_child_completed_event(
-    sess: &ManagedSession,
-    target: ActiveChildParentTarget,
-    status: ChildCompletionStatus,
-    override_summary: Option<&str>,
-    completed_at: &str,
-    max_summary_chars: usize,
-    source_node_id: &str,
-) -> ChildCompletedEvent {
-    let raw_summary = override_summary
-        .map(str::to_string)
-        .or_else(|| latest_mainline_assistant_text(sess))
-        .unwrap_or_default();
-    let summary = truncate_compact_summary(&raw_summary, max_summary_chars);
-    let child_id = sess.state.header.id.clone();
-    ChildCompletedEvent {
-        parent_node_id: target.parent_node_id,
-        parent_session_id: target.parent_session_id,
-        child_session_id: child_id.clone(),
-        source_node_id: source_node_id.to_string(),
-        source_session_id: child_id,
-        status,
-        summary,
-        completed_at: completed_at.to_string(),
-        notify_parent_on_complete: target.notify_parent_on_complete,
-    }
-}
-
-fn latest_mainline_assistant_text(sess: &ManagedSession) -> Option<String> {
-    sess.state
-        .entries
-        .iter()
-        .rev()
-        .find_map(|entry| match entry {
-            TranscriptEntry::AssistantMessage {
-                text,
-                detached,
-                branch_id,
-                ..
-            } if !*detached && branch_id.is_none() && !text.trim().is_empty() => Some(text.clone()),
-            _ => None,
-        })
-}
-
-fn truncate_compact_summary(raw: &str, max_chars: usize) -> String {
-    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if max_chars == 0 || normalized.chars().count() <= max_chars {
-        return normalized;
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = normalized.chars().take(keep).collect();
-    out.push('…');
-    out
 }
 
 /// Converts Hub Protocol v1 `ComposerAttachment` payloads on `prompt.send` into ACP
@@ -5604,7 +5346,7 @@ fn try_reserve_compaction(
 /// cleanly instead of racing into duplicate turns.
 ///
 /// Returns `Some(reserved_turn_gen)` to pass explicitly into `run_prompt_turn`.
-fn try_reserve_turn_status(sess: &mut ManagedSession) -> Option<u64> {
+pub(super) fn try_reserve_turn_status(sess: &mut ManagedSession) -> Option<u64> {
     if sess.compacting
         || matches!(
             sess.state.header.status,

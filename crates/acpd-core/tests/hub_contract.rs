@@ -168,7 +168,135 @@ fn validate_against_schema(
     Ok(())
 }
 
+fn assert_no_duplicate_json_keys(raw: &str, label: &str) {
+    struct DuplicateKeyChecker<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> DuplicateKeyChecker<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(format!("expected '\"' at byte {}", self.pos));
+            }
+            let start = self.pos;
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                match self.bytes[self.pos] {
+                    b'\\' => self.pos += 2,
+                    b'"' => {
+                        self.pos += 1;
+                        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                            .map_err(|e| e.to_string())?;
+                        return serde_json::from_str::<String>(slice).map_err(|e| e.to_string());
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+            Err(format!("unterminated string starting at byte {start}"))
+        }
+
+        fn parse_value(&mut self, path: &str) -> Result<(), String> {
+            self.skip_ws();
+            let Some(&b) = self.bytes.get(self.pos) else {
+                return Err(format!("{path}: unexpected EOF"));
+            };
+            match b {
+                b'{' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b'}') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    let mut seen = std::collections::BTreeSet::new();
+                    loop {
+                        let key = self.parse_string()?;
+                        if !seen.insert(key.clone()) {
+                            return Err(format!("{path}: duplicate JSON key \"{key}\""));
+                        }
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) != Some(&b':') {
+                            return Err(format!("{path}.{key}: expected ':'"));
+                        }
+                        self.pos += 1;
+                        self.parse_value(&format!("{path}.{key}"))?;
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(&b',') => self.pos += 1,
+                            Some(&b'}') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err(format!("{path}: expected ',' or '}}'")),
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    let mut idx = 0usize;
+                    loop {
+                        self.parse_value(&format!("{path}[{idx}]"))?;
+                        idx += 1;
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(&b',') => self.pos += 1,
+                            Some(&b']') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err(format!("{path}: expected ',' or ']'")),
+                        }
+                    }
+                }
+                b'"' => {
+                    let _ = self.parse_string()?;
+                    Ok(())
+                }
+                _ => {
+                    while self.pos < self.bytes.len()
+                        && !matches!(
+                            self.bytes[self.pos],
+                            b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                        )
+                    {
+                        self.pos += 1;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    let mut checker = DuplicateKeyChecker {
+        bytes: raw.as_bytes(),
+        pos: 0,
+    };
+    if let Err(err) = checker.parse_value("$") {
+        panic!("{label} failed strict JSON duplicate-key check: {err}");
+    }
+}
+
 fn load_schema_and_golden() -> (Value, BTreeMap<String, Value>) {
+    assert_no_duplicate_json_keys(HUB_SCHEMA_RAW, "spec/hub-protocol-v1.schema.json");
+    assert_no_duplicate_json_keys(
+        GOLDEN_FIXTURES_RAW,
+        "spec/fixtures/hub_protocol_v1_golden.json",
+    );
     let schema: Value = serde_json::from_str(HUB_SCHEMA_RAW).expect("valid hub schema json");
     let golden_doc: Value =
         serde_json::from_str(GOLDEN_FIXTURES_RAW).expect("valid golden fixtures json");

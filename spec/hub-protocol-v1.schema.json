@@ -2947,38 +2947,7 @@
         "delegationChain": {
           "type": "array",
           "items": { "type": "string" }
-        },
-        "notifyParentOnComplete": { "type": "boolean", "default": false }
-      }
-    },
-    "ChildCompletionStatus": {
-      "type": "string",
-      "enum": ["completed", "failed", "cancelled"]
-    },
-    "ChildCompletedEvent": {
-      "description": "Asynchronous child completion push event broadcast over the Relay Hub for real-time fleet/UI updates and optional parent LLM wakeup when notifyParentOnComplete is explicitly true. Strictly separate from synchronous host.hook.invoke gates.",
-      "type": "object",
-      "required": [
-        "parentSessionId",
-        "childSessionId",
-        "sourceNodeId",
-        "sourceSessionId",
-        "status",
-        "summary",
-        "completedAt",
-        "notifyParentOnComplete"
-      ],
-      "additionalProperties": false,
-      "properties": {
-        "parentNodeId": { "type": ["string", "null"] },
-        "parentSessionId": { "type": "string", "minLength": 1 },
-        "childSessionId": { "type": "string", "minLength": 1 },
-        "sourceNodeId": { "type": "string", "minLength": 1 },
-        "sourceSessionId": { "type": "string", "minLength": 1 },
-        "status": { "$ref": "#/$defs/ChildCompletionStatus" },
-        "summary": { "type": "string" },
-        "completedAt": { "type": "string", "format": "date-time" },
-        "notifyParentOnComplete": { "type": "boolean", "default": false }
+        }
       }
     },
     "EngineLaggedEvent": {

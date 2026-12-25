@@ -116,6 +116,7 @@ fn apply_node_id_override(env: &Envelope, node_id_override: Option<&str>) -> Env
     let Some(override_id) = node_id_override else {
         return env.clone();
     };
+    let orig_node_id = env.node_id.as_deref();
     let mut cloned = env.clone();
     if cloned.node_id.is_some() {
         cloned.node_id = Some(override_id.to_string());
@@ -126,6 +127,22 @@ fn apply_node_id_override(env: &Envelope, node_id_override: Option<&str>) -> Env
                 "nodeId".to_string(),
                 serde_json::Value::String(override_id.to_string()),
             );
+        }
+        if cloned.message_type == "orchestration.child_completed" {
+            if obj.contains_key("sourceNodeId") {
+                obj.insert(
+                    "sourceNodeId".to_string(),
+                    serde_json::Value::String(override_id.to_string()),
+                );
+            }
+            if let Some(orig) = orig_node_id {
+                if obj.get("parentNodeId").and_then(|v| v.as_str()) == Some(orig) {
+                    obj.insert(
+                        "parentNodeId".to_string(),
+                        serde_json::Value::String(override_id.to_string()),
+                    );
+                }
+            }
         }
     }
     cloned
@@ -1103,5 +1120,42 @@ mod tests {
         .expect("401 should exit immediately without hanging");
         assert!(res.is_ok());
         let _ = hub_stub.await;
+    }
+
+    #[test]
+    fn apply_node_id_override_rewrites_child_completed_source_and_local_parent() {
+        let mut local_env = Envelope::new(
+            "msg-1",
+            "orchestration.child_completed",
+            "2026-12-26T00:00:00Z",
+            serde_json::json!({
+                "parentNodeId": "acpd-local",
+                "parentSessionId": "parent-1",
+                "childSessionId": "child-1",
+                "sourceNodeId": "acpd-local",
+                "sourceSessionId": "child-1",
+                "status": "completed",
+                "summary": "done",
+                "completedAt": "2026-12-26T00:00:00Z",
+                "notifyParentOnComplete": false
+            }),
+        );
+        local_env.node_id = Some("acpd-local".to_string());
+
+        let rewritten = apply_node_id_override(&local_env, Some("worker-override-9"));
+        assert_eq!(rewritten.node_id.as_deref(), Some("worker-override-9"));
+        assert_eq!(rewritten.payload["sourceNodeId"], "worker-override-9");
+        assert_eq!(rewritten.payload["parentNodeId"], "worker-override-9");
+
+        // Cross-node parentNodeId must be preserved while sourceNodeId is rewritten.
+        let mut remote_parent_env = local_env.clone();
+        remote_parent_env.payload["parentNodeId"] = serde_json::json!("desktop-home-1");
+        let rewritten_remote =
+            apply_node_id_override(&remote_parent_env, Some("worker-override-9"));
+        assert_eq!(
+            rewritten_remote.payload["sourceNodeId"],
+            "worker-override-9"
+        );
+        assert_eq!(rewritten_remote.payload["parentNodeId"], "desktop-home-1");
     }
 }
