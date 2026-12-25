@@ -1912,6 +1912,11 @@
         "modeId": { "type": "string" },
         "select": { "type": "boolean", "default": true },
         "createFolderIfMissing": { "type": "boolean", "default": false },
+        "mcpServers": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "bypassPermissions": { "type": "boolean", "default": false },
         "compactionPolicy": {
           "oneOf": [{ "$ref": "#/$defs/CompactionPolicy" }, { "type": "null" }]
         },
@@ -2737,6 +2742,24 @@
         "agentId": { "type": ["string", "null"] },
         "title": { "type": ["string", "null"] },
         "bypassPermissions": { "type": ["boolean", "null"] },
+        "mcpServers": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "type": "object" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "hookSubscriptions": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/HookSubscription" }
+            },
+            { "type": "null" }
+          ]
+        },
         "prompt": { "type": "string", "minLength": 1 },
         "waitForTurn": { "type": "boolean", "default": false },
         "timeoutSec": { "type": "integer", "minimum": 5, "maximum": 600, "default": 120 },

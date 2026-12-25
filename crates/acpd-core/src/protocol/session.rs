@@ -74,11 +74,13 @@ pub struct PromptSendRequest {
 
 /// `orchestration.send_to_session` cross-session/cross-device dispatch request.
 ///
-/// Origin: Hub Protocol v1 & `ADR 0005` (permission symmetry with `session.create`).
-/// Invariant: When `session_id` is omitted (implicit session creation), `bypass_permissions`
-/// explicitly overrides permissions when `Some(bool)` or inherits the calling session's
-/// `bypass_permissions` policy when `None`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Origin: Hub Protocol v1, `ADR 0005` (permission/session-creation symmetry with
+/// `session.create`), and `ADR 0008` (opt-in lifecycle hook subscriptions).
+/// Invariant: When `session_id` is omitted (implicit session creation), `bypass_permissions`,
+/// `mcp_servers`, and `hook_subscriptions` explicitly override settings when `Some(...)`, or
+/// inherit the local calling session's values when `None` (defaulting to safe empty/false when
+/// no local caller session exists).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendToSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +103,15 @@ pub struct SendToSessionRequest {
     /// When `None`, implicit creation inherits the calling session's `bypass_permissions` flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_permissions: Option<bool>,
+    /// Explicit MCP server definitions for an implicitly created target session (`ADR 0005`).
+    /// When `None`, implicit creation inherits the local calling session's `mcp_servers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<Value>>,
+    /// Explicit opt-in protocol-boundary hook subscriptions for an implicitly created target
+    /// session (`ADR 0008`). When `None`, implicit creation inherits the local calling session's
+    /// `hook_subscriptions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_subscriptions: Option<Vec<HookSubscription>>,
     pub prompt: String,
     #[serde(default)]
     pub wait_for_turn: bool,

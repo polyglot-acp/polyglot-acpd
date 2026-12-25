@@ -205,6 +205,10 @@ pub(super) struct QueuedPrompt {
 
 impl QueuedPrompt {
     pub(super) fn to_record(&self) -> QueuedPromptRecord {
+        let created_at_ms = chrono::DateTime::parse_from_rfc3339(&self.created_at)
+            .ok()
+            .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+            .or_else(|| u64::try_from(chrono::Utc::now().timestamp_millis()).ok());
         QueuedPromptRecord {
             id: self.id.clone(),
             text: self.prompt.clone(),
@@ -218,11 +222,21 @@ impl QueuedPrompt {
             delegation_chain: self.delegation_chain.clone(),
             config_overrides: self.config_overrides.clone(),
             restore_config_after_turn: self.restore_config_after_turn.clone(),
+            created_at_ms,
             created_at: Some(self.created_at.clone()),
         }
     }
 
     pub(super) fn from_record(rec: QueuedPromptRecord) -> Self {
+        let created_at = rec
+            .created_at
+            .or_else(|| {
+                rec.created_at_ms.and_then(|ms| {
+                    chrono::DateTime::from_timestamp_millis(ms as i64)
+                        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                })
+            })
+            .unwrap_or_else(now_rfc3339);
         Self {
             id: rec.id,
             prompt: rec.text,
@@ -238,7 +252,7 @@ impl QueuedPrompt {
             delegation_chain: rec.delegation_chain,
             config_overrides: rec.config_overrides,
             restore_config_after_turn: rec.restore_config_after_turn,
-            created_at: rec.created_at.unwrap_or_else(now_rfc3339),
+            created_at,
             suppress_user_entry: false,
             before_prompt_evaluated: false,
         }

@@ -141,6 +141,8 @@ pub enum BranchDisposalOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMainlineResetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub session_id: String,
     pub anchor_entry_id: String,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -237,6 +239,8 @@ pub struct BranchTargetSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchBroadcastRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub session_id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +324,8 @@ pub struct SessionBranchForkRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub session_id: String,
     pub branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +371,8 @@ pub struct SessionBranchLandResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandBatchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub session_id: String,
     pub branch_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -414,6 +422,8 @@ pub struct SessionBranchLandBatchResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchCancelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub session_id: String,
     pub branch_id: String,
 }

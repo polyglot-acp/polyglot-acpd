@@ -358,6 +358,7 @@ impl AcpdEngine {
     ) {
         if let Some(prompt) = req.prompt.filter(|p| !p.trim().is_empty()) {
             let broadcast_req = SessionBranchBroadcastRequest {
+                node_id: None,
                 session_id: req.session_id,
                 prompt,
                 anchor_entry_id: Some(req.anchor_entry_id),

@@ -1266,6 +1266,11 @@ impl AcpdEngine {
                     sess.steer_phase = SteerPhase::Idle;
                     ops.push(sess.steer_state_update_op());
                 }
+                if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                    sess.is_queue_paused = true;
+                    sess.queue_pause_reason = Some("cancelled".to_string());
+                    ops.push(sess.queue_replace_op());
+                }
                 None
             };
             self.push_ops_and_maybe_flush(sess, ops);
@@ -1448,7 +1453,8 @@ impl AcpdEngine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or(true, |n| n == self.inner.config.node_id);
-            let caller_bypass = if caller_is_local {
+            let (caller_bypass, caller_mcp_servers, caller_hook_subscriptions) = if caller_is_local
+            {
                 match caller_sid {
                     Some(cid) => self
                         .inner
@@ -1456,11 +1462,18 @@ impl AcpdEngine {
                         .lock()
                         .await
                         .get(cid)
-                        .map(|s| s.bypass_permissions),
-                    None => None,
+                        .map(|s| {
+                            (
+                                Some(s.bypass_permissions),
+                                Some(s.mcp_servers.clone()),
+                                Some(s.hook_subscriptions.clone()),
+                            )
+                        })
+                        .unwrap_or((None, None, None)),
+                    None => (None, None, None),
                 }
             } else {
-                None
+                (None, None, None)
             };
             let caller_session_is_scoped = caller_sid.is_some() && caller_is_local;
             let effective_bypass = match crate::mcp::resolve_session_bypass_permissions(
@@ -1475,6 +1488,12 @@ impl AcpdEngine {
                     return;
                 }
             };
+            let effective_mcp_servers = req
+                .mcp_servers
+                .unwrap_or_else(|| caller_mcp_servers.unwrap_or_default());
+            let effective_hook_subscriptions = req
+                .hook_subscriptions
+                .unwrap_or_else(|| caller_hook_subscriptions.unwrap_or_default());
             let explicit_title = req
                 .title
                 .map(|s| s.trim().to_string())
@@ -1505,17 +1524,20 @@ impl AcpdEngine {
                         .clone(),
                 );
             }
-            self.inner.sessions.lock().await.insert(
-                sid.clone(),
-                ManagedSession::new(
-                    state,
-                    self.inner.config.coalesce_window_ms,
-                    Vec::new(),
-                    None,
-                    BTreeMap::new(),
-                    effective_bypass,
-                ),
+            let mut managed = ManagedSession::new(
+                state,
+                self.inner.config.coalesce_window_ms,
+                effective_mcp_servers,
+                None,
+                BTreeMap::new(),
+                effective_bypass,
             );
+            managed.hook_subscriptions = effective_hook_subscriptions;
+            self.inner
+                .sessions
+                .lock()
+                .await
+                .insert(sid.clone(), managed);
             self.emit(self.build_incremental_inventory_envelope().await);
             sid
         };
@@ -3034,8 +3056,20 @@ impl AcpdEngine {
             };
 
             // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
+            // On explicit cancellation, preserve queued prompts and guarantee paused state
+            // even if an item was enqueued during the cancel grace window.
             // Defer popping when compaction is about to run so the queued prompt
             // remains visible & editable until compaction settles.
+            if res.stop_reason == crate::acp::StopReason::Cancelled
+                && popped.is_none()
+                && scheduled_compaction.is_none()
+                && !sess.queued_prompts.is_empty()
+                && !sess.is_queue_paused
+            {
+                sess.is_queue_paused = true;
+                sess.queue_pause_reason = Some("cancelled".to_string());
+                ops.push(sess.queue_replace_op());
+            }
             let mut popped_from_queue = false;
             if popped.is_none()
                 && scheduled_compaction.is_none()
@@ -4999,23 +5033,6 @@ fn try_reserve_turn_status(sess: &mut ManagedSession) -> Option<u64> {
         SessionStatus::Connecting
     };
     Some(sess.active_turn_gen)
-}
-
-#[cfg(test)]
-pub(super) fn try_reserve_turn_status_for_test(sess: &mut ManagedSession) -> bool {
-    try_reserve_turn_status(sess).is_some()
-}
-
-#[cfg(test)]
-pub(super) fn try_reserve_turn_status_gen_for_test(sess: &mut ManagedSession) -> Option<u64> {
-    try_reserve_turn_status(sess)
-}
-
-#[cfg(test)]
-pub(super) fn try_reserve_compaction_for_test(
-    sess: &mut ManagedSession,
-) -> Option<(u64, oneshot::Receiver<CompactionInterrupt>)> {
-    try_reserve_compaction(sess)
 }
 
 /// Applies `before_prompt` hook rewrites consistently across `item.prompt` and
