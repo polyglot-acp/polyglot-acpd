@@ -8,20 +8,49 @@
 //!   E-Stop / paused queues (`is_queue_paused`) and FIFO ordering, and carries an anti-loop
 //!   guard (`is_child_completion_notification`) preventing wakeup turns from re-emitting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::hub::{
-    BackgroundTaskStatus, ChildCompletedEvent, ChildCompletionStatus, Envelope,
-    SessionBackgroundTaskCancelRequest, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
+    BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus, ChildCompletedEvent,
+    ChildCompletionStatus, Envelope, SessionBackgroundTaskCancelRequest, SessionStatus,
+    TranscriptDeltaOp, TranscriptEntry,
 };
 
 use super::prompt::try_reserve_turn_status;
-use super::{new_msg_id, AcpdEngine, ActiveChildParentTarget, ManagedSession, QueuedPrompt};
+use super::{
+    new_msg_id, now_rfc3339, AcpdEngine, ActiveChildParentTarget, ManagedSession, QueuedPrompt,
+};
+
+/// Deferred parent-side effects captured atomically when reserving a turn on a session,
+/// applied under the same `sessions` lock once the mutable borrow on the child session ends.
+pub(super) struct ReservedTurnParentEffects {
+    child_title: String,
+    target: Option<ActiveChildParentTarget>,
+    superseded_ev: Option<ChildCompletedEvent>,
+    now: String,
+}
 
 impl AcpdEngine {
+    /// Pushes `ops` and flushes any pending coalesced delta immediately for `session_id`.
+    pub(super) fn emit_ops_immediately(
+        &self,
+        session_id: &str,
+        sess: &mut ManagedSession,
+        ops: Vec<TranscriptDeltaOp>,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        self.push_ops_and_maybe_flush(sess, ops);
+        if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
+            sess.delta_ring.push(batch.clone());
+            self.emit_delta(batch);
+        }
+    }
+
     /// Atomically takes `sess.active_turn_parent_target` (if any) and constructs a bounded,
     /// schema-valid [`ChildCompletedEvent`] stamped with this engine's `node_id` and configured
     /// summary budget (`TD-002a`).
@@ -56,52 +85,100 @@ impl AcpdEngine {
         item: &QueuedPrompt,
         now: &str,
     ) -> (Option<ActiveChildParentTarget>, Option<ChildCompletedEvent>) {
-        let new_target = resolve_turn_parent_target(sess, item);
-        let prev_target = sess.active_turn_parent_target.take();
-        let mut superseded_ev = None;
-        let effective = match (prev_target, new_target) {
-            (Some(prev), None) if item.is_child_completion_notification => {
-                // Grandchild completion notification waking a soft-yielded middle-tier
-                // child orchestrator: keep the unsettled parent target so the synthesized
-                // turn settles once to the original parent.
-                Some(prev)
-            }
-            (Some(prev), Some(next))
-                if prev.parent_session_id == next.parent_session_id
-                    && prev.parent_node_id == next.parent_node_id =>
-            {
-                // Same parent sent a follow-up turn while the prior turn was soft-yielded:
-                // merge opt-in flag and settle once when the follow-up finishes.
-                Some(ActiveChildParentTarget {
-                    parent_session_id: next.parent_session_id,
-                    parent_node_id: next.parent_node_id,
-                    notify_parent_on_complete: prev.notify_parent_on_complete
-                        || next.notify_parent_on_complete,
-                })
-            }
-            (Some(prev), next) => {
-                // Unrelated foreground turn superseded a soft-yielded delegated turn:
-                // emit the prior turn's completion using its assistant output before the
-                // new turn appends its UserPrompt.
-                superseded_ev = Some(build_child_completed_event(
-                    sess,
-                    prev,
-                    ChildCompletionStatus::Completed,
-                    None,
-                    now,
-                    self.inner
-                        .config
-                        .runtime
-                        .limits
-                        .max_child_completion_summary_chars,
-                    self.node_id(),
-                ));
-                next
-            }
-            (None, next) => next,
+        install_turn_parent_target_with_limits(
+            sess,
+            item,
+            now,
+            self.inner
+                .config
+                .runtime
+                .limits
+                .max_child_completion_summary_chars,
+            self.node_id(),
+        )
+    }
+
+    /// Atomically reserves turn status on `sess` and installs its `active_turn_parent_target`
+    /// in the same critical section (`TD-002a` R1), returning any parent-side effects to apply
+    /// before releasing the `sessions` lock.
+    pub(super) fn reserve_turn_on_session(
+        &self,
+        sess: &mut ManagedSession,
+        item: &QueuedPrompt,
+    ) -> Option<(u64, ReservedTurnParentEffects)> {
+        let reserved_gen = try_reserve_turn_status(sess)?;
+        let now = now_rfc3339();
+        let (target, superseded_ev) = self.install_turn_parent_target(sess, item, &now);
+        Some((
+            reserved_gen,
+            ReservedTurnParentEffects {
+                child_title: sess.state.header.title.clone(),
+                target,
+                superseded_ev,
+                now,
+            },
+        ))
+    }
+
+    /// Applies parent-side effects captured by [`Self::reserve_turn_on_session`] under the
+    /// already-held `sessions` lock: settles any superseded soft-yielded parent target first,
+    /// then registers the new local parent's running subagent `backgroundTasks` entry.
+    pub(super) fn apply_reserved_turn_effects_locked(
+        &self,
+        map: &mut HashMap<String, ManagedSession>,
+        session_id: &str,
+        effects: ReservedTurnParentEffects,
+    ) {
+        if let Some(ev) = effects.superseded_ev {
+            self.emit_and_deliver_child_completed_locked(map, ev);
+        }
+        let Some(target) = effects.target else {
+            return;
         };
-        sess.active_turn_parent_target = effective.clone();
-        (effective, superseded_ev)
+        if !self.is_local_parent_node(target.parent_node_id.as_deref())
+            || target.parent_session_id == session_id
+        {
+            return;
+        }
+        let Some(parent) = map.get_mut(&target.parent_session_id) else {
+            return;
+        };
+        let title = if effects.child_title.trim().is_empty() {
+            format!("Child session {session_id}")
+        } else {
+            effects.child_title
+        };
+        parent
+            .semantic
+            .upsert_background_task(BackgroundTaskRecord {
+                id: session_id.to_string(),
+                tool_call_id: None,
+                title,
+                kind: BackgroundTaskKind::Subagent,
+                status: BackgroundTaskStatus::Running,
+                started_at: Some(effects.now),
+                detail: None,
+            });
+        if parent.semantic.take_background_dirty() {
+            let op = parent.background_tasks_replace_op();
+            self.emit_ops_immediately(&target.parent_session_id, parent, vec![op]);
+        }
+    }
+
+    /// One-step reservation helper for callers that hold `sessions` lock and do not need to
+    /// retain a mutable borrow on the child session across reservation (`TD-002a` R1).
+    pub(super) fn reserve_turn_for_item_locked(
+        &self,
+        map: &mut HashMap<String, ManagedSession>,
+        session_id: &str,
+        item: &QueuedPrompt,
+    ) -> Option<u64> {
+        let (reserved_gen, effects) = {
+            let sess = map.get_mut(session_id)?;
+            self.reserve_turn_on_session(sess, item)?
+        };
+        self.apply_reserved_turn_effects_locked(map, session_id, effects);
+        Some(reserved_gen)
     }
 
     /// Returns true if `parent_node_id` targets this engine's node (or is unspecified).
@@ -214,13 +291,7 @@ impl AcpdEngine {
             if sess.semantic.take_background_dirty() {
                 ops.push(sess.background_tasks_replace_op());
             }
-            if !ops.is_empty() {
-                self.push_ops_and_maybe_flush(sess, ops);
-                if let Some(batch) = sess.coalescer.flush(&req.session_id, sess.state.next_seq()) {
-                    sess.delta_ring.push(batch.clone());
-                    self.emit_delta(batch);
-                }
-            }
+            self.emit_ops_immediately(&req.session_id, sess, ops);
             is_local_child
         };
 
@@ -248,13 +319,18 @@ impl AcpdEngine {
         if !self.is_local_parent_node(ev.parent_node_id.as_deref()) {
             return;
         }
-        self.deliver_child_completion_to_local_parent(&ev).await;
+        let mut map = self.inner.sessions.lock().await;
+        self.deliver_child_completion_locked(&mut map, &ev);
     }
 
-    /// Emits `orchestration.child_completed` onto the outbound event stream (so Relay Hub and
-    /// connected Desktop/Mobile clients update immediately with zero polling) and, when the
-    /// parent session resides on this node, delivers settlement / opt-in wakeup locally.
-    pub(super) async fn emit_and_deliver_child_completed(&self, ev: ChildCompletedEvent) {
+    /// Emits `orchestration.child_completed` onto the outbound event stream and, when the parent
+    /// session resides on this node, delivers settlement / opt-in wakeup under the already-held
+    /// `sessions` lock (preserving strict causal ordering before any follow-up turn reserves).
+    pub(super) fn emit_and_deliver_child_completed_locked(
+        &self,
+        map: &mut HashMap<String, ManagedSession>,
+        ev: ChildCompletedEvent,
+    ) {
         let mut env = Envelope::new(
             new_msg_id(),
             "orchestration.child_completed",
@@ -265,11 +341,18 @@ impl AcpdEngine {
         self.emit(env);
 
         if self.is_local_parent_node(ev.parent_node_id.as_deref()) {
-            self.deliver_child_completion_to_local_parent(&ev).await;
+            self.deliver_child_completion_locked(map, &ev);
         }
     }
 
-    /// Applies an `orchestration.child_completed` push event to a local parent session:
+    /// Async wrapper for callers that already released `self.inner.sessions`.
+    pub(super) async fn emit_and_deliver_child_completed(&self, ev: ChildCompletedEvent) {
+        let mut map = self.inner.sessions.lock().await;
+        self.emit_and_deliver_child_completed_locked(&mut map, ev);
+    }
+
+    /// Applies an `orchestration.child_completed` push event to a local parent session under
+    /// an already-held `sessions` lock:
     /// 1. Always settles any matching tracked `backgroundTasks` entry and emits
     ///    `background_tasks_replace`.
     /// 2. Only when `ev.notify_parent_on_complete == true` (explicit opt-in), routes a compact
@@ -277,7 +360,11 @@ impl AcpdEngine {
     ///    not queue-paused (E-Stop safe), and with an empty FIFO queue; otherwise enqueuing FIFO
     ///    into `queued_prompts` without interrupting any active turn or jumping ahead of queued
     ///    user prompts.
-    async fn deliver_child_completion_to_local_parent(&self, ev: &ChildCompletedEvent) {
+    fn deliver_child_completion_locked(
+        &self,
+        map: &mut HashMap<String, ManagedSession>,
+        ev: &ChildCompletedEvent,
+    ) {
         if ev.parent_session_id.trim().is_empty()
             || ev.child_session_id.trim().is_empty()
             || ev.parent_session_id == ev.child_session_id
@@ -285,100 +372,85 @@ impl AcpdEngine {
             return;
         }
 
-        let dispatch_turn = {
-            let mut map = self.inner.sessions.lock().await;
-            let child_title = map
-                .get(&ev.child_session_id)
-                .map(|c| c.state.header.title.clone());
-            let Some(parent) = map.get_mut(&ev.parent_session_id) else {
-                return;
-            };
-            let bg_status = match ev.status {
-                ChildCompletionStatus::Completed => BackgroundTaskStatus::Completed,
-                ChildCompletionStatus::Failed => BackgroundTaskStatus::Failed,
-                ChildCompletionStatus::Cancelled => BackgroundTaskStatus::Stopped,
-            };
-            let mut ops = Vec::new();
-            parent
-                .semantic
-                .settle_background_task(&ev.child_session_id, bg_status);
-            if parent.semantic.take_background_dirty() {
-                ops.push(parent.background_tasks_replace_op());
-            }
-
-            let dispatch = if ev.notify_parent_on_complete {
-                let status_label = match ev.status {
-                    ChildCompletionStatus::Completed => "completed",
-                    ChildCompletionStatus::Failed => "failed",
-                    ChildCompletionStatus::Cancelled => "cancelled",
-                };
-                let summary_trimmed = ev.summary.trim();
-                let notification_text = if summary_trimmed.is_empty() {
-                    format!(
-                        "[Child session {} ({}) {}]",
-                        ev.child_session_id, ev.source_node_id, status_label
-                    )
-                } else {
-                    format!(
-                        "[Child session {} ({}) {}]\n{}",
-                        ev.child_session_id, ev.source_node_id, status_label, summary_trimmed
-                    )
-                };
-                let item = QueuedPrompt {
-                    id: format!("q_{}", Uuid::new_v4().simple()),
-                    prompt: notification_text,
-                    blocks: Vec::new(),
-                    attachments: Vec::new(),
-                    invoked_skill_label: None,
-                    compat_notice: None,
-                    workflow_mode_name: None,
-                    sender_device_name: None,
-                    source_node_id: Some(ev.source_node_id.clone()),
-                    source_session_id: Some(ev.source_session_id.clone()),
-                    source_session_title: child_title,
-                    delegation_depth: None,
-                    delegation_chain: Vec::new(),
-                    notify_parent_on_complete: Some(false),
-                    is_child_completion_notification: true,
-                    config_overrides: BTreeMap::new(),
-                    restore_config_after_turn: BTreeMap::new(),
-                    created_at: ev.completed_at.clone(),
-                    suppress_user_entry: false,
-                    before_prompt_evaluated: false,
-                };
-                let can_dispatch_now = !parent.is_queue_paused && parent.queued_prompts.is_empty();
-                if can_dispatch_now {
-                    if let Some(reserved_gen) = try_reserve_turn_status(parent) {
-                        Some((ev.parent_session_id.clone(), item, reserved_gen))
-                    } else {
-                        parent.queued_prompts.push_back(item);
-                        parent.state.header.queued_prompt_count =
-                            parent.queued_prompts.len() as u32;
-                        ops.push(parent.queue_replace_op());
-                        None
-                    }
-                } else {
-                    parent.queued_prompts.push_back(item);
-                    parent.state.header.queued_prompt_count = parent.queued_prompts.len() as u32;
-                    ops.push(parent.queue_replace_op());
-                    None
-                }
-            } else {
-                None
-            };
-
-            if !ops.is_empty() {
-                self.push_ops_and_maybe_flush(parent, ops);
-                if let Some(batch) = parent
-                    .coalescer
-                    .flush(&ev.parent_session_id, parent.state.next_seq())
-                {
-                    parent.delta_ring.push(batch.clone());
-                    self.emit_delta(batch);
-                }
-            }
-            dispatch
+        let child_title = map
+            .get(&ev.child_session_id)
+            .map(|c| c.state.header.title.clone());
+        let Some(parent) = map.get_mut(&ev.parent_session_id) else {
+            return;
         };
+        let bg_status = match ev.status {
+            ChildCompletionStatus::Completed => BackgroundTaskStatus::Completed,
+            ChildCompletionStatus::Failed => BackgroundTaskStatus::Failed,
+            ChildCompletionStatus::Cancelled => BackgroundTaskStatus::Stopped,
+        };
+        let mut ops = Vec::new();
+        parent
+            .semantic
+            .settle_background_task(&ev.child_session_id, bg_status);
+        if parent.semantic.take_background_dirty() {
+            ops.push(parent.background_tasks_replace_op());
+        }
+
+        let dispatch_turn = if ev.notify_parent_on_complete {
+            let status_label = match ev.status {
+                ChildCompletionStatus::Completed => "completed",
+                ChildCompletionStatus::Failed => "failed",
+                ChildCompletionStatus::Cancelled => "cancelled",
+            };
+            let summary_trimmed = ev.summary.trim();
+            let notification_text = if summary_trimmed.is_empty() {
+                format!(
+                    "[Child session {} ({}) {}]",
+                    ev.child_session_id, ev.source_node_id, status_label
+                )
+            } else {
+                format!(
+                    "[Child session {} ({}) {}]\n{}",
+                    ev.child_session_id, ev.source_node_id, status_label, summary_trimmed
+                )
+            };
+            let item = QueuedPrompt {
+                id: format!("q_{}", Uuid::new_v4().simple()),
+                prompt: notification_text,
+                blocks: Vec::new(),
+                attachments: Vec::new(),
+                invoked_skill_label: None,
+                compat_notice: None,
+                workflow_mode_name: None,
+                sender_device_name: None,
+                source_node_id: Some(ev.source_node_id.clone()),
+                source_session_id: Some(ev.source_session_id.clone()),
+                source_session_title: child_title,
+                delegation_depth: None,
+                delegation_chain: Vec::new(),
+                notify_parent_on_complete: Some(false),
+                is_child_completion_notification: true,
+                config_overrides: BTreeMap::new(),
+                restore_config_after_turn: BTreeMap::new(),
+                created_at: ev.completed_at.clone(),
+                suppress_user_entry: false,
+                before_prompt_evaluated: false,
+            };
+            if let Some(reserved_gen) = (!parent.is_queue_paused
+                && parent.queued_prompts.is_empty())
+            .then(|| try_reserve_turn_status(parent))
+            .flatten()
+            {
+                // Preserve any unsettled parent target if this parent is itself a soft-yielded
+                // middle-tier child orchestrator waking on a grandchild completion.
+                let _ = self.install_turn_parent_target(parent, &item, &ev.completed_at);
+                Some((ev.parent_session_id.clone(), item, reserved_gen))
+            } else {
+                parent.queued_prompts.push_back(item);
+                parent.state.header.queued_prompt_count = parent.queued_prompts.len() as u32;
+                ops.push(parent.queue_replace_op());
+                None
+            }
+        } else {
+            None
+        };
+
+        self.emit_ops_immediately(&ev.parent_session_id, parent, ops);
 
         if let Some((parent_sid, item, reserved_gen)) = dispatch_turn {
             let engine = self.clone();
@@ -387,6 +459,57 @@ impl AcpdEngine {
             });
         }
     }
+}
+
+fn install_turn_parent_target_with_limits(
+    sess: &mut ManagedSession,
+    item: &QueuedPrompt,
+    now: &str,
+    max_summary_chars: usize,
+    source_node_id: &str,
+) -> (Option<ActiveChildParentTarget>, Option<ChildCompletedEvent>) {
+    let new_target = resolve_turn_parent_target(sess, item);
+    let prev_target = sess.active_turn_parent_target.take();
+    let mut superseded_ev = None;
+    let effective = match (prev_target, new_target) {
+        (Some(prev), None) if item.is_child_completion_notification => {
+            // Grandchild completion notification waking a soft-yielded middle-tier child
+            // orchestrator: keep the unsettled parent target so the synthesized turn settles
+            // once to the original parent.
+            Some(prev)
+        }
+        (Some(prev), Some(next))
+            if prev.parent_session_id == next.parent_session_id
+                && prev.parent_node_id == next.parent_node_id =>
+        {
+            // Same parent sent a follow-up turn while the prior turn was soft-yielded:
+            // merge opt-in flag and settle once when the follow-up finishes.
+            Some(ActiveChildParentTarget {
+                parent_session_id: next.parent_session_id,
+                parent_node_id: next.parent_node_id,
+                notify_parent_on_complete: prev.notify_parent_on_complete
+                    || next.notify_parent_on_complete,
+            })
+        }
+        (Some(prev), next) => {
+            // Unrelated foreground turn superseded a soft-yielded delegated turn:
+            // emit the prior turn's completion using its assistant output before the
+            // new turn appends its UserPrompt.
+            superseded_ev = Some(build_child_completed_event(
+                sess,
+                prev,
+                ChildCompletionStatus::Completed,
+                None,
+                now,
+                max_summary_chars,
+                source_node_id,
+            ));
+            next
+        }
+        (None, next) => next,
+    };
+    sess.active_turn_parent_target = effective.clone();
+    (effective, superseded_ev)
 }
 
 /// Resolves the parent notification target for a child turn, enforcing strict anti-loop guards so
@@ -516,7 +639,10 @@ mod tests {
     use super::*;
     use crate::reducer::SessionState;
 
-    fn make_session_with_entries(entries: Vec<TranscriptEntry>) -> ManagedSession {
+    fn make_session_with_entries(
+        parent_id: Option<&str>,
+        entries: Vec<TranscriptEntry>,
+    ) -> ManagedSession {
         let mut state = SessionState::new(
             "child-1",
             Some("node-1".to_string()),
@@ -526,9 +652,27 @@ mod tests {
             "Child",
             "2026-12-26T00:00:00Z",
         );
-        state.header.parent_session_id = Some("parent-1".to_string());
+        state.header.parent_session_id = parent_id.map(str::to_string);
         state.entries = entries;
         ManagedSession::new(state, 1, Vec::new(), None, BTreeMap::new(), false)
+    }
+
+    fn make_prompt(
+        src_sid: Option<&str>,
+        src_node: Option<&str>,
+        notify: Option<bool>,
+        is_notif: bool,
+    ) -> QueuedPrompt {
+        QueuedPrompt {
+            id: "q1".to_string(),
+            prompt: "work".to_string(),
+            source_node_id: src_node.map(str::to_string),
+            source_session_id: src_sid.map(str::to_string),
+            notify_parent_on_complete: notify,
+            is_child_completion_notification: is_notif,
+            suppress_user_entry: false,
+            ..QueuedPrompt::auto_continue_after_compaction()
+        }
     }
 
     #[test]
@@ -556,7 +700,7 @@ mod tests {
         }))
         .expect("u2");
 
-        let sess = make_session_with_entries(vec![u1, a1, u2]);
+        let sess = make_session_with_entries(Some("parent-1"), vec![u1, a1, u2]);
         assert_eq!(latest_mainline_assistant_text(&sess), None);
     }
 
@@ -573,44 +717,24 @@ mod tests {
 
     #[test]
     fn resolve_turn_parent_target_does_not_inherit_stale_remote_parent_node_for_distinct_caller() {
-        let mut sess = make_session_with_entries(Vec::new());
+        let mut sess = make_session_with_entries(Some("parent-1"), Vec::new());
         sess.parent_node_id = Some("node-desktop-remote".to_string());
         sess.notify_parent_on_complete = false;
 
-        let make_item = |src_sid: Option<&str>, src_node: Option<&str>| QueuedPrompt {
-            id: "q1".to_string(),
-            prompt: "work".to_string(),
-            blocks: Vec::new(),
-            attachments: Vec::new(),
-            invoked_skill_label: None,
-            compat_notice: None,
-            workflow_mode_name: None,
-            sender_device_name: None,
-            source_node_id: src_node.map(str::to_string),
-            source_session_id: src_sid.map(str::to_string),
-            source_session_title: None,
-            delegation_depth: None,
-            delegation_chain: Vec::new(),
-            notify_parent_on_complete: Some(true),
-            is_child_completion_notification: false,
-            config_overrides: BTreeMap::new(),
-            restore_config_after_turn: BTreeMap::new(),
-            created_at: "2026-12-26T00:00:00Z".to_string(),
-            suppress_user_entry: false,
-            before_prompt_evaluated: false,
-        };
-
         // Distinct local caller (`source_node_id: None`) must NOT inherit stale remote `parent_node_id`.
-        let local_distinct =
-            resolve_turn_parent_target(&sess, &make_item(Some("parent-local"), None))
-                .expect("target");
+        let local_distinct = resolve_turn_parent_target(
+            &sess,
+            &make_prompt(Some("parent-local"), None, Some(true), false),
+        )
+        .expect("target");
         assert_eq!(local_distinct.parent_session_id, "parent-local");
         assert_eq!(local_distinct.parent_node_id, None);
         assert!(local_distinct.notify_parent_on_complete);
 
         // Whitespace-only `source_session_id` falls back to session's original parent & remote node.
-        let blank_src = resolve_turn_parent_target(&sess, &make_item(Some("   "), None))
-            .expect("fallback target");
+        let blank_src =
+            resolve_turn_parent_target(&sess, &make_prompt(Some("   "), None, Some(true), false))
+                .expect("fallback target");
         assert_eq!(blank_src.parent_session_id, "parent-1");
         assert_eq!(
             blank_src.parent_node_id.as_deref(),
@@ -618,12 +742,77 @@ mod tests {
         );
 
         // Matching original parent still inherits `sess.parent_node_id` when `source_node_id` omitted.
-        let same_parent = resolve_turn_parent_target(&sess, &make_item(Some("parent-1"), None))
-            .expect("same parent target");
+        let same_parent = resolve_turn_parent_target(
+            &sess,
+            &make_prompt(Some("parent-1"), None, Some(true), false),
+        )
+        .expect("same parent target");
         assert_eq!(same_parent.parent_session_id, "parent-1");
         assert_eq!(
             same_parent.parent_node_id.as_deref(),
             Some("node-desktop-remote")
         );
+    }
+
+    #[test]
+    fn install_turn_parent_target_handles_supersede_same_parent_merge_and_grandchild_wakeup() {
+        let now = "2026-12-26T02:00:00Z";
+        let a1: TranscriptEntry = serde_json::from_value(json!({
+            "type": "assistant_message",
+            "id": "a1",
+            "timestamp": now,
+            "text": "Turn 1 delegated result.",
+            "isStreaming": false
+        }))
+        .expect("a1");
+
+        // 1. Unrelated foreground turn supersedes a soft-yielded delegated turn and emits Turn 1 summary.
+        let mut sess = make_session_with_entries(None, vec![a1]);
+        sess.active_turn_parent_target = Some(ActiveChildParentTarget {
+            parent_node_id: Some("node-1".to_string()),
+            parent_session_id: "parent-a".to_string(),
+            notify_parent_on_complete: false,
+        });
+        let (eff, superseded) = install_turn_parent_target_with_limits(
+            &mut sess,
+            &make_prompt(None, None, None, false),
+            now,
+            500,
+            "node-1",
+        );
+        assert!(eff.is_none());
+        let ev = superseded.expect("superseded event");
+        assert_eq!(ev.parent_session_id, "parent-a");
+        assert_eq!(ev.status, ChildCompletionStatus::Completed);
+        assert_eq!(ev.summary, "Turn 1 delegated result.");
+
+        // 2. Same-parent follow-up merges opt-in flag (`false || true => true`) without double-emitting.
+        sess.active_turn_parent_target = Some(ActiveChildParentTarget {
+            parent_node_id: Some("node-1".to_string()),
+            parent_session_id: "parent-a".to_string(),
+            notify_parent_on_complete: false,
+        });
+        let (merged, superseded2) = install_turn_parent_target_with_limits(
+            &mut sess,
+            &make_prompt(Some("parent-a"), Some("node-1"), Some(true), false),
+            now,
+            500,
+            "node-1",
+        );
+        assert!(superseded2.is_none());
+        assert!(merged.expect("merged").notify_parent_on_complete);
+
+        // 3. Grandchild completion wakeup preserves middle-tier child's unsettled parent target.
+        let (preserved, superseded3) = install_turn_parent_target_with_limits(
+            &mut sess,
+            &make_prompt(Some("grandchild-1"), Some("node-2"), Some(false), true),
+            now,
+            500,
+            "node-1",
+        );
+        assert!(superseded3.is_none());
+        let preserved = preserved.expect("preserved target");
+        assert_eq!(preserved.parent_session_id, "parent-a");
+        assert!(preserved.notify_parent_on_complete);
     }
 }

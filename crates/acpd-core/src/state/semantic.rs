@@ -260,6 +260,7 @@ pub struct SemanticEventAggregator {
     background_tasks: BTreeMap<String, BackgroundTaskRecord>,
     background_tool_call_ids: BTreeSet<String>,
     orchestrated_task_ids: BTreeSet<String>,
+    cancelled_background_ids: BTreeSet<String>,
     spoke_after_detach: BTreeSet<String>,
     saw_assistant_output_in_step: bool,
     background_dirty: bool,
@@ -336,6 +337,7 @@ impl SemanticEventAggregator {
     /// without affecting active foreground blocking tool tracking (`TD-002a`).
     pub fn upsert_background_task(&mut self, task: BackgroundTaskRecord) -> bool {
         if task.status == BackgroundTaskStatus::Running {
+            self.cancelled_background_ids.remove(&task.id);
             self.orchestrated_task_ids.insert(task.id.clone());
         } else {
             self.orchestrated_task_ids.remove(&task.id);
@@ -378,6 +380,7 @@ impl SemanticEventAggregator {
             return None;
         }
         existing.status = BackgroundTaskStatus::Stopped;
+        self.cancelled_background_ids.insert(task_id.to_string());
         self.background_dirty = true;
         Some(existing.clone())
     }
@@ -747,6 +750,9 @@ impl SemanticEventAggregator {
                 self.background_tool_call_ids.insert(item.id.clone());
                 detached_foreground = true;
             }
+            if self.cancelled_background_ids.contains(&item.id) {
+                continue;
+            }
 
             let kind = map_v2_background_kind(&item.kind);
             let title = item
@@ -796,6 +802,10 @@ impl SemanticEventAggregator {
             }
         }
 
+        // Prune tombstones once the upstream agent stops reporting the cancelled task ID.
+        self.cancelled_background_ids
+            .retain(|id| live_ids.contains(id));
+
         if detached_foreground && self.active_foreground.is_empty() {
             events.push(self.emit_tool_boundary());
         }
@@ -817,6 +827,9 @@ impl SemanticEventAggregator {
         }
         let id = format!("subagent:{subagent_id}");
         if is_active {
+            if self.cancelled_background_ids.contains(&id) {
+                return events;
+            }
             let task = BackgroundTaskRecord {
                 id: id.clone(),
                 tool_call_id: None,
@@ -835,22 +848,24 @@ impl SemanticEventAggregator {
                 self.background_dirty = true;
                 events.push(SemanticEvent::BackgroundTaskDetached { task });
             }
-        } else if let Some(existing) = self.background_tasks.get_mut(&id) {
-            let next_status = if status
-                .map(|s| s.to_ascii_lowercase())
-                .is_some_and(|s| s.contains("fail") || s.contains("error") || s.contains("cancel"))
-            {
-                BackgroundTaskStatus::Failed
-            } else {
-                BackgroundTaskStatus::Completed
-            };
-            if existing.status != next_status {
-                existing.status = next_status;
-                self.background_dirty = true;
-                events.push(SemanticEvent::BackgroundTaskSettled {
-                    task_id: id,
-                    status: next_status,
-                });
+        } else {
+            self.cancelled_background_ids.remove(&id);
+            if let Some(existing) = self.background_tasks.get_mut(&id) {
+                let next_status = if status.map(|s| s.to_ascii_lowercase()).is_some_and(|s| {
+                    s.contains("fail") || s.contains("error") || s.contains("cancel")
+                }) {
+                    BackgroundTaskStatus::Failed
+                } else {
+                    BackgroundTaskStatus::Completed
+                };
+                if existing.status != next_status {
+                    existing.status = next_status;
+                    self.background_dirty = true;
+                    events.push(SemanticEvent::BackgroundTaskSettled {
+                        task_id: id,
+                        status: next_status,
+                    });
+                }
             }
         }
         events
@@ -896,6 +911,7 @@ impl SemanticEventAggregator {
     pub fn on_agent_disconnected(&mut self) -> Vec<SemanticEvent> {
         let mut events = self.on_turn_settled(StopReason::Cancelled);
         self.spoke_after_detach.clear();
+        self.cancelled_background_ids.clear();
         for (id, task) in &mut self.background_tasks {
             if task.status == BackgroundTaskStatus::Running
                 && !self.orchestrated_task_ids.contains(id)
@@ -1260,6 +1276,47 @@ mod tests {
         // Cancelling an already-stopped task is a safe no-op returning None.
         assert!(agg.cancel_background_task("bg_a").is_none());
         assert!(!agg.take_background_dirty());
+
+        // Stale ACP v2 StateUpdate / SubagentActivity frames must NOT resurrect a cancelled task (R2).
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::StateUpdate {
+                state: Some("idle".into()),
+                background: Some(vec![AcpBackgroundWorkItem {
+                    kind: "timer".into(),
+                    id: "bg_a".into(),
+                    tool_call_id: Some("bg_a".into()),
+                    title: Some("timer A".into()),
+                }]),
+            },
+            now,
+        );
+        assert_eq!(agg.active_background_count(), 1);
+        assert_eq!(agg.background_tasks_snapshot()[0].id, "bg_b");
+
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::SubagentActivity {
+                subagent_id: "sub_1".into(),
+                description: Some("worker".into()),
+                is_active: true,
+                status: None,
+                tokens_used: None,
+            },
+            now,
+        );
+        assert!(agg.cancel_background_task("subagent:sub_1").is_some());
+        let _ = agg.take_background_dirty();
+        let resurr = agg.observe_update(
+            &ParsedSessionUpdate::SubagentActivity {
+                subagent_id: "sub_1".into(),
+                description: Some("worker".into()),
+                is_active: true,
+                status: None,
+                tokens_used: None,
+            },
+            now,
+        );
+        assert!(resurr.is_empty());
+        assert_eq!(agg.active_background_count(), 1);
     }
 
     #[test]
@@ -1277,18 +1334,74 @@ mod tests {
             detail: None,
         }));
         let _ = agg.take_background_dirty();
+        assert_eq!(agg.active_background_count(), 1);
+        assert_eq!(agg.active_agent_background_count(), 0);
 
-        // ACP v2 `state_update.background = []` must NOT settle orchestrated child sessions.
-        let evs = agg.observe_update(
-            &ParsedSessionUpdate::StateUpdate {
-                state: Some("idle".into()),
-                background: Some(vec![]),
+        // Orchestrated child sessions must NOT trigger parent soft-yield across UsageUpdate,
+        // StateUpdate(idle), or TurnCompleted, nor be settled by ACP `state_update.background = []`.
+        agg.on_turn_started();
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Parent reply".into(),
+                message_id: None,
+                phase: None,
             },
             now,
         );
-        assert!(!evs
-            .iter()
-            .any(|e| matches!(e, SemanticEvent::BackgroundTaskSettled { .. })));
+        for update in [
+            ParsedSessionUpdate::UsageUpdate {
+                used: 100,
+                size: 1000,
+                cost_amount: None,
+                cost_currency: None,
+                effective_limit: None,
+                turn_usage: Some(crate::acp::TokenUsage {
+                    input_tokens: Some(50),
+                    output_tokens: Some(50),
+                    ..crate::acp::TokenUsage::default()
+                }),
+            },
+            ParsedSessionUpdate::StateUpdate {
+                state: Some("idle".into()),
+                background: Some(vec![]),
+            },
+            ParsedSessionUpdate::TurnCompleted {
+                stop_reason: StopReason::EndTurn,
+                elapsed_ms: None,
+                prompt_id: None,
+                usage: None,
+            },
+        ] {
+            let evs = agg.observe_update(&update, now);
+            assert!(!evs.iter().any(|e| matches!(
+                e,
+                SemanticEvent::BackgroundWaitCandidate { .. }
+                    | SemanticEvent::BackgroundTaskSettled { .. }
+            )));
+        }
+
+        // Disconnecting the parent's own agent fails in-agent detached tools ONLY, keeping orchestrated child Running.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "in-agent-sched-1".into(),
+                title: "schedule timer".into(),
+                kind: Some("other".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: Some(serde_json::json!({ "tool": "schedule", "cron": "*/5 * * * *" })),
+                raw_output: None,
+                is_background_meta: false,
+            },
+            now,
+        );
+        assert_eq!(agg.active_agent_background_count(), 1);
+        let disc = agg.on_agent_disconnected();
+        assert!(disc.iter().any(|e| matches!(
+            e,
+            SemanticEvent::BackgroundTaskSettled { task_id, status: BackgroundTaskStatus::Failed }
+            if task_id == "in-agent-sched-1"
+        )));
         assert_eq!(agg.active_background_count(), 1);
         assert_eq!(agg.background_tasks_snapshot()[0].id, "sess-child-1");
     }

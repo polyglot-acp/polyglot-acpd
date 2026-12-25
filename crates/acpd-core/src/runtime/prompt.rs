@@ -12,11 +12,10 @@ use crate::client::SteerOutcome;
 use crate::config::HostPolicy;
 use crate::error::AcpdError;
 use crate::hub::{
-    AgentActivityState, BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus,
-    ChildCompletedEvent, ChildCompletionStatus, ComposerAttachmentKind, Envelope,
-    PromptAttachmentInput, PromptCancelRequest, PromptDispatchMode, PromptQueueControlRequest,
-    PromptSendRequest, ProviderAffinityRecord, SendToSessionRequest, SessionStatus, SteerPhase,
-    TranscriptDeltaOp, TranscriptEntry,
+    AgentActivityState, ChildCompletedEvent, ChildCompletionStatus, ComposerAttachmentKind,
+    Envelope, PromptAttachmentInput, PromptCancelRequest, PromptDispatchMode,
+    PromptQueueControlRequest, PromptSendRequest, ProviderAffinityRecord, SendToSessionRequest,
+    SessionStatus, SteerPhase, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
@@ -198,7 +197,8 @@ impl AcpdEngine {
                     }
                     let action = {
                         let mut map = self.inner.sessions.lock().await;
-                        match map.get_mut(&req.session_id) {
+                        let mut reserved_fx = None;
+                        let action = match map.get_mut(&req.session_id) {
                             None => CompactSteerAction::NotFound,
                             Some(sess) if sess.compacting => {
                                 let compact_tx = sess.active_compaction_cancel.take();
@@ -213,7 +213,10 @@ impl AcpdEngine {
                                     sess.compacting = false;
                                     sess.compaction_started = false;
                                     sess.active_compaction_gen = None;
-                                    if let Some(reserved_gen) = try_reserve_turn_status(sess) {
+                                    if let Some((reserved_gen, fx)) =
+                                        self.reserve_turn_on_session(sess, &item)
+                                    {
+                                        reserved_fx = Some(fx);
                                         CompactSteerAction::DispatchNow(reserved_gen)
                                     } else {
                                         sess.queued_prompts.push_back(item.clone());
@@ -246,7 +249,10 @@ impl AcpdEngine {
                                 }
                             }
                             Some(sess) => {
-                                if let Some(reserved_gen) = try_reserve_turn_status(sess) {
+                                if let Some((reserved_gen, fx)) =
+                                    self.reserve_turn_on_session(sess, &item)
+                                {
+                                    reserved_fx = Some(fx);
                                     CompactSteerAction::DispatchNow(reserved_gen)
                                 } else {
                                     sess.queued_prompts.push_back(item.clone());
@@ -257,7 +263,11 @@ impl AcpdEngine {
                                     CompactSteerAction::Queued
                                 }
                             }
+                        };
+                        if let Some(fx) = reserved_fx {
+                            self.apply_reserved_turn_effects_locked(&mut map, &req.session_id, fx);
                         }
+                        action
                     };
                     match action {
                         CompactSteerAction::NotFound => {
@@ -338,20 +348,19 @@ impl AcpdEngine {
                 }
                 let reserved_gen = {
                     let mut map = self.inner.sessions.lock().await;
-                    match map.get_mut(&req.session_id) {
-                        Some(sess) => {
-                            if let Some(gen) = try_reserve_turn_status(sess) {
-                                Some(gen)
-                            } else {
-                                sess.queued_prompts.push_back(item.clone());
-                                sess.state.header.queued_prompt_count =
-                                    sess.queued_prompts.len() as u32;
-                                let qop = sess.queue_replace_op();
-                                self.push_ops_and_maybe_flush(sess, vec![qop]);
-                                None
-                            }
+                    if let Some(gen) =
+                        self.reserve_turn_for_item_locked(&mut map, &req.session_id, &item)
+                    {
+                        Some(gen)
+                    } else {
+                        if let Some(sess) = map.get_mut(&req.session_id) {
+                            sess.queued_prompts.push_back(item.clone());
+                            sess.state.header.queued_prompt_count =
+                                sess.queued_prompts.len() as u32;
+                            let qop = sess.queue_replace_op();
+                            self.push_ops_and_maybe_flush(sess, vec![qop]);
                         }
-                        None => None,
+                        None
                     }
                 };
                 let mut extra = BTreeMap::new();
@@ -508,8 +517,11 @@ impl AcpdEngine {
                                     // or buffer in Tier-2 if another turn is somehow still active.
                                     let reserved_gen = {
                                         let mut map = self.inner.sessions.lock().await;
-                                        map.get_mut(&req.session_id)
-                                            .and_then(try_reserve_turn_status)
+                                        self.reserve_turn_for_item_locked(
+                                            &mut map,
+                                            &req.session_id,
+                                            &item,
+                                        )
                                     };
                                     if let Some(gen) = reserved_gen {
                                         let mut extra = BTreeMap::new();
@@ -566,7 +578,8 @@ impl AcpdEngine {
                     }
                     let tier2_action = {
                         let mut map = self.inner.sessions.lock().await;
-                        match map.get_mut(&req.session_id) {
+                        let mut reserved_fx = None;
+                        let action = match map.get_mut(&req.session_id) {
                             None => Tier2SteerAction::NotFound,
                             Some(sess) if sess.compacting => {
                                 // Compaction started while `before_prompt` hook or Tier-1 steer
@@ -583,7 +596,10 @@ impl AcpdEngine {
                                         sess.compaction_started = false;
                                         sess.active_compaction_gen = None;
                                         if has_prompt_content {
-                                            if let Some(gen) = try_reserve_turn_status(sess) {
+                                            if let Some((gen, fx)) =
+                                                self.reserve_turn_on_session(sess, &item)
+                                            {
+                                                reserved_fx = Some(fx);
                                                 Tier2SteerAction::DispatchNow(gen)
                                             } else {
                                                 sess.queued_prompts.push_back(item.clone());
@@ -645,9 +661,12 @@ impl AcpdEngine {
                                     // acquired the lock: avoid flipping `steer_phase` on Idle.
                                     Tier2SteerAction::IgnoredEmpty
                                 } else if has_prompt_content {
-                                    if let Some(gen) = try_reserve_turn_status(sess) {
+                                    if let Some((gen, fx)) =
+                                        self.reserve_turn_on_session(sess, &item)
+                                    {
                                         // Turn settled while attachments or Tier-1 steer ran: dispatch
                                         // immediately instead of stranding in `steer_buffer`.
+                                        reserved_fx = Some(fx);
                                         Tier2SteerAction::DispatchNow(gen)
                                     } else {
                                         let escalate = req.force_interrupt
@@ -749,7 +768,11 @@ impl AcpdEngine {
                                     }
                                 }
                             }
+                        };
+                        if let Some(fx) = reserved_fx {
+                            self.apply_reserved_turn_effects_locked(&mut map, &req.session_id, fx);
                         }
+                        action
                     };
 
                     let (
@@ -907,20 +930,19 @@ impl AcpdEngine {
                     }
                     let reserved_gen = {
                         let mut map = self.inner.sessions.lock().await;
-                        match map.get_mut(&req.session_id) {
-                            Some(sess) => {
-                                if let Some(gen) = try_reserve_turn_status(sess) {
-                                    Some(gen)
-                                } else {
-                                    sess.queued_prompts.push_back(item.clone());
-                                    sess.state.header.queued_prompt_count =
-                                        sess.queued_prompts.len() as u32;
-                                    let qop = sess.queue_replace_op();
-                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
-                                    None
-                                }
+                        if let Some(gen) =
+                            self.reserve_turn_for_item_locked(&mut map, &req.session_id, &item)
+                        {
+                            Some(gen)
+                        } else {
+                            if let Some(sess) = map.get_mut(&req.session_id) {
+                                sess.queued_prompts.push_back(item.clone());
+                                sess.state.header.queued_prompt_count =
+                                    sess.queued_prompts.len() as u32;
+                                let qop = sess.queue_replace_op();
+                                self.push_ops_and_maybe_flush(sess, vec![qop]);
                             }
-                            None => None,
+                            None
                         }
                     };
                     let mut extra = BTreeMap::new();
@@ -956,17 +978,18 @@ impl AcpdEngine {
         // awaits a Host RPC are FIFO-queued instead of racing into parallel turns.
         let reserved_gen = {
             let mut map = self.inner.sessions.lock().await;
-            let Some(sess) = map.get_mut(&req.session_id) else {
+            if !map.contains_key(&req.session_id) {
                 self.emit_error(
                     corr_id,
                     "session_not_found",
                     format!("session \"{}\" not found", req.session_id),
                 );
                 return;
-            };
-            if let Some(gen) = try_reserve_turn_status(sess) {
+            }
+            if let Some(gen) = self.reserve_turn_for_item_locked(&mut map, &req.session_id, &item) {
                 Some(gen)
             } else {
+                let sess = map.get_mut(&req.session_id).expect("checked above");
                 sess.queued_prompts.push_back(item.clone());
                 sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
                 let qop = sess.queue_replace_op();
@@ -1322,20 +1345,20 @@ impl AcpdEngine {
                     usage: sess.state.usage.clone(),
                 });
             }
-            let steered_next = if dispatch_steered && !sess.steer_buffer.is_empty() {
+            let (steered_next, steered_fx) = if dispatch_steered && !sess.steer_buffer.is_empty() {
                 let steered = sess.steer_buffer.pop_front();
                 sess.steer_phase = SteerPhase::Idle;
                 ops.push(sess.steer_state_update_op());
                 match steered {
-                    Some(s) => match try_reserve_turn_status(sess) {
-                        Some(gen) => Some((s, gen)),
+                    Some(s) => match self.reserve_turn_on_session(sess, &s) {
+                        Some((gen, fx)) => (Some((s, gen)), Some(fx)),
                         None => {
                             sess.steer_buffer.push_front(s);
                             ops.push(sess.steer_state_update_op());
-                            None
+                            (None, None)
                         }
                     },
-                    None => None,
+                    None => (None, None),
                 }
             } else {
                 if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
@@ -1348,12 +1371,16 @@ impl AcpdEngine {
                     sess.queue_pause_reason = Some("cancelled".to_string());
                     ops.push(sess.queue_replace_op());
                 }
-                None
+                (None, None)
             };
-            self.push_ops_and_maybe_flush(sess, ops);
-            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
-                sess.delta_ring.push(batch.clone());
-                self.emit_delta(batch);
+            self.emit_ops_immediately(session_id, sess, ops);
+            // Settle prior turn's child_completed BEFORE registering any steered next turn
+            // so local parent `backgroundTasks` transitions strictly in causal order.
+            if let Some(ev) = child_completed {
+                self.emit_and_deliver_child_completed_locked(&mut map, ev);
+            }
+            if let Some(fx) = steered_fx {
+                self.apply_reserved_turn_effects_locked(&mut map, session_id, fx);
             }
             // Drain approvals atomically under the canonical `sessions -> approvals` lock order
             // so a follow-up turn starting immediately after settlement never has its approval
@@ -1361,7 +1388,7 @@ impl AcpdEngine {
             let drained_approvals = self
                 .drain_pending_approvals_under_sessions_lock(session_id)
                 .await;
-            (live, steered_next, drained_approvals, child_completed)
+            (live, steered_next, drained_approvals)
         };
         if !settled.2.is_empty() {
             self.finish_cancelled_approvals(settled.2).await;
@@ -1369,9 +1396,6 @@ impl AcpdEngine {
         self.cancel_pending_hooks_for_session(session_id).await;
         if let Some(live) = settled.0 {
             close_live_handle(live).await;
-        }
-        if let Some(ev) = settled.3 {
-            self.emit_and_deliver_child_completed(ev).await;
         }
         if let Some((steered, reserved_gen)) = settled.1 {
             let engine = self.clone();
@@ -1390,6 +1414,7 @@ impl AcpdEngine {
         let mut drain_now: Option<(QueuedPrompt, u64)> = None;
         {
             let mut map = self.inner.sessions.lock().await;
+            let mut resume_fx = None;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
                     corr_id,
@@ -1454,11 +1479,13 @@ impl AcpdEngine {
                 "resume" => {
                     sess.is_queue_paused = false;
                     sess.queue_pause_reason = None;
-                    if !sess.queued_prompts.is_empty() {
-                        if let Some(reserved_gen) = try_reserve_turn_status(sess) {
-                            if let Some(item) = sess.queued_prompts.pop_front() {
-                                drain_now = Some((item, reserved_gen));
-                            }
+                    if let Some(front_item) = sess.queued_prompts.front().cloned() {
+                        if let Some((reserved_gen, fx)) =
+                            self.reserve_turn_on_session(sess, &front_item)
+                        {
+                            let item = sess.queued_prompts.pop_front().expect("checked front");
+                            drain_now = Some((item, reserved_gen));
+                            resume_fx = Some(fx);
                         }
                     }
                 }
@@ -1474,6 +1501,9 @@ impl AcpdEngine {
             sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
             let qop = sess.queue_replace_op();
             self.push_ops_and_maybe_flush(sess, vec![qop]);
+            if let Some(fx) = resume_fx {
+                self.apply_reserved_turn_effects_locked(&mut map, &req.session_id, fx);
+            }
         }
 
         self.emit_ack(corr_id, Some("queue_updated".to_string()), None);
@@ -1666,21 +1696,21 @@ impl AcpdEngine {
         }
         let dispatch_action = {
             let mut map = self.inner.sessions.lock().await;
-            match map.get_mut(&target_session_id) {
-                None => SendToSessionAction::NotFound,
-                Some(sess) => {
-                    if let Some(gen) = try_reserve_turn_status(sess) {
-                        SendToSessionAction::DispatchNow(gen)
-                    } else if wait_for_turn {
-                        SendToSessionAction::Busy
-                    } else {
-                        sess.queued_prompts.push_back(item.clone());
-                        sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
-                        let qop = sess.queue_replace_op();
-                        self.push_ops_and_maybe_flush(sess, vec![qop]);
-                        SendToSessionAction::Queued
-                    }
-                }
+            if !map.contains_key(&target_session_id) {
+                SendToSessionAction::NotFound
+            } else if let Some(gen) =
+                self.reserve_turn_for_item_locked(&mut map, &target_session_id, &item)
+            {
+                SendToSessionAction::DispatchNow(gen)
+            } else if wait_for_turn {
+                SendToSessionAction::Busy
+            } else {
+                let sess = map.get_mut(&target_session_id).expect("checked above");
+                sess.queued_prompts.push_back(item.clone());
+                sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;
+                let qop = sess.queue_replace_op();
+                self.push_ops_and_maybe_flush(sess, vec![qop]);
+                SendToSessionAction::Queued
             }
         };
         let reserved_gen = match dispatch_action {
@@ -1763,70 +1793,19 @@ impl AcpdEngine {
                     CancelBeforeStart,
                     Superseded,
                 }
-                let (pre_hook_check, superseded_child_ev) = {
-                    let mut map = self.inner.sessions.lock().await;
-                    let (check, register_local_parent, superseded_ev) =
-                        match map.get_mut(&session_id) {
-                            Some(sess) if sess.active_turn_gen == reserved_gen => {
-                                let now = now_rfc3339();
-                                let (target, superseded_ev) =
-                                    self.install_turn_parent_target(sess, &item, &now);
-                                if sess.cancel_before_turn_start {
-                                    (PreHookCheck::CancelBeforeStart, None, superseded_ev)
-                                } else {
-                                    let local_parent = target.and_then(|t| {
-                                        let is_local_parent =
-                                            self.is_local_parent_node(t.parent_node_id.as_deref());
-                                        if is_local_parent && t.parent_session_id != session_id {
-                                            Some((
-                                                t.parent_session_id,
-                                                sess.state.header.title.clone(),
-                                                now,
-                                            ))
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                    (PreHookCheck::Proceed, local_parent, superseded_ev)
-                                }
-                            }
-                            _ => (PreHookCheck::Superseded, None, None),
-                        };
-                    if let Some((parent_sid, child_title, started_at)) = register_local_parent {
-                        if let Some(parent) = map.get_mut(&parent_sid) {
-                            let title = if child_title.trim().is_empty() {
-                                format!("Child session {session_id}")
+                let pre_hook_check = {
+                    let map = self.inner.sessions.lock().await;
+                    match map.get(&session_id) {
+                        Some(sess) if sess.active_turn_gen == reserved_gen => {
+                            if sess.cancel_before_turn_start {
+                                PreHookCheck::CancelBeforeStart
                             } else {
-                                child_title
-                            };
-                            parent
-                                .semantic
-                                .upsert_background_task(BackgroundTaskRecord {
-                                    id: session_id.clone(),
-                                    tool_call_id: None,
-                                    title,
-                                    kind: BackgroundTaskKind::Subagent,
-                                    status: BackgroundTaskStatus::Running,
-                                    started_at: Some(started_at),
-                                    detail: None,
-                                });
-                            if parent.semantic.take_background_dirty() {
-                                let op = parent.background_tasks_replace_op();
-                                self.push_ops_and_maybe_flush(parent, vec![op]);
-                                if let Some(batch) =
-                                    parent.coalescer.flush(&parent_sid, parent.state.next_seq())
-                                {
-                                    parent.delta_ring.push(batch.clone());
-                                    self.emit_delta(batch);
-                                }
+                                PreHookCheck::Proceed
                             }
                         }
+                        _ => PreHookCheck::Superseded,
                     }
-                    (check, superseded_ev)
                 };
-                if let Some(child_ev) = superseded_child_ev {
-                    self.emit_and_deliver_child_completed(child_ev).await;
-                }
                 if matches!(pre_hook_check, PreHookCheck::Superseded) {
                     return;
                 }
@@ -1850,12 +1829,7 @@ impl AcpdEngine {
                             item.before_prompt_evaluated = true;
                         }
                         BeforePromptHookOutcome::Reject { reason } => {
-                            let (
-                                steered_next,
-                                scheduled_compaction,
-                                drained_approvals,
-                                child_completed,
-                            ) = {
+                            let (steered_next, scheduled_compaction, drained_approvals) = {
                                 let mut map = self.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
                                     if sess.active_turn_gen != reserved_gen {
@@ -1913,25 +1887,29 @@ impl AcpdEngine {
                                             None
                                         }
                                     });
-                                    let steered = match popped {
-                                        Some(item_s) => match try_reserve_turn_status(sess) {
-                                            Some(next_gen) => Some((item_s, next_gen)),
-                                            None => {
-                                                sess.steer_buffer.push_front(item_s);
-                                                ops.push(sess.steer_state_update_op());
-                                                if scheduled_compaction.is_none() {
-                                                    sess.active_turn_gen =
-                                                        sess.active_turn_gen.wrapping_add(1);
+                                    let (steered, steered_fx) = match popped {
+                                        Some(item_s) => {
+                                            match self.reserve_turn_on_session(sess, &item_s) {
+                                                Some((next_gen, fx)) => {
+                                                    (Some((item_s, next_gen)), Some(fx))
                                                 }
-                                                None
+                                                None => {
+                                                    sess.steer_buffer.push_front(item_s);
+                                                    ops.push(sess.steer_state_update_op());
+                                                    if scheduled_compaction.is_none() {
+                                                        sess.active_turn_gen =
+                                                            sess.active_turn_gen.wrapping_add(1);
+                                                    }
+                                                    (None, None)
+                                                }
                                             }
-                                        },
+                                        }
                                         None => {
                                             if scheduled_compaction.is_none() {
                                                 sess.active_turn_gen =
                                                     sess.active_turn_gen.wrapping_add(1);
                                             }
-                                            None
+                                            (None, None)
                                         }
                                     };
                                     if steered.is_none()
@@ -1943,27 +1921,28 @@ impl AcpdEngine {
                                         sess.queue_pause_reason = Some("error".to_string());
                                         ops.push(sess.queue_replace_op());
                                     }
-                                    self.push_ops_and_maybe_flush(sess, ops);
-                                    if let Some(batch) =
-                                        sess.coalescer.flush(&session_id, sess.state.next_seq())
-                                    {
-                                        sess.delta_ring.push(batch.clone());
-                                        self.emit_delta(batch);
+                                    self.emit_ops_immediately(&session_id, sess, ops);
+                                    if let Some(ev) = child_completed {
+                                        self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                                    }
+                                    if let Some(fx) = steered_fx {
+                                        self.apply_reserved_turn_effects_locked(
+                                            &mut map,
+                                            &session_id,
+                                            fx,
+                                        );
                                     }
                                     let drained = self
                                         .drain_pending_approvals_under_sessions_lock(&session_id)
                                         .await;
-                                    (steered, scheduled_compaction, drained, child_completed)
+                                    (steered, scheduled_compaction, drained)
                                 } else {
-                                    (None, None, Vec::new(), None)
+                                    (None, None, Vec::new())
                                 }
                             };
                             turn_guard.disarm();
                             if !drained_approvals.is_empty() {
                                 self.finish_cancelled_approvals(drained_approvals).await;
-                            }
-                            if let Some(ev) = child_completed {
-                                self.emit_and_deliver_child_completed(ev).await;
                             }
                             let mut next_after = steered_next;
                             if let Some((pc, reservation)) = scheduled_compaction {
@@ -2025,23 +2004,23 @@ impl AcpdEngine {
                             meta: None,
                         };
                         let mut ops = sess.state.apply_turn_result(&cancel_res, &now, None);
-                        let steered = if !sess.steer_buffer.is_empty() {
+                        let (steered, steered_fx) = if !sess.steer_buffer.is_empty() {
                             let s = sess.steer_buffer.pop_front();
                             sess.steer_phase = SteerPhase::Idle;
                             ops.push(sess.steer_state_update_op());
                             match s {
-                                Some(item_s) => match try_reserve_turn_status(sess) {
-                                    Some(next_gen) => Some((item_s, next_gen)),
+                                Some(item_s) => match self.reserve_turn_on_session(sess, &item_s) {
+                                    Some((next_gen, fx)) => (Some((item_s, next_gen)), Some(fx)),
                                     None => {
                                         sess.steer_buffer.push_front(item_s);
                                         ops.push(sess.steer_state_update_op());
                                         sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
-                                        None
+                                        (None, None)
                                     }
                                 },
                                 None => {
                                     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
-                                    None
+                                    (None, None)
                                 }
                             }
                         } else {
@@ -2050,14 +2029,14 @@ impl AcpdEngine {
                                 ops.push(sess.steer_state_update_op());
                             }
                             sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
-                            None
+                            (None, None)
                         };
-                        self.push_ops_and_maybe_flush(sess, ops);
-                        if let Some(batch) =
-                            sess.coalescer.flush(&session_id, sess.state.next_seq())
-                        {
-                            sess.delta_ring.push(batch.clone());
-                            self.emit_delta(batch);
+                        self.emit_ops_immediately(&session_id, sess, ops);
+                        if let Some(ev) = child_completed {
+                            self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                        }
+                        if let Some(fx) = steered_fx {
+                            self.apply_reserved_turn_effects_locked(&mut map, &session_id, fx);
                         }
                         let drained = self
                             .drain_pending_approvals_under_sessions_lock(&session_id)
@@ -2066,9 +2045,6 @@ impl AcpdEngine {
                         turn_guard.disarm();
                         if !drained.is_empty() {
                             self.finish_cancelled_approvals(drained).await;
-                        }
-                        if let Some(ev) = child_completed {
-                            self.emit_and_deliver_child_completed(ev).await;
                         }
                         if let Some(next_steered) = steered {
                             next_item = Some(next_steered);
@@ -2773,7 +2749,6 @@ impl AcpdEngine {
                                             next_after_wakeup,
                                             scheduled_compaction,
                                             drained_approvals,
-                                            child_completed,
                                         ) = {
                                             let mut map = engine_bg.inner.sessions.lock().await;
                                             let Some(sess) = map.get_mut(&sid_bg) else {
@@ -2855,10 +2830,14 @@ impl AcpdEngine {
                                             } else {
                                                 None
                                             };
-                                            let popped_reserved =
+                                            let (popped_reserved, popped_fx) =
                                                 if let Some(item_p) = popped.take() {
-                                                    match try_reserve_turn_status(sess) {
-                                                        Some(next_gen) => Some((item_p, next_gen)),
+                                                    match engine_bg
+                                                        .reserve_turn_on_session(sess, &item_p)
+                                                    {
+                                                        Some((next_gen, fx)) => {
+                                                            (Some((item_p, next_gen)), Some(fx))
+                                                        }
                                                         None => {
                                                             sess.steer_buffer.push_front(item_p);
                                                             ops.push(sess.steer_state_update_op());
@@ -2867,7 +2846,7 @@ impl AcpdEngine {
                                                                     .active_turn_gen
                                                                     .wrapping_add(1);
                                                             }
-                                                            None
+                                                            (None, None)
                                                         }
                                                     }
                                                 } else {
@@ -2875,27 +2854,25 @@ impl AcpdEngine {
                                                         sess.active_turn_gen =
                                                             sess.active_turn_gen.wrapping_add(1);
                                                     }
-                                                    None
+                                                    (None, None)
                                                 };
-                                            engine_bg.push_ops_and_maybe_flush(sess, ops);
-                                            if let Some(batch) =
-                                                sess.coalescer.flush(&sid_bg, sess.state.next_seq())
-                                            {
-                                                sess.delta_ring.push(batch.clone());
-                                                engine_bg.emit_delta(batch);
+                                            engine_bg.emit_ops_immediately(&sid_bg, sess, ops);
+                                            if let Some(ev) = child_completed {
+                                                engine_bg.emit_and_deliver_child_completed_locked(
+                                                    &mut map, ev,
+                                                );
+                                            }
+                                            if let Some(fx) = popped_fx {
+                                                engine_bg.apply_reserved_turn_effects_locked(
+                                                    &mut map, &sid_bg, fx,
+                                                );
                                             }
                                             let drained = engine_bg
                                                 .drain_pending_approvals_under_sessions_lock(
                                                     &sid_bg,
                                                 )
                                                 .await;
-                                            (
-                                                live,
-                                                popped_reserved,
-                                                scheduled_compaction,
-                                                drained,
-                                                child_completed,
-                                            )
+                                            (live, popped_reserved, scheduled_compaction, drained)
                                         };
                                         if !drained_approvals.is_empty() {
                                             engine_bg
@@ -2904,9 +2881,6 @@ impl AcpdEngine {
                                         }
                                         if let Some(live) = live_to_kill {
                                             close_live_handle(live).await;
-                                        }
-                                        if let Some(ev) = child_completed {
-                                            engine_bg.emit_and_deliver_child_completed(ev).await;
                                         }
                                         let mut next_after = next_after_wakeup;
                                         if let Some((pc, reservation)) = scheduled_compaction {
@@ -3083,14 +3057,7 @@ impl AcpdEngine {
 
         // 3. Apply turn settlement state transitions atomically under the session lock.
         let settle_now = Instant::now();
-        let (
-            queued_next,
-            deferred_flush,
-            deferred_client,
-            scheduled_compaction,
-            late_approvals,
-            child_completed,
-        ) = {
+        let (queued_next, deferred_flush, deferred_client, scheduled_compaction, late_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map.get_mut(session_id)?;
             if sess.active_turn_gen != my_gen {
@@ -3342,9 +3309,9 @@ impl AcpdEngine {
                     })
             };
 
-            let popped_reserved = if let Some(item_p) = popped.take() {
-                match try_reserve_turn_status(sess) {
-                    Some(next_gen) => Some((item_p, next_gen)),
+            let (popped_reserved, popped_fx) = if let Some(item_p) = popped.take() {
+                match self.reserve_turn_on_session(sess, &item_p) {
+                    Some((next_gen, fx)) => (Some((item_p, next_gen)), Some(fx)),
                     None => {
                         if popped_from_queue {
                             sess.queued_prompts.push_front(item_p);
@@ -3361,7 +3328,7 @@ impl AcpdEngine {
                         {
                             sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
                         }
-                        None
+                        (None, None)
                     }
                 }
             } else {
@@ -3374,13 +3341,15 @@ impl AcpdEngine {
                     // still owns `my_gen` until wakeup completes or is cancelled.
                     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
                 }
-                None
+                (None, None)
             };
 
-            self.push_ops_and_maybe_flush(sess, ops);
-            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
-                sess.delta_ring.push(batch.clone());
-                self.emit_delta(batch);
+            self.emit_ops_immediately(session_id, sess, ops);
+            if let Some(ev) = child_completed {
+                self.emit_and_deliver_child_completed_locked(&mut map, ev);
+            }
+            if let Some(fx) = popped_fx {
+                self.apply_reserved_turn_effects_locked(&mut map, session_id, fx);
             }
             let late_drained = self
                 .drain_pending_approvals_under_sessions_lock(session_id)
@@ -3391,14 +3360,10 @@ impl AcpdEngine {
                 deferred_target,
                 scheduled_compaction,
                 late_drained,
-                child_completed,
             )
         };
         if !late_approvals.is_empty() {
             self.finish_cancelled_approvals(late_approvals).await;
-        }
-        if let Some(ev) = child_completed {
-            self.emit_and_deliver_child_completed(ev).await;
         }
 
         // 4. Apply deferred config updates and execute scheduled compaction + auto-continue
@@ -3422,20 +3387,23 @@ impl AcpdEngine {
                 Ok(true)
             );
             if pc.auto_continue && compact_completed {
+                let auto_item = QueuedPrompt::auto_continue_after_compaction();
                 let continue_gen = {
                     let mut map = self.inner.sessions.lock().await;
-                    if let Some(sess) = map.get_mut(session_id) {
-                        if sess.steer_buffer.is_empty()
+                    let can_continue = map.get(session_id).is_some_and(|sess| {
+                        sess.steer_buffer.is_empty()
                             && !sess.compacting
                             && sess.state.header.status == SessionStatus::Idle
+                    });
+                    if can_continue {
+                        if let Some(next_gen) =
+                            self.reserve_turn_for_item_locked(&mut map, session_id, &auto_item)
                         {
-                            if let Some(next_gen) = try_reserve_turn_status(sess) {
+                            if let Some(sess) = map.get_mut(session_id) {
                                 sess.mid_turn_auto_compact_streak =
                                     sess.mid_turn_auto_compact_streak.saturating_add(1);
-                                Some(next_gen)
-                            } else {
-                                None
                             }
+                            Some(next_gen)
                         } else {
                             None
                         }
@@ -3444,7 +3412,7 @@ impl AcpdEngine {
                     }
                 };
                 if let Some(next_gen) = continue_gen {
-                    next_after = Some((QueuedPrompt::auto_continue_after_compaction(), next_gen));
+                    next_after = Some((auto_item, next_gen));
                 }
             }
             if next_after.is_none() {
@@ -3698,9 +3666,9 @@ impl AcpdEngine {
                 None
             }
         };
-        let reserved = match popped {
-            Some(item) => match try_reserve_turn_status(sess) {
-                Some(gen) => Some((item, gen)),
+        let (reserved, reserved_fx) = match popped {
+            Some(item) => match self.reserve_turn_on_session(sess, &item) {
+                Some((gen, fx)) => (Some((item, gen)), Some(fx)),
                 None => {
                     if popped_from_queue {
                         sess.queued_prompts.push_front(item);
@@ -3710,17 +3678,14 @@ impl AcpdEngine {
                         sess.steer_buffer.push_front(item);
                         ops.push(sess.steer_state_update_op());
                     }
-                    None
+                    (None, None)
                 }
             },
-            None => None,
+            None => (None, None),
         };
-        if !ops.is_empty() {
-            self.push_ops_and_maybe_flush(sess, ops);
-            if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
-                sess.delta_ring.push(batch.clone());
-                self.emit_delta(batch);
-            }
+        self.emit_ops_immediately(session_id, sess, ops);
+        if let Some(fx) = reserved_fx {
+            self.apply_reserved_turn_effects_locked(&mut map, session_id, fx);
         }
         reserved
     }
@@ -4351,11 +4316,11 @@ impl AcpdEngine {
         detach_live: bool,
     ) -> Option<(QueuedPrompt, u64)> {
         let force_steer = matches!(interrupt, TurnInterrupt::ForceSteer);
-        let (live_to_kill, steered_next, scheduled_compaction, drained_approvals, child_completed) = {
+        let (live_to_kill, steered_next, scheduled_compaction, drained_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             if let Some(sess) = map.get_mut(session_id) {
                 if sess.active_turn_gen != my_gen {
-                    (None, None, None, Vec::new(), None)
+                    (None, None, None, Vec::new())
                 } else {
                     let live = if detach_live {
                         sess.state.acp_session_id = None;
@@ -4436,43 +4401,39 @@ impl AcpdEngine {
                     } else {
                         None
                     };
-                    let steered = match popped {
-                        Some(item_s) => match try_reserve_turn_status(sess) {
-                            Some(next_gen) => Some((item_s, next_gen)),
+                    let (steered, steered_fx) = match popped {
+                        Some(item_s) => match self.reserve_turn_on_session(sess, &item_s) {
+                            Some((next_gen, fx)) => (Some((item_s, next_gen)), Some(fx)),
                             None => {
                                 sess.steer_buffer.push_front(item_s);
                                 ops.push(sess.steer_state_update_op());
                                 if scheduled_compaction.is_none() {
                                     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
                                 }
-                                None
+                                (None, None)
                             }
                         },
                         None => {
                             if scheduled_compaction.is_none() {
                                 sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
                             }
-                            None
+                            (None, None)
                         }
                     };
-                    self.push_ops_and_maybe_flush(sess, ops);
-                    if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
-                        sess.delta_ring.push(batch.clone());
-                        self.emit_delta(batch);
+                    self.emit_ops_immediately(session_id, sess, ops);
+                    if let Some(ev) = child_completed {
+                        self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                    }
+                    if let Some(fx) = steered_fx {
+                        self.apply_reserved_turn_effects_locked(&mut map, session_id, fx);
                     }
                     let drained = self
                         .drain_pending_approvals_under_sessions_lock(session_id)
                         .await;
-                    (
-                        live,
-                        steered,
-                        scheduled_compaction,
-                        drained,
-                        child_completed,
-                    )
+                    (live, steered, scheduled_compaction, drained)
                 }
             } else {
-                (None, None, None, Vec::new(), None)
+                (None, None, None, Vec::new())
             }
         };
         if !drained_approvals.is_empty() {
@@ -4480,9 +4441,6 @@ impl AcpdEngine {
         }
         if let Some(live) = live_to_kill {
             close_live_handle(live).await;
-        }
-        if let Some(ev) = child_completed {
-            self.emit_and_deliver_child_completed(ev).await;
         }
         let mut next_after = steered_next;
         if let Some((pc, reservation)) = scheduled_compaction {

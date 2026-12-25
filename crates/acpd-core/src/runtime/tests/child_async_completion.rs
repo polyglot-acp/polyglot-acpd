@@ -1,9 +1,9 @@
 //! Deterministic backbone + regression tests for Wave 0 `TD-002a`:
 //! - Detached background tasks stay tracked without blocking foreground prompts or idle cancels
-//! - Explicit `session.background_task.cancel` (both foreground and soft-yielded local child)
+//! - Explicit `session.background_task.cancel` (running, idle, delegated, soft-yielded, early cold cancel)
 //! - Async `orchestration.child_completed` (default UI-only, opt-in idle wakeup + anti-loop,
-//!   busy-parent FIFO queueing, paused-queue/E-Stop respect, soft-yielded failure delivery,
-//!   and inbound cross-node `parentNodeId` filtering without re-emission).
+//!   busy-parent FIFO queueing, paused-queue/E-Stop respect, soft-yield interruptions & auto-compact
+//!   guards, and inbound cross-node `parentNodeId` filtering without re-emission).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,18 +20,9 @@ enum DetachedRelease {
 }
 
 enum PromptScript {
-    Immediate {
-        reply: String,
-    },
-    DetachedBackground {
-        tool_call_id: String,
-        title: String,
-        reply: String,
-        release_rx: oneshot::Receiver<DetachedRelease>,
-    },
-    DetachedBackgroundControlled {
-        tool_call_id: String,
-        title: String,
+    Immediate(String),
+    Detached {
+        id: String,
         reply: String,
         usage: Option<(u64, u64)>,
         release_rx: oneshot::Receiver<DetachedRelease>,
@@ -64,9 +55,46 @@ impl ScriptedAcpFactory {
         self.scripts
             .lock()
             .await
-            .entry(acp_sid.to_string())
+            .entry(acp_sid.into())
             .or_default()
             .push_back(script);
+    }
+
+    async fn push_imm(&self, acp_sid: &str, reply: &str) {
+        self.push(acp_sid, PromptScript::Immediate(reply.into()))
+            .await;
+    }
+
+    async fn push_detached(
+        &self,
+        acp_sid: &str,
+        id: &str,
+        reply: &str,
+        usage: Option<(u64, u64)>,
+        release_rx: oneshot::Receiver<DetachedRelease>,
+    ) {
+        let s = PromptScript::Detached {
+            id: id.into(),
+            reply: reply.into(),
+            usage,
+            release_rx,
+        };
+        self.push(acp_sid, s).await;
+    }
+
+    async fn push_blocked(
+        &self,
+        acp_sid: &str,
+        reply: &str,
+        started_tx: Option<oneshot::Sender<()>>,
+        release_rx: oneshot::Receiver<()>,
+    ) {
+        let s = PromptScript::Blocked {
+            reply: reply.into(),
+            started_tx,
+            release_rx,
+        };
+        self.push(acp_sid, s).await;
     }
 
     async fn prompts_for(&self, acp_sid: &str) -> Vec<String> {
@@ -91,9 +119,7 @@ impl ScriptedAcpFactory {
 
 async fn write_frames(writer: &Arc<Mutex<Option<tokio::io::DuplexStream>>>, frames: &[Value]) {
     let mut guard = writer.lock().await;
-    let Some(w) = guard.as_mut() else {
-        return;
-    };
+    let Some(w) = guard.as_mut() else { return };
     for f in frames {
         let _ = w.write_all(format!("{f}\n").as_bytes()).await;
     }
@@ -153,14 +179,10 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                             write_frames(
                                 &writer,
                                 &[json!({
-                                    "jsonrpc": "2.0",
-                                    "id": frame.id,
+                                    "jsonrpc": "2.0", "id": frame.id,
                                     "result": {
                                         "protocolVersion": 1,
-                                        "agentCapabilities": {
-                                            "loadSession": true,
-                                            "sessionCapabilities": { "resume": {} }
-                                        },
+                                        "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "resume": {} } },
                                         "agentInfo": { "name": "ScriptedAgent", "version": "1.0.0" }
                                     }
                                 })],
@@ -196,25 +218,23 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                                 .lock()
                                 .await
                                 .push((acp_sid.clone(), prompt_text.clone()));
-
                             let script = scripts
                                 .lock()
                                 .await
                                 .get_mut(&acp_sid)
                                 .and_then(VecDeque::pop_front)
-                                .unwrap_or(PromptScript::Immediate {
-                                    reply: format!("echo:{prompt_text}"),
-                                });
-
-                            let w = Arc::clone(&writer);
-                            let sid = acp_sid.clone();
-                            let fid = frame.id.clone();
-                            let cslot = Arc::clone(&cancel_slot);
+                                .unwrap_or(PromptScript::Immediate(format!("echo:{prompt_text}")));
+                            let (w, sid, fid, cslot) = (
+                                Arc::clone(&writer),
+                                acp_sid.clone(),
+                                frame.id.clone(),
+                                Arc::clone(&cancel_slot),
+                            );
                             tokio::spawn(async move {
                                 let (c_tx, mut c_rx) = oneshot::channel();
                                 *cslot.lock().await = Some(c_tx);
                                 match script {
-                                    PromptScript::Immediate { reply } => {
+                                    PromptScript::Immediate(reply) => {
                                         write_frames(
                                             &w,
                                             &[
@@ -224,99 +244,32 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                                         )
                                         .await;
                                     }
-                                    PromptScript::DetachedBackground {
-                                        tool_call_id,
-                                        title,
-                                        reply,
-                                        release_rx,
-                                    } => {
-                                        write_frames(
-                                            &w,
-                                            &[
-                                                update_frame(
-                                                    &sid,
-                                                    json!({
-                                                        "sessionUpdate": "tool_call",
-                                                        "toolCallId": tool_call_id,
-                                                        "title": title,
-                                                        "kind": "other",
-                                                        "status": "in_progress",
-                                                        "rawInput": { "tool": "schedule", "cron": "*/5 * * * *" }
-                                                    }),
-                                                ),
-                                                text_chunk(&sid, &reply),
-                                                update_frame(
-                                                    &sid,
-                                                    json!({ "sessionUpdate": "state_update", "state": "idle" }),
-                                                ),
-                                            ],
-                                        )
-                                        .await;
-                                        let final_frame = tokio::select! {
-                                            res = release_rx => match res.unwrap_or(DetachedRelease::EndTurn) {
-                                                DetachedRelease::EndTurn => Some(prompt_result(&fid, "end_turn")),
-                                                DetachedRelease::RpcError(msg) => Some(json!({
-                                                    "jsonrpc": "2.0",
-                                                    "id": fid,
-                                                    "error": { "code": -32000, "message": msg }
-                                                })),
-                                                DetachedRelease::DropTransport => {
-                                                    *w.lock().await = None;
-                                                    None
-                                                }
-                                            },
-                                            _ = &mut c_rx => Some(prompt_result(&fid, "cancelled")),
-                                        };
-                                        if let Some(frame) = final_frame {
-                                            write_frames(&w, &[frame]).await;
-                                        }
-                                    }
-                                    PromptScript::DetachedBackgroundControlled {
-                                        tool_call_id,
-                                        title,
+                                    PromptScript::Detached {
+                                        id,
                                         reply,
                                         usage,
                                         release_rx,
                                     } => {
-                                        let mut pre_frames = vec![update_frame(
+                                        let mut pre = vec![update_frame(
                                             &sid,
                                             json!({
-                                                "sessionUpdate": "tool_call",
-                                                "toolCallId": tool_call_id,
-                                                "title": title,
-                                                "kind": "other",
+                                                "sessionUpdate": "tool_call", "toolCallId": id,
+                                                "title": format!("schedule {id}"), "kind": "other",
                                                 "status": "in_progress",
                                                 "rawInput": { "tool": "schedule", "cron": "*/5 * * * *" }
                                             }),
                                         )];
                                         if let Some((used, size)) = usage {
-                                            pre_frames.push(update_frame(
-                                                &sid,
-                                                json!({
-                                                    "sessionUpdate": "usage_update",
-                                                    "used": used,
-                                                    "size": size
-                                                }),
-                                            ));
+                                            pre.push(update_frame(&sid, json!({ "sessionUpdate": "usage_update", "used": used, "size": size })));
                                         }
-                                        pre_frames.push(text_chunk(&sid, &reply));
-                                        pre_frames.push(update_frame(
-                                            &sid,
-                                            json!({ "sessionUpdate": "state_update", "state": "idle" }),
-                                        ));
-                                        write_frames(&w, &pre_frames).await;
+                                        pre.push(text_chunk(&sid, &reply));
+                                        pre.push(update_frame(&sid, json!({ "sessionUpdate": "state_update", "state": "idle" })));
+                                        write_frames(&w, &pre).await;
                                         let final_frame = tokio::select! {
                                             res = release_rx => match res.unwrap_or(DetachedRelease::EndTurn) {
                                                 DetachedRelease::EndTurn => Some(prompt_result(&fid, "end_turn")),
-                                                DetachedRelease::RpcError(msg) => Some(json!({
-                                                    "jsonrpc": "2.0",
-                                                    "id": fid,
-                                                    "error": { "code": -32000, "message": msg }
-                                                })),
-                                                DetachedRelease::DropTransport => {
-                                                    *w.lock().await = None;
-                                                    None
-                                                }
+                                                DetachedRelease::RpcError(msg) => Some(json!({ "jsonrpc": "2.0", "id": fid, "error": { "code": -32000, "message": msg } })),
+                                                DetachedRelease::DropTransport => { *w.lock().await = None; None }
                                             },
                                             _ = &mut c_rx => Some(prompt_result(&fid, "cancelled")),
                                         };
@@ -333,10 +286,7 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                                             let _ = tx.send(());
                                         }
                                         let stop = tokio::select! {
-                                            _ = release_rx => {
-                                                write_frames(&w, &[text_chunk(&sid, &reply)]).await;
-                                                "end_turn"
-                                            }
+                                            _ = release_rx => { write_frames(&w, &[text_chunk(&sid, &reply)]).await; "end_turn" }
                                             _ = &mut c_rx => "cancelled",
                                         };
                                         write_frames(&w, &[prompt_result(&fid, stop)]).await;
@@ -360,255 +310,251 @@ impl AgentTransportFactory for ScriptedAcpFactory {
     }
 }
 
-async fn make_engine(factory: Arc<ScriptedAcpFactory>) -> AcpdEngine {
-    let mut runtime = crate::config::RuntimeConfig::default();
-    runtime.timeouts.background_yield_debounce = Duration::from_millis(20);
-    AcpdEngine::with_transport_factory(
-        EngineConfig {
-            node_id: "node-desktop-1".to_string(),
-            node_name: "Test Node".to_string(),
-            node_kind: NodeKind::Desktop,
-            providers_dir: None,
-            manifests: vec![fake_manifest("agy"), fake_manifest("codex")],
-            coalesce_window_ms: 1,
-            runtime,
-            ..EngineConfig::default()
-        },
-        factory,
-    )
-    .await
-    .expect("create test engine")
+struct Cx {
+    factory: Arc<ScriptedAcpFactory>,
+    engine: AcpdEngine,
+    rx: broadcast::Receiver<Envelope>,
 }
 
-async fn send(engine: &AcpdEngine, id: &str, msg_type: &str, payload: Value) {
-    engine
-        .handle_envelope(Envelope::new(id, msg_type, "2026-12-26T01:00:00Z", payload))
-        .await;
-}
-
-async fn hydrate(engine: &AcpdEngine, session_id: &str, title: &str) {
-    send(
-        engine,
-        &format!("hyd-{session_id}"),
-        "session.hydrate",
-        json!({ "sessionId": session_id, "title": title, "workspacePath": "/repo", "agentId": "agy" }),
-    )
-    .await;
-}
-
-async fn snapshot(
-    engine: &AcpdEngine,
-    rx: &mut broadcast::Receiver<Envelope>,
-    corr: &str,
-    session_id: &str,
-) -> Envelope {
-    send(
-        engine,
-        corr,
-        "session.subscribe",
-        json!({ "sessionId": session_id }),
-    )
-    .await;
-    next_matching(rx, |e| {
-        e.message_type == "session.snapshot" && e.correlation_id.as_deref() == Some(corr)
-    })
-    .await
-}
-
-async fn wait_ack(rx: &mut broadcast::Receiver<Envelope>, corr: &str) -> Envelope {
-    next_matching(rx, |e| {
-        e.message_type == "ack" && e.correlation_id.as_deref() == Some(corr)
-    })
-    .await
-}
-
-async fn dispatch_child(
-    engine: &AcpdEngine,
-    rx: &mut broadcast::Receiver<Envelope>,
-    corr: &str,
-    parent_id: &str,
-    prompt: &str,
-    notify: Option<bool>,
-) -> String {
-    let mut payload = json!({
-        "callerNodeId": "node-desktop-1",
-        "callerSessionId": parent_id,
-        "workspacePath": "/repo",
-        "agentId": "agy",
-        "title": "Child Worker",
-        "prompt": prompt
-    });
-    if let Some(n) = notify {
-        payload["notifyParentOnComplete"] = json!(n);
+impl Cx {
+    async fn new(compact_grace: Option<Duration>) -> Self {
+        let factory = Arc::new(ScriptedAcpFactory::new());
+        let mut runtime = crate::config::RuntimeConfig::default();
+        runtime.timeouts.background_yield_debounce = Duration::from_millis(20);
+        if let Some(grace) = compact_grace {
+            runtime.timeouts.mid_turn_auto_compact_grace = grace;
+        }
+        let transport: Arc<dyn AgentTransportFactory> = factory.clone();
+        let engine = AcpdEngine::with_transport_factory(
+            EngineConfig {
+                node_id: "node-desktop-1".into(),
+                node_name: "Test Node".into(),
+                node_kind: NodeKind::Desktop,
+                providers_dir: None,
+                manifests: vec![fake_manifest("agy"), fake_manifest("codex")],
+                coalesce_window_ms: 1,
+                runtime,
+                ..EngineConfig::default()
+            },
+            transport,
+        )
+        .await
+        .expect("create test engine");
+        let rx = engine.subscribe_events();
+        Self {
+            factory,
+            engine,
+            rx,
+        }
     }
-    send(engine, corr, "orchestration.send_to_session", payload).await;
-    wait_ack(rx, corr).await.payload["detail"]
-        .as_str()
-        .expect("child session id")
-        .to_string()
-}
 
-fn is_idle_delta(env: &Envelope, session_id: &str) -> bool {
-    env.message_type == "session.delta"
-        && env.payload["sessionId"] == session_id
-        && env.payload["ops"].as_array().is_some_and(|ops| {
-            ops.iter()
-                .any(|op| op["op"] == "status_update" && op["status"].as_str() == Some("idle"))
+    async fn send(&self, id: &str, msg_type: &str, payload: Value) {
+        self.engine
+            .handle_envelope(Envelope::new(id, msg_type, "2026-12-26T01:00:00Z", payload))
+            .await;
+    }
+
+    async fn hydrate(&self, sid: &str, title: &str) {
+        self.send(
+            &format!("hyd-{sid}"),
+            "session.hydrate",
+            json!({ "sessionId": sid, "title": title, "workspacePath": "/repo", "agentId": "agy" }),
+        )
+        .await;
+    }
+
+    async fn prompt(&self, id: &str, sid: &str, text: &str) {
+        self.send(
+            id,
+            "prompt.send",
+            json!({ "sessionId": sid, "prompt": text }),
+        )
+        .await;
+    }
+
+    async fn cancel_bg(&self, id: &str, sid: &str, task_id: &str) {
+        self.send(
+            id,
+            "session.background_task.cancel",
+            json!({ "sessionId": sid, "taskId": task_id }),
+        )
+        .await;
+    }
+
+    async fn snapshot(&mut self, corr: &str, sid: &str) -> Envelope {
+        self.send(corr, "session.subscribe", json!({ "sessionId": sid }))
+            .await;
+        next_matching(&mut self.rx, |e| {
+            e.message_type == "session.snapshot" && e.correlation_id.as_deref() == Some(corr)
         })
+        .await
+    }
+
+    async fn bg_count(&mut self, corr: &str, sid: &str) -> usize {
+        self.snapshot(corr, sid).await.payload["backgroundTasks"]
+            .as_array()
+            .map_or(0, Vec::len)
+    }
+
+    async fn wait_ack(&mut self, corr: &str) -> Envelope {
+        next_matching(&mut self.rx, |e| {
+            e.message_type == "ack" && e.correlation_id.as_deref() == Some(corr)
+        })
+        .await
+    }
+
+    async fn wait_idle(&mut self, sid: &str) {
+        let _ = next_matching(&mut self.rx, |e| is_idle_delta(e, sid)).await;
+    }
+
+    async fn wait_child_completed(&mut self, child_id: &str) -> Envelope {
+        next_matching(&mut self.rx, |e| {
+            e.message_type == "orchestration.child_completed"
+                && e.payload["childSessionId"] == child_id
+        })
+        .await
+    }
+
+    async fn expect_child_terminal(&mut self, cid: &str, status: &str, substr: &str) {
+        let ev = self.wait_child_completed(cid).await;
+        assert_eq!(ev.payload["status"], status);
+        assert!(ev.payload["summary"].as_str().unwrap().contains(substr));
+    }
+
+    async fn wait_bg_empty(&mut self, sid: &str) {
+        let _ = next_matching(&mut self.rx, |e| {
+            has_delta_op(e, sid, |op| {
+                op["op"] == "background_tasks_replace" && arr_len(&op["tasks"]) == 0
+            })
+        })
+        .await;
+    }
+
+    async fn wait_queue_len(&mut self, sid: &str, want: usize) -> Envelope {
+        next_matching(&mut self.rx, |e| {
+            has_delta_op(e, sid, |op| {
+                op["op"] == "queue_replace" && arr_len(&op["queuedPrompts"]) == want
+            })
+        })
+        .await
+    }
+
+    async fn dispatch_child(
+        &mut self,
+        corr: &str,
+        parent_id: &str,
+        prompt: &str,
+        notify: Option<bool>,
+    ) -> String {
+        let mut payload = json!({
+            "callerNodeId": "node-desktop-1", "callerSessionId": parent_id,
+            "workspacePath": "/repo", "agentId": "agy", "title": "Child Worker", "prompt": prompt
+        });
+        if let Some(n) = notify {
+            payload["notifyParentOnComplete"] = json!(n);
+        }
+        self.send(corr, "orchestration.send_to_session", payload)
+            .await;
+        self.wait_ack(corr).await.payload["detail"]
+            .as_str()
+            .expect("child session id")
+            .to_string()
+    }
+
+    async fn shutdown(self) {
+        self.engine.shutdown().await;
+    }
 }
 
-fn bg_len(snap: &Envelope) -> usize {
-    snap.payload["backgroundTasks"]
-        .as_array()
-        .map_or(0, Vec::len)
+fn has_delta_op(env: &Envelope, sid: &str, pred: impl Fn(&Value) -> bool) -> bool {
+    env.message_type == "session.delta"
+        && env.payload["sessionId"] == sid
+        && env.payload["ops"]
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(pred))
+}
+
+fn is_idle_delta(env: &Envelope, sid: &str) -> bool {
+    has_delta_op(env, sid, |op| {
+        op["op"] == "status_update" && op["status"].as_str() == Some("idle")
+    })
+}
+
+fn arr_len(v: &Value) -> usize {
+    v.as_array().map_or(0, Vec::len)
 }
 
 #[tokio::test]
 async fn detached_background_task_does_not_block_foreground_and_cancels_individually() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
+    let mut cx = Cx::new(None).await;
     let (bg_tx, bg_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "bg-timer-1".into(),
-                title: "schedule nightly check".into(),
-                reply: "Scheduled timer.".into(),
-                release_rx: bg_rx,
-            },
-        )
+    cx.factory
+        .push_detached("acp-1", "bg-timer-1", "Scheduled.", None, bg_rx)
         .await;
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Turn 2 ok".into(),
-            },
-        )
-        .await;
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Turn 3 ok".into(),
-            },
-        )
-        .await;
+    cx.factory.push_imm("acp-1", "Turn 2 ok").await;
+    cx.factory.push_imm("acp-1", "Turn 3 ok").await;
+    cx.hydrate("parent-1", "Parent").await;
 
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-1", "Parent").await;
-
-    // 1. Turn 1 starts a detached background task and soft-yields foreground to Idle.
-    send(
-        &engine,
-        "p1",
-        "prompt.send",
-        json!({ "sessionId": "parent-1", "prompt": "Start timer" }),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-1")).await;
-    let snap = snapshot(&engine, &mut rx, "sub1", "parent-1").await;
+    // 1. Soft-yield to Idle with detached background task tracked.
+    cx.prompt("p1", "parent-1", "Start timer").await;
+    cx.wait_idle("parent-1").await;
+    let snap = cx.snapshot("sub1", "parent-1").await;
     assert_eq!(snap.payload["header"]["status"], "idle");
-    assert_eq!(bg_len(&snap), 1);
     assert_eq!(snap.payload["backgroundTasks"][0]["id"], "bg-timer-1");
 
-    // 2. Idle `prompt.cancel` preserves detached background tasks and sends zero upstream cancels.
-    send(
-        &engine,
+    // 2. Idle `prompt.cancel` preserves detached tasks with zero upstream cancels.
+    cx.send(
         "cancel-idle",
         "prompt.cancel",
         json!({ "sessionId": "parent-1" }),
     )
     .await;
-    let _ = wait_ack(&mut rx, "cancel-idle").await;
-    assert_eq!(factory.cancels_for("acp-1").await, 0);
+    let _ = cx.wait_ack("cancel-idle").await;
+    assert_eq!(cx.factory.cancels_for("acp-1").await, 0);
 
-    // 3. New foreground prompt executes without blocking or cancelling bg-timer-1.
-    send(
-        &engine,
-        "p2",
-        "prompt.send",
-        json!({ "sessionId": "parent-1", "prompt": "Follow-up" }),
-    )
-    .await;
-    assert_eq!(wait_ack(&mut rx, "p2").await.payload["detail"], "accepted");
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-1")).await;
-    assert_eq!(factory.cancels_for("acp-1").await, 0);
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub2", "parent-1").await),
-        1
-    );
+    // 3. New foreground prompt runs without blocking or cancelling bg-timer-1.
+    cx.prompt("p2", "parent-1", "Follow-up").await;
+    assert_eq!(cx.wait_ack("p2").await.payload["detail"], "accepted");
+    cx.wait_idle("parent-1").await;
+    assert_eq!(cx.factory.cancels_for("acp-1").await, 0);
+    assert_eq!(cx.bg_count("sub2", "parent-1").await, 1);
 
     // 4. Per-task cancel removes only bg-timer-1 while keeping parent healthy for Turn 3.
-    send(
-        &engine,
-        "bg-cancel-1",
-        "session.background_task.cancel",
-        json!({ "sessionId": "parent-1", "taskId": "bg-timer-1" }),
-    )
-    .await;
+    cx.cancel_bg("bg-cancel-1", "parent-1", "bg-timer-1").await;
     assert_eq!(
-        wait_ack(&mut rx, "bg-cancel-1").await.payload["detail"],
+        cx.wait_ack("bg-cancel-1").await.payload["detail"],
         "background_task_cancelled"
     );
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub3", "parent-1").await),
-        0
-    );
+    assert_eq!(cx.bg_count("sub3", "parent-1").await, 0);
 
-    send(
-        &engine,
-        "p3",
-        "prompt.send",
-        json!({ "sessionId": "parent-1", "prompt": "Turn 3" }),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-1")).await;
-
+    cx.prompt("p3", "parent-1", "Turn 3").await;
+    cx.wait_idle("parent-1").await;
     let _ = bg_tx.send(DetachedRelease::EndTurn);
-    engine.shutdown().await;
+    cx.shutdown().await;
 }
 
 #[tokio::test]
 async fn child_completed_default_emits_push_event_without_waking_parent_llm() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
+    let mut cx = Cx::new(None).await;
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Blocked {
-                reply: "A".repeat(700),
-                started_tx: Some(started_tx),
-                release_rx,
-            },
-        )
+    cx.factory
+        .push_blocked("acp-1", &"A".repeat(700), Some(started_tx), release_rx)
         .await;
+    cx.hydrate("parent-1", "Parent").await;
 
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-1", "Parent").await;
-
-    let child_id = dispatch_child(&engine, &mut rx, "disp-1", "parent-1", "Run audit", None).await;
+    let child_id = cx
+        .dispatch_child("disp-1", "parent-1", "Run audit", None)
+        .await;
     started_rx.await.expect("child started");
-
-    let running_snap = snapshot(&engine, &mut rx, "sub-run", "parent-1").await;
-    assert_eq!(bg_len(&running_snap), 1);
-    assert_eq!(running_snap.payload["backgroundTasks"][0]["id"], child_id);
-    assert_eq!(
-        running_snap.payload["backgroundTasks"][0]["kind"],
-        "subagent"
-    );
+    let run_snap = cx.snapshot("sub-run", "parent-1").await;
+    assert_eq!(run_snap.payload["backgroundTasks"][0]["id"], child_id);
+    assert_eq!(run_snap.payload["backgroundTasks"][0]["kind"], "subagent");
 
     release_tx.send(()).unwrap();
-    let ev = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed"
-    })
-    .await;
+    let ev = cx.wait_child_completed(&child_id).await;
     assert_eq!(ev.payload["parentNodeId"], "node-desktop-1");
     assert_eq!(ev.payload["parentSessionId"], "parent-1");
-    assert_eq!(ev.payload["childSessionId"], child_id);
     assert_eq!(ev.payload["sourceNodeId"], "node-desktop-1");
     assert_eq!(ev.payload["sourceSessionId"], child_id);
     assert_eq!(ev.payload["status"], "completed");
@@ -616,155 +562,73 @@ async fn child_completed_default_emits_push_event_without_waking_parent_llm() {
     let summary = ev.payload["summary"].as_str().unwrap();
     assert!(summary.ends_with('…') && summary.chars().count() <= 500);
 
-    let _ = next_matching(&mut rx, |e| {
-        e.message_type == "session.delta"
-            && e.payload["sessionId"] == "parent-1"
-            && e.payload["ops"].as_array().is_some_and(|ops| {
-                ops.iter().any(|op| {
-                    op["op"] == "background_tasks_replace"
-                        && op["tasks"].as_array().is_some_and(Vec::is_empty)
-                })
-            })
-    })
-    .await;
-
-    let after = snapshot(&engine, &mut rx, "sub-after", "parent-1").await;
+    cx.wait_bg_empty("parent-1").await;
+    let after = cx.snapshot("sub-after", "parent-1").await;
     assert_eq!(after.payload["header"]["status"], "idle");
-    assert_eq!(after.payload["entries"].as_array().map_or(0, Vec::len), 0);
-    assert_eq!(
-        after.payload["queuedPrompts"]
-            .as_array()
-            .map_or(0, Vec::len),
-        0
-    );
-    assert_eq!(factory.recorded_prompts.lock().await.len(), 1);
-    engine.shutdown().await;
+    assert_eq!(arr_len(&after.payload["entries"]), 0);
+    assert_eq!(arr_len(&after.payload["queuedPrompts"]), 0);
+    assert_eq!(cx.factory.recorded_prompts.lock().await.len(), 1);
+    cx.shutdown().await;
 }
 
 #[tokio::test]
-async fn child_completed_opt_in_wakes_idle_parent_without_looping() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Audit passed: 0 warnings.".into(),
-            },
-        )
+async fn child_completed_opt_in_handles_idle_busy_and_paused_parent_fifo() {
+    let mut cx = Cx::new(None).await;
+    let (b_start_tx, b_start_rx) = oneshot::channel();
+    let (b_rel_tx, b_rel_rx) = oneshot::channel();
+    let (p_start_tx, p_start_rx) = oneshot::channel();
+    let (_p_rel_tx, p_rel_rx) = oneshot::channel();
+
+    // Script allocation order: acp-1/2 idle child/parent, acp-3/4 busy parent/child,
+    // acp-5/6/7 paused parent (turn 1 cancelled) / child / resumed parent.
+    let f = &cx.factory;
+    f.push_imm("acp-1", "Audit passed: 0 warnings.").await;
+    f.push_imm("acp-2", "Parent acknowledged.").await;
+    f.push_blocked("acp-3", "Parent turn 1 ok.", Some(b_start_tx), b_rel_rx)
         .await;
-    factory
-        .push(
-            "acp-2",
-            PromptScript::Immediate {
-                reply: "Parent acknowledged.".into(),
-            },
-        )
+    f.push_imm("acp-3", "Parent handled child.").await;
+    f.push_imm("acp-4", "Child done while busy.").await;
+    f.push_blocked("acp-5", "cancelled", Some(p_start_tx), p_rel_rx)
         .await;
+    f.push_imm("acp-6", "Child finished during E-Stop.").await;
 
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-1", "Parent").await;
-
-    let child_id = dispatch_child(
-        &engine,
-        &mut rx,
-        "disp-opt",
-        "parent-1",
-        "Run audit",
-        Some(true),
-    )
-    .await;
-
+    // 1. Idle parent wakes once without looping.
+    cx.hydrate("parent-idle", "Idle Parent").await;
+    let idle_child = cx
+        .dispatch_child("disp-opt", "parent-idle", "Run audit", Some(true))
+        .await;
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let env = rx.recv().await.expect("broadcast open");
+            let env = cx.rx.recv().await.expect("broadcast open");
             if env.message_type == "orchestration.child_completed" {
                 events.push(env.clone());
             }
-            if is_idle_delta(&env, "parent-1") {
+            if is_idle_delta(&env, "parent-idle") {
                 break;
             }
         }
     })
     .await
     .expect("parent wakeup timed out");
-
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].payload["childSessionId"], child_id);
+    assert_eq!(events[0].payload["childSessionId"], idle_child);
     assert_eq!(events[0].payload["notifyParentOnComplete"], true);
-    let prompts = factory.prompts_for("acp-2").await;
-    assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains(&child_id) && prompts[0].contains("Audit passed: 0 warnings."));
-    engine.shutdown().await;
-}
+    let idle_prompts = cx.factory.prompts_for("acp-2").await;
+    assert_eq!(idle_prompts.len(), 1);
+    assert!(
+        idle_prompts[0].contains(&idle_child)
+            && idle_prompts[0].contains("Audit passed: 0 warnings.")
+    );
 
-#[tokio::test]
-async fn child_completed_opt_in_enqueues_without_interrupting_busy_parent() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (p_started_tx, p_started_rx) = oneshot::channel();
-    let (p_release_tx, p_release_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Blocked {
-                reply: "Parent turn 1 ok.".into(),
-                started_tx: Some(p_started_tx),
-                release_rx: p_release_rx,
-            },
-        )
+    // 2. Busy parent enqueues completion without interrupting active turn.
+    cx.hydrate("parent-busy", "Busy Parent").await;
+    cx.prompt("pb-1", "parent-busy", "Long task").await;
+    b_start_rx.await.expect("busy parent started");
+    let _ = cx
+        .dispatch_child("disp-busy", "parent-busy", "Quick check", Some(true))
         .await;
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Parent handled child.".into(),
-            },
-        )
-        .await;
-    factory
-        .push(
-            "acp-2",
-            PromptScript::Immediate {
-                reply: "Child done while busy.".into(),
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-busy", "Busy Parent").await;
-
-    send(
-        &engine,
-        "p1",
-        "prompt.send",
-        json!({ "sessionId": "parent-busy", "prompt": "Long task" }),
-    )
-    .await;
-    p_started_rx.await.expect("parent started");
-
-    let _ = dispatch_child(
-        &engine,
-        &mut rx,
-        "disp-busy",
-        "parent-busy",
-        "Quick check",
-        Some(true),
-    )
-    .await;
-
-    let q_delta = next_matching(&mut rx, |e| {
-        e.message_type == "session.delta"
-            && e.payload["sessionId"] == "parent-busy"
-            && e.payload["ops"].as_array().is_some_and(|ops| {
-                ops.iter().any(|op| {
-                    op["op"] == "queue_replace"
-                        && op["queuedPrompts"].as_array().is_some_and(|a| a.len() == 1)
-                })
-            })
-    })
-    .await;
+    let q_delta = cx.wait_queue_len("parent-busy", 1).await;
     let q_text = q_delta.payload["ops"]
         .as_array()
         .unwrap()
@@ -774,358 +638,105 @@ async fn child_completed_opt_in_enqueues_without_interrupting_busy_parent() {
         .as_str()
         .unwrap();
     assert!(q_text.contains("Child done while busy."));
-    assert_eq!(factory.cancels_for("acp-1").await, 0);
+    assert_eq!(cx.factory.cancels_for("acp-3").await, 0);
+    b_rel_tx.send(()).unwrap();
+    cx.wait_idle("parent-busy").await;
+    cx.wait_idle("parent-busy").await;
+    let busy_prompts = cx.factory.prompts_for("acp-3").await;
+    assert_eq!(busy_prompts.len(), 2);
+    assert_eq!(busy_prompts[0], "Long task");
+    assert!(busy_prompts[1].contains("Child done while busy."));
+    assert_eq!(cx.factory.cancels_for("acp-3").await, 0);
 
-    p_release_tx.send(()).unwrap();
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-busy")).await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-busy")).await;
-
-    let prompts = factory.prompts_for("acp-1").await;
-    assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[0], "Long task");
-    assert!(prompts[1].contains("Child done while busy."));
-    assert_eq!(factory.cancels_for("acp-1").await, 0);
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn child_completed_opt_in_respects_paused_queue_and_fifo_order() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (p_started_tx, p_started_rx) = oneshot::channel();
-    let (_p_release_tx, p_release_rx) = oneshot::channel();
-    // acp-1 = parent Turn 1 (cancelled to trigger E-Stop paused queue)
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Blocked {
-                reply: "cancelled".into(),
-                started_tx: Some(p_started_tx),
-                release_rx: p_release_rx,
-            },
-        )
+    // 3. Paused queue (post-cancel E-Stop) stays paused and preserves FIFO order on resume.
+    cx.hydrate("parent-paused", "Paused Parent").await;
+    cx.prompt("pp-1", "parent-paused", "Turn 1").await;
+    p_start_rx.await.expect("paused parent started");
+    cx.prompt("pp-q", "parent-paused", "Earlier user prompt")
         .await;
-    // acp-2 = child (finishes while parent is Idle with is_queue_paused == true)
-    factory
-        .push(
-            "acp-2",
-            PromptScript::Immediate {
-                reply: "Child finished during E-Stop.".into(),
-            },
-        )
-        .await;
-    // Parent resumes after E-Stop on acp-1 (or reconnected acp-3): register Immediate fallback
-    // via default echo so FIFO ordering is directly asserted on recorded_prompts.
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-paused", "Paused Parent").await;
-
-    // 1. Start Turn 1, enqueue a user follow-up, then hit E-Stop (`prompt.cancel`) -> Idle + paused queue.
-    send(
-        &engine,
-        "p1",
-        "prompt.send",
-        json!({ "sessionId": "parent-paused", "prompt": "Turn 1" }),
-    )
-    .await;
-    p_started_rx.await.expect("parent turn 1 started");
-    send(
-        &engine,
-        "p-queued",
-        "prompt.send",
-        json!({ "sessionId": "parent-paused", "prompt": "Earlier user prompt" }),
-    )
-    .await;
-    assert_eq!(
-        wait_ack(&mut rx, "p-queued").await.payload["detail"],
-        "queued"
-    );
-    send(
-        &engine,
+    assert_eq!(cx.wait_ack("pp-q").await.payload["detail"], "queued");
+    cx.send(
         "stop",
         "prompt.cancel",
         json!({ "sessionId": "parent-paused" }),
     )
     .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-paused")).await;
-
-    let paused_snap = snapshot(&engine, &mut rx, "sub-paused", "parent-paused").await;
-    assert_eq!(paused_snap.payload["header"]["status"], "idle");
-    assert_eq!(paused_snap.payload["isQueuePaused"], true);
+    cx.wait_idle("parent-paused").await;
     assert_eq!(
-        paused_snap.payload["queuedPrompts"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        cx.snapshot("sub-paused", "parent-paused").await.payload["isQueuePaused"],
+        true
     );
 
-    // 2. Opt-in child completes while parent is Idle+Paused: MUST enqueue behind earlier user prompt, NEVER auto-run.
-    let _ = dispatch_child(
-        &engine,
-        &mut rx,
-        "disp-estop",
-        "parent-paused",
-        "Audit",
-        Some(true),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| {
-        e.message_type == "session.delta"
-            && e.payload["sessionId"] == "parent-paused"
-            && e.payload["ops"].as_array().is_some_and(|ops| {
-                ops.iter().any(|op| {
-                    op["op"] == "queue_replace"
-                        && op["queuedPrompts"].as_array().is_some_and(|a| a.len() == 2)
-                })
-            })
-    })
-    .await;
-
-    let after_child = snapshot(&engine, &mut rx, "sub-still-paused", "parent-paused").await;
-    assert_eq!(after_child.payload["header"]["status"], "idle");
-    assert_eq!(after_child.payload["isQueuePaused"], true);
-    let q = after_child.payload["queuedPrompts"].as_array().unwrap();
-    assert_eq!(q.len(), 2);
+    let _ = cx
+        .dispatch_child("disp-estop", "parent-paused", "Audit", Some(true))
+        .await;
+    let _ = cx.wait_queue_len("parent-paused", 2).await;
+    let after = cx.snapshot("sub-still-paused", "parent-paused").await;
+    assert_eq!(after.payload["header"]["status"], "idle");
+    assert_eq!(after.payload["isQueuePaused"], true);
+    let q = after.payload["queuedPrompts"].as_array().unwrap();
     assert_eq!(q[0]["text"], "Earlier user prompt");
     assert!(q[1]["text"]
         .as_str()
         .unwrap()
         .contains("Child finished during E-Stop."));
 
-    // 3. Resuming the queue drains in strict FIFO order (user prompt first, then child notification).
-    send(
-        &engine,
+    cx.send(
         "resume-q",
         "prompt.queue.control",
         json!({ "sessionId": "parent-paused", "action": "resume" }),
     )
     .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-paused")).await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-paused")).await;
-
-    let all_prompts: Vec<String> = factory
+    cx.wait_idle("parent-paused").await;
+    cx.wait_idle("parent-paused").await;
+    let paused_prompts: Vec<String> = cx
+        .factory
         .recorded_prompts
         .lock()
         .await
         .iter()
-        .filter(|(sid, _)| sid != "acp-2")
+        .filter(|(sid, _)| sid == "acp-5" || sid == "acp-7")
         .map(|(_, t)| t.clone())
         .collect();
-    assert_eq!(all_prompts.len(), 3);
-    assert_eq!(all_prompts[0], "Turn 1");
-    assert_eq!(all_prompts[1], "Earlier user prompt");
-    assert!(all_prompts[2].contains("Child finished during E-Stop."));
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn soft_yielded_child_failure_and_per_task_cancel_emit_terminal_child_completed() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (fail_tx, fail_rx) = oneshot::channel();
-    let (_cancel_tx, cancel_rx) = oneshot::channel();
-    // acp-1 = child 1 (soft-yields to Idle, then detached RPC fails)
-    factory
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "child-bg-fail".into(),
-                title: "schedule failing job".into(),
-                reply: "Started background job.".into(),
-                release_rx: fail_rx,
-            },
-        )
-        .await;
-    // acp-2 = child 2 (soft-yields to Idle, then parent cancels it via session.background_task.cancel)
-    factory
-        .push(
-            "acp-2",
-            PromptScript::DetachedBackground {
-                tool_call_id: "child-bg-cancel".into(),
-                title: "schedule cancellable job".into(),
-                reply: "Started cancellable job.".into(),
-                release_rx: cancel_rx,
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-soft", "Parent").await;
-
-    // Case A: soft-yielded child fails in detached wait -> must emit `failed` and settle parent bg task.
-    let child_fail = dispatch_child(
-        &engine,
-        &mut rx,
-        "d-fail",
-        "parent-soft",
-        "Run bg",
-        Some(false),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_fail)).await;
-    fail_tx
-        .send(DetachedRelease::RpcError("upstream timer crashed".into()))
-        .unwrap();
-    let ev_fail = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == child_fail
-    })
-    .await;
-    assert_eq!(ev_fail.payload["status"], "failed");
-    assert!(ev_fail.payload["summary"]
-        .as_str()
-        .unwrap()
-        .contains("upstream timer crashed"));
-
-    // Case B: soft-yielded local child cancelled via `session.background_task.cancel` -> must stop
-    // detached waiter, send upstream session/cancel, and emit `cancelled`.
-    let child_cancel = dispatch_child(
-        &engine,
-        &mut rx,
-        "d-cancel",
-        "parent-soft",
-        "Run bg 2",
-        Some(false),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_cancel)).await;
-
-    send(
-        &engine,
-        "bg-cancel-soft",
-        "session.background_task.cancel",
-        json!({ "sessionId": "parent-soft", "taskId": child_cancel }),
-    )
-    .await;
-    let ev_cancel = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == child_cancel
-    })
-    .await;
-    assert_eq!(ev_cancel.payload["status"], "cancelled");
-    assert_eq!(factory.cancels_for("acp-2").await, 1);
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-after-soft", "parent-soft").await),
-        0
-    );
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn per_task_cancel_of_local_child_cancels_child_without_disturbing_parent() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (p_started_tx, p_started_rx) = oneshot::channel();
-    let (p_release_tx, p_release_rx) = oneshot::channel();
-    let (c_started_tx, c_started_rx) = oneshot::channel();
-    let (_c_release_tx, c_release_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Blocked {
-                reply: "Parent stayed alive!".into(),
-                started_tx: Some(p_started_tx),
-                release_rx: p_release_rx,
-            },
-        )
-        .await;
-    factory
-        .push(
-            "acp-2",
-            PromptScript::Blocked {
-                reply: "Should cancel".into(),
-                started_tx: Some(c_started_tx),
-                release_rx: c_release_rx,
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-live", "Live Parent").await;
-
-    send(
-        &engine,
-        "p-live",
-        "prompt.send",
-        json!({ "sessionId": "parent-live", "prompt": "Keep working" }),
-    )
-    .await;
-    p_started_rx.await.expect("parent started");
-
-    let child_id = dispatch_child(
-        &engine,
-        &mut rx,
-        "disp-c",
-        "parent-live",
-        "Slow job",
-        Some(false),
-    )
-    .await;
-    c_started_rx.await.expect("child started");
-
-    send(
-        &engine,
-        "cancel-child",
-        "session.background_task.cancel",
-        json!({ "sessionId": "parent-live", "taskId": child_id }),
-    )
-    .await;
-    let ev = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed"
-    })
-    .await;
-    assert_eq!(ev.payload["childSessionId"], child_id);
-    assert_eq!(ev.payload["status"], "cancelled");
-
-    assert_eq!(factory.cancels_for("acp-1").await, 0);
-    assert_eq!(factory.cancels_for("acp-2").await, 1);
-    p_release_tx.send(()).unwrap();
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-live")).await;
-    engine.shutdown().await;
+    assert_eq!(paused_prompts.len(), 3);
+    assert_eq!(paused_prompts[0], "Turn 1");
+    assert_eq!(paused_prompts[1], "Earlier user prompt");
+    assert!(paused_prompts[2].contains("Child finished during E-Stop."));
+    cx.shutdown().await;
 }
 
 #[tokio::test]
 async fn inbound_cross_node_child_completed_routes_only_to_matching_parent_node() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Handled remote child.".into(),
-            },
-        )
-        .await;
+    let cx = Cx::new(None).await;
+    cx.factory.push_imm("acp-1", "Handled remote child.").await;
+    cx.hydrate("parent-local", "Local Parent").await;
 
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-local", "Local Parent").await;
-
-    // 1. Mismatched `parentNodeId` targeting another desktop MUST be ignored (no wakeup).
-    send(
-        &engine,
-        "hub-other-node",
-        "orchestration.child_completed",
+    let mk = |parent_node: &str, child: &str, status: &str, summary: &str| {
         json!({
-            "parentNodeId": "node-desktop-other",
-            "parentSessionId": "parent-local",
-            "childSessionId": "sess-remote-other",
-            "sourceNodeId": "node-worker-2",
-            "sourceSessionId": "sess-remote-other",
-            "status": "completed",
-            "summary": "Intended for another desktop.",
-            "completedAt": "2026-12-26T01:29:00Z",
+            "parentNodeId": parent_node, "parentSessionId": "parent-local",
+            "childSessionId": child, "sourceNodeId": "node-worker-2", "sourceSessionId": child,
+            "status": status, "summary": summary, "completedAt": "2026-12-26T01:30:00Z",
             "notifyParentOnComplete": true
-        }),
+        })
+    };
+
+    // 1. Mismatched `parentNodeId` is ignored.
+    cx.send(
+        "hub-other",
+        "orchestration.child_completed",
+        mk(
+            "node-desktop-other",
+            "sess-remote-other",
+            "completed",
+            "Other desktop",
+        ),
     )
     .await;
-    let snap_ignored = snapshot(&engine, &mut rx, "sub-ignored", "parent-local").await;
-    assert_eq!(snap_ignored.payload["header"]["status"], "idle");
-    assert_eq!(factory.recorded_prompts.lock().await.len(), 0);
+    assert_eq!(cx.factory.recorded_prompts.lock().await.len(), 0);
 
-    // 2. Matching `parentNodeId` wakes local parent WITHOUT re-emitting `orchestration.child_completed`.
+    // 2. Matching `parentNodeId` wakes local parent with zero re-emission.
     let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
-    let mut rx_watch = engine.subscribe_events();
+    let mut rx_watch = cx.engine.subscribe_events();
     let collector = tokio::spawn(async move {
         let mut reemitted = 0usize;
         while let Ok(env) = rx_watch.recv().await {
@@ -1140,814 +751,241 @@ async fn inbound_cross_node_child_completed_routes_only_to_matching_parent_node(
         reemitted
     });
 
-    send(
-        &engine,
+    cx.send(
         "hub-fwd-1",
         "orchestration.child_completed",
-        json!({
-            "parentNodeId": "node-desktop-1",
-            "parentSessionId": "parent-local",
-            "childSessionId": "sess-remote-worker-7",
-            "sourceNodeId": "node-worker-2",
-            "sourceSessionId": "sess-remote-worker-7",
-            "status": "failed",
-            "summary": "Remote build failed on node-worker-2.",
-            "completedAt": "2026-12-26T01:30:00Z",
-            "notifyParentOnComplete": true
-        }),
+        mk(
+            "node-desktop-1",
+            "sess-remote-worker-7",
+            "failed",
+            "Remote build failed",
+        ),
     )
     .await;
-
     tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
         .await
         .expect("parent-local wakeup timed out");
     assert_eq!(collector.await.unwrap(), 0);
-
-    let prompts = factory.prompts_for("acp-1").await;
+    let prompts = cx.factory.prompts_for("acp-1").await;
     assert_eq!(prompts.len(), 1);
-    assert!(prompts[0].contains("sess-remote-worker-7"));
-    assert!(prompts[0].contains("Remote build failed on node-worker-2."));
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn soft_yielded_child_peer_eof_emits_failed_child_completed() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (eof_tx, eof_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "child-bg-eof".into(),
-                title: "schedule crashable job".into(),
-                reply: "Started background work.".into(),
-                release_rx: eof_rx,
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-eof", "Parent").await;
-
-    let child_id = dispatch_child(
-        &engine,
-        &mut rx,
-        "d-eof",
-        "parent-eof",
-        "Run bg",
-        Some(false),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-eof-run", "parent-eof").await),
-        1
-    );
-
-    // Drop the child transport stream to trigger real `PeerEvent::Closed` while soft-yielded.
-    eof_tx.send(DetachedRelease::DropTransport).unwrap();
-    let ev = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
-    })
-    .await;
-    assert_eq!(ev.payload["status"], "failed");
-    assert!(ev.payload["summary"]
-        .as_str()
-        .unwrap()
-        .contains("closed unexpectedly"));
-
-    let _ = next_matching(&mut rx, |e| {
-        e.message_type == "session.delta"
-            && e.payload["sessionId"] == "parent-eof"
-            && e.payload["ops"].as_array().is_some_and(|ops| {
-                ops.iter().any(|op| {
-                    op["op"] == "background_tasks_replace"
-                        && op["tasks"].as_array().is_some_and(Vec::is_empty)
-                })
-            })
-    })
-    .await;
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-eof-after", "parent-eof").await),
-        0
-    );
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn per_task_cancel_of_existing_delegated_local_session_cancels_active_turn() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (w_started_tx, w_started_rx) = oneshot::channel();
-    let (_w_release_tx, w_release_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Blocked {
-                reply: "Should be cancelled".into(),
-                started_tx: Some(w_started_tx),
-                release_rx: w_release_rx,
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-del", "Parent").await;
-    // Standalone existing session with `parent_session_id == None`.
-    hydrate(&engine, "worker-existing", "Standalone Worker").await;
-
-    send(
-        &engine,
-        "disp-existing",
-        "orchestration.send_to_session",
-        json!({
-            "callerNodeId": "node-desktop-1",
-            "callerSessionId": "parent-del",
-            "sessionId": "worker-existing",
-            "prompt": "Run delegated work",
-            "notifyParentOnComplete": true
-        }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx, "disp-existing").await;
-    w_started_rx.await.expect("worker started");
-
-    send(
-        &engine,
-        "cancel-existing",
-        "session.background_task.cancel",
-        json!({ "sessionId": "parent-del", "taskId": "worker-existing" }),
-    )
-    .await;
-    let ev = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == "worker-existing"
-    })
-    .await;
-    assert_eq!(ev.payload["status"], "cancelled");
-    assert_eq!(factory.cancels_for("acp-1").await, 1);
-    engine.shutdown().await;
-}
-
-#[test]
-fn orchestrated_child_tasks_do_not_trigger_parent_soft_yield_or_fail_on_disconnect() {
-    use crate::acp::{ParsedSessionUpdate, StopReason, TokenUsage, ToolCallStatus};
-    use crate::semantic::{SemanticEvent, SemanticEventAggregator};
-
-    let mut agg = SemanticEventAggregator::new(Vec::new());
-    let now = "2026-12-26T02:00:00Z";
-
-    // Register an externally orchestrated child session on the parent.
-    assert!(agg.upsert_background_task(BackgroundTaskRecord {
-        id: "child-orch-1".to_string(),
-        tool_call_id: None,
-        title: "Orchestrated Child".to_string(),
-        kind: BackgroundTaskKind::Subagent,
-        status: BackgroundTaskStatus::Running,
-        started_at: Some(now.to_string()),
-        detail: None,
-    }));
-    assert_eq!(agg.active_background_count(), 1);
-    assert_eq!(agg.active_agent_background_count(), 0);
-
-    // Parent emits assistant text + turn usage + idle/turn-completed updates while only the
-    // orchestrated child is running: MUST NOT emit `BackgroundWaitCandidate`.
-    agg.on_turn_started();
-    assert!(agg
-        .observe_update(
-            &ParsedSessionUpdate::AgentMessageChunk {
-                text: "Working on parent turn...".to_string(),
-                message_id: None,
-                phase: None,
-            },
-            now,
-        )
-        .is_empty());
-    let usage_events = agg.observe_update(
-        &ParsedSessionUpdate::UsageUpdate {
-            used: 100,
-            size: 1000,
-            cost_amount: None,
-            cost_currency: None,
-            effective_limit: None,
-            turn_usage: Some(TokenUsage {
-                input_tokens: Some(50),
-                output_tokens: Some(50),
-                ..TokenUsage::default()
-            }),
-        },
-        now,
-    );
     assert!(
-        !usage_events
-            .iter()
-            .any(|e| matches!(e, SemanticEvent::BackgroundWaitCandidate { .. })),
-        "orchestrated child must not trigger UsageUpdate soft-yield"
+        prompts[0].contains("sess-remote-worker-7") && prompts[0].contains("Remote build failed")
     );
-    let idle_events = agg.observe_update(
-        &ParsedSessionUpdate::StateUpdate {
-            state: Some("idle".to_string()),
-            background: None,
-        },
-        now,
-    );
-    assert!(
-        !idle_events
-            .iter()
-            .any(|e| matches!(e, SemanticEvent::BackgroundWaitCandidate { .. })),
-        "orchestrated child must not trigger StateUpdate(idle) soft-yield"
-    );
-    let turn_done_events = agg.observe_update(
-        &ParsedSessionUpdate::TurnCompleted {
-            stop_reason: StopReason::EndTurn,
-            elapsed_ms: None,
-            prompt_id: None,
-            usage: None,
-        },
-        now,
-    );
-    assert!(
-        !turn_done_events
-            .iter()
-            .any(|e| matches!(e, SemanticEvent::BackgroundWaitCandidate { .. })),
-        "orchestrated child must not trigger TurnCompleted soft-yield"
-    );
-
-    // Add an in-agent detached tool alongside the orchestrated child.
-    let _ = agg.observe_update(
-        &ParsedSessionUpdate::ToolCall {
-            tool_call_id: "in-agent-sched-1".to_string(),
-            title: "schedule timer".to_string(),
-            kind: Some("other".to_string()),
-            status: ToolCallStatus::InProgress,
-            locations: vec![],
-            content: vec![],
-            raw_input: Some(json!({ "tool": "schedule", "cron": "*/5 * * * *" })),
-            raw_output: None,
-            is_background_meta: false,
-        },
-        now,
-    );
-    assert_eq!(agg.active_background_count(), 2);
-    assert_eq!(agg.active_agent_background_count(), 1);
-
-    // Disconnecting the parent's own ACP subprocess fails the in-agent tool ONLY,
-    // preserving the independently running orchestrated child session.
-    let disconnect_events = agg.on_agent_disconnected();
-    assert!(disconnect_events.iter().any(|e| matches!(
-        e,
-        SemanticEvent::BackgroundTaskSettled {
-            task_id,
-            status: BackgroundTaskStatus::Failed
-        } if task_id == "in-agent-sched-1"
-    )));
-    assert!(!disconnect_events.iter().any(|e| matches!(
-        e,
-        SemanticEvent::BackgroundTaskSettled { task_id, .. } if task_id == "child-orch-1"
-    )));
-    let remaining = agg.background_tasks_snapshot();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].id, "child-orch-1");
-    assert_eq!(remaining[0].status, BackgroundTaskStatus::Running);
+    cx.shutdown().await;
 }
 
 #[tokio::test]
-async fn soft_yielded_child_switch_provider_emits_cancelled_child_completed() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (_rel_tx, rel_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "child-bg-switch".into(),
-                title: "schedule wait".into(),
-                reply: "Running detached job.".into(),
-                release_rx: rel_rx,
-            },
-        )
+async fn per_task_cancel_handles_running_idle_delegated_and_early_cold_child() {
+    let mut cx = Cx::new(None).await;
+    let (p_tx, p_rx) = oneshot::channel();
+    let (p_rel_tx, p_rel_rx) = oneshot::channel();
+    let (c_tx, c_rx) = oneshot::channel();
+    let (_c_rel_tx, c_rel_rx) = oneshot::channel();
+    let (w_tx, w_rx) = oneshot::channel();
+    let (_w_rel_tx, w_rel_rx) = oneshot::channel();
+    let (_cold_rel_tx, cold_rel_rx) = oneshot::channel();
+
+    let f = &cx.factory;
+    f.push_blocked("acp-1", "Parent alive!", Some(p_tx), p_rel_rx)
         .await;
+    f.push_blocked("acp-2", "Cancel child", Some(c_tx), c_rel_rx)
+        .await;
+    f.push_blocked("acp-3", "Cancel delegated", Some(w_tx), w_rel_rx)
+        .await;
+    f.push_blocked("acp-4", "Cancel early cold", None, cold_rel_rx)
+        .await;
+    cx.hydrate("parent-live", "Live Parent").await;
+    cx.hydrate("worker-existing", "Standalone Worker").await;
 
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-sw", "Parent").await;
-
-    let child_id =
-        dispatch_child(&engine, &mut rx, "d-sw", "parent-sw", "Run bg", Some(false)).await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
+    // 1. Running spawned child cancelled while parent is busy: parent undisturbed.
+    cx.prompt("p-live", "parent-live", "Keep working").await;
+    p_rx.await.expect("parent started");
+    let child_id = cx
+        .dispatch_child("disp-c", "parent-live", "Slow job", Some(false))
+        .await;
+    c_rx.await.expect("child started");
+    cx.cancel_bg("cancel-child", "parent-live", &child_id).await;
     assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-sw-run", "parent-sw").await),
-        1
+        cx.wait_child_completed(&child_id).await.payload["status"],
+        "cancelled"
     );
+    assert_eq!(cx.factory.cancels_for("acp-1").await, 0);
+    assert_eq!(cx.factory.cancels_for("acp-2").await, 1);
 
-    send(
-        &engine,
-        "sw-1",
-        "session.switch_provider",
-        json!({ "sessionId": child_id, "targetAgentId": "codex" }),
-    )
-    .await;
-    let ev = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
-    })
-    .await;
-    assert_eq!(ev.payload["status"], "cancelled");
-    assert!(ev.payload["summary"]
-        .as_str()
-        .unwrap()
-        .contains("Provider switch"));
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-sw-after", "parent-sw").await),
-        0
-    );
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn soft_yielded_child_manual_compact_emits_cancelled_child_completed() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    let (_rel_tx, rel_rx) = oneshot::channel();
-    factory
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "child-bg-compact".into(),
-                title: "schedule wait".into(),
-                reply: "Running detached job.".into(),
-                release_rx: rel_rx,
-            },
-        )
+    // 2. Re-cancelling the now-idle child returns `not_found` and leaves `isQueuePaused == false`.
+    cx.cancel_bg("cancel-idle-c", "parent-live", &child_id)
         .await;
-    // Compaction summary prompt on the fresh ACP session ("acp-2").
-    factory
-        .push(
-            "acp-2",
-            PromptScript::Immediate {
-                reply: "Compacted summary.".into(),
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-cmp", "Parent").await;
-
-    let child_id = dispatch_child(
-        &engine,
-        &mut rx,
-        "d-cmp",
-        "parent-cmp",
-        "Run bg",
-        Some(false),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-cmp-run", "parent-cmp").await),
-        1
-    );
-
-    send(
-        &engine,
-        "cmp-1",
-        "session.compact",
-        json!({ "sessionId": child_id }),
-    )
-    .await;
-    let ev = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
-    })
-    .await;
-    assert_eq!(ev.payload["status"], "cancelled");
-    assert!(ev.payload["summary"]
-        .as_str()
-        .unwrap()
-        .contains("Session compaction"));
-    assert_eq!(
-        bg_len(&snapshot(&engine, &mut rx, "sub-cmp-after", "parent-cmp").await),
-        0
-    );
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn soft_yielded_child_superseded_by_foreground_turn_and_grandchild_wakeup() {
-    // Part A: Standalone delegated session (`parent_session_id == None`) soft-yields Turn 1,
-    // then receives an unrelated foreground `prompt.send` -> Turn 1's completion is emitted
-    // with Turn 1's summary rather than silently dropped.
-    let factory_a = Arc::new(ScriptedAcpFactory::new());
-    let (_rel_tx, rel_rx) = oneshot::channel();
-    factory_a
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "bg-sup-a".into(),
-                title: "schedule bg".into(),
-                reply: "Turn 1 delegated result.".into(),
-                release_rx: rel_rx,
-            },
-        )
-        .await;
-    factory_a
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Unrelated Turn 2 foreground reply.".into(),
-            },
-        )
-        .await;
-
-    let engine_a = make_engine(Arc::clone(&factory_a)).await;
-    let mut rx_a = engine_a.subscribe_events();
-    hydrate(&engine_a, "parent-a", "Parent A").await;
-    hydrate(&engine_a, "worker-a", "Standalone Worker A").await;
-
-    send(
-        &engine_a,
-        "disp-a",
-        "orchestration.send_to_session",
-        json!({
-            "callerNodeId": "node-desktop-1",
-            "callerSessionId": "parent-a",
-            "sessionId": "worker-a",
-            "prompt": "Run delegated bg",
-            "notifyParentOnComplete": false
-        }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_a, "disp-a").await;
-    let _ = next_matching(&mut rx_a, |e| is_idle_delta(e, "worker-a")).await;
-
-    send(
-        &engine_a,
-        "fg-a",
-        "prompt.send",
-        json!({ "sessionId": "worker-a", "prompt": "New unrelated user turn" }),
-    )
-    .await;
-    let ev_a = next_matching(&mut rx_a, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == "worker-a"
-    })
-    .await;
-    assert_eq!(ev_a.payload["status"], "completed");
-    assert_eq!(ev_a.payload["parentSessionId"], "parent-a");
-    assert_eq!(ev_a.payload["summary"], "Turn 1 delegated result.");
-    assert_eq!(
-        bg_len(&snapshot(&engine_a, &mut rx_a, "sub-a-after", "parent-a").await),
-        0
-    );
-    engine_a.shutdown().await;
-
-    // Part B: Middle-tier child orchestrator soft-yields Turn 1 (`notifyParentOnComplete: true`),
-    // then wakes up on a grandchild `orchestration.child_completed` notification -> preserves
-    // the unsettled parent target and emits Turn 2's synthesized summary to the grandparent.
-    let factory_b = Arc::new(ScriptedAcpFactory::new());
-    let (_rel_b_tx, rel_b_rx) = oneshot::channel();
-    factory_b
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackground {
-                tool_call_id: "bg-mid-b".into(),
-                title: "schedule wait grandchild".into(),
-                reply: "Waiting for grandchild.".into(),
-                release_rx: rel_b_rx,
-            },
-        )
-        .await;
-    factory_b
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Final synthesized report from grandchild.".into(),
-            },
-        )
-        .await;
-    // Grandparent wakeup turn ("acp-2").
-    factory_b
-        .push(
-            "acp-2",
-            PromptScript::Immediate {
-                reply: "Grandparent received synthesis.".into(),
-            },
-        )
-        .await;
-
-    let engine_b = make_engine(Arc::clone(&factory_b)).await;
-    let mut rx_b = engine_b.subscribe_events();
-    hydrate(&engine_b, "grandparent-b", "Grandparent").await;
-
-    let mid_id = dispatch_child(
-        &engine_b,
-        &mut rx_b,
-        "disp-mid",
-        "grandparent-b",
-        "Coordinate grandchild",
-        Some(true),
-    )
-    .await;
-    let _ = next_matching(&mut rx_b, |e| is_idle_delta(e, &mid_id)).await;
-
-    // Deliver inbound grandchild completion notification to soft-yielded middle-tier child.
-    send(
-        &engine_b,
-        "gc-done",
-        "orchestration.child_completed",
-        json!({
-            "parentNodeId": "node-desktop-1",
-            "parentSessionId": mid_id,
-            "childSessionId": "grandchild-1",
-            "sourceNodeId": "node-worker-9",
-            "sourceSessionId": "grandchild-1",
-            "status": "completed",
-            "summary": "Grandchild finished.",
-            "completedAt": "2026-12-26T02:05:00Z",
-            "notifyParentOnComplete": true
-        }),
-    )
-    .await;
-
-    let ev_b = next_matching(&mut rx_b, |e| {
-        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == mid_id
-    })
-    .await;
-    assert_eq!(ev_b.payload["parentSessionId"], "grandparent-b");
-    assert_eq!(ev_b.payload["status"], "completed");
-    assert_eq!(ev_b.payload["notifyParentOnComplete"], true);
-    assert_eq!(
-        ev_b.payload["summary"],
-        "Final synthesized report from grandchild."
-    );
-    let _ = next_matching(&mut rx_b, |e| is_idle_delta(e, "grandparent-b")).await;
-    let gp_prompts = factory_b.prompts_for("acp-2").await;
-    assert_eq!(gp_prompts.len(), 1);
-    assert!(gp_prompts[0].contains("Final synthesized report from grandchild."));
-    engine_b.shutdown().await;
-}
-
-#[tokio::test]
-async fn per_task_cancel_of_idle_child_returns_not_found_without_pausing_queue() {
-    let factory = Arc::new(ScriptedAcpFactory::new());
-    factory
-        .push(
-            "acp-1",
-            PromptScript::Immediate {
-                reply: "Child already finished.".into(),
-            },
-        )
-        .await;
-
-    let engine = make_engine(Arc::clone(&factory)).await;
-    let mut rx = engine.subscribe_events();
-    hydrate(&engine, "parent-idle-c", "Parent").await;
-
-    let child_id = dispatch_child(
-        &engine,
-        &mut rx,
-        "disp-idle-c",
-        "parent-idle-c",
-        "Quick task",
-        Some(false),
-    )
-    .await;
-    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
-    let _ = next_matching(&mut rx, |e| {
-        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
-    })
-    .await;
-
-    // Cancelling the already-idle child must return `not_found` and leave `isQueuePaused == false`.
-    send(
-        &engine,
-        "cancel-idle-c",
-        "session.background_task.cancel",
-        json!({ "sessionId": "parent-idle-c", "taskId": child_id }),
-    )
-    .await;
-    let err = next_matching(&mut rx, |e| {
+    let err = next_matching(&mut cx.rx, |e| {
         e.message_type == "error" && e.correlation_id.as_deref() == Some("cancel-idle-c")
     })
     .await;
     assert_eq!(err.payload["code"], "not_found");
+    assert_eq!(
+        cx.snapshot("sub-idle-c", &child_id).await.payload["isQueuePaused"],
+        false
+    );
 
-    let child_snap = snapshot(&engine, &mut rx, "sub-idle-c", &child_id).await;
-    assert_eq!(child_snap.payload["isQueuePaused"], false);
-    engine.shutdown().await;
+    // 3. Standalone delegated session (`parent_session_id == None`) cancels cleanly.
+    cx.send("disp-existing", "orchestration.send_to_session", json!({
+        "callerNodeId": "node-desktop-1", "callerSessionId": "parent-live",
+        "sessionId": "worker-existing", "prompt": "Run delegated", "notifyParentOnComplete": false
+    })).await;
+    let _ = cx.wait_ack("disp-existing").await;
+    w_rx.await.expect("worker started");
+    cx.cancel_bg("cancel-existing", "parent-live", "worker-existing")
+        .await;
+    assert_eq!(
+        cx.wait_child_completed("worker-existing").await.payload["status"],
+        "cancelled"
+    );
+    assert_eq!(cx.factory.cancels_for("acp-3").await, 1);
+
+    // 4. R1 regression: cancelling a cold child IMMEDIATELY after `ack` still emits `cancelled`.
+    let cold_id = cx
+        .dispatch_child("disp-cold", "parent-live", "Cold job", Some(false))
+        .await;
+    cx.cancel_bg("cancel-cold", "parent-live", &cold_id).await;
+    assert_eq!(
+        cx.wait_child_completed(&cold_id).await.payload["status"],
+        "cancelled"
+    );
+
+    p_rel_tx.send(()).unwrap();
+    cx.wait_idle("parent-live").await;
+    assert_eq!(cx.bg_count("sub-live-end", "parent-live").await, 0);
+    cx.shutdown().await;
+}
+
+#[tokio::test]
+async fn soft_yielded_child_interruptions_emit_terminal_child_completed() {
+    let mut cx = Cx::new(None).await;
+    let (fail_tx, fail_rx) = oneshot::channel();
+    let (eof_tx, eof_rx) = oneshot::channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    let (_sw_tx, sw_rx) = oneshot::channel();
+    let (_cmp_tx, cmp_rx) = oneshot::channel();
+    let f = &cx.factory;
+    f.push_detached("acp-1", "bg-fail", "bg1", None, fail_rx)
+        .await;
+    f.push_detached("acp-2", "bg-eof", "bg2", None, eof_rx)
+        .await;
+    f.push_detached("acp-3", "bg-cancel", "bg3", None, cancel_rx)
+        .await;
+    f.push_detached("acp-4", "bg-sw", "bg4", None, sw_rx).await;
+    f.push_detached("acp-5", "bg-cmp", "bg5", None, cmp_rx)
+        .await;
+    f.push_imm("acp-6", "Compacted summary.").await;
+    cx.hydrate("parent-soft", "Parent").await;
+
+    // (a) Detached RPC error -> `failed`
+    let c1 = cx
+        .dispatch_child("d1", "parent-soft", "bg1", Some(false))
+        .await;
+    cx.wait_idle(&c1).await;
+    fail_tx
+        .send(DetachedRelease::RpcError("upstream timer crashed".into()))
+        .unwrap();
+    cx.expect_child_terminal(&c1, "failed", "upstream timer crashed")
+        .await;
+    cx.wait_bg_empty("parent-soft").await;
+
+    // (b) Transport EOF (`PeerEvent::Closed`) -> `failed`
+    let c2 = cx
+        .dispatch_child("d2", "parent-soft", "bg2", Some(false))
+        .await;
+    cx.wait_idle(&c2).await;
+    eof_tx.send(DetachedRelease::DropTransport).unwrap();
+    cx.expect_child_terminal(&c2, "failed", "closed unexpectedly")
+        .await;
+    cx.wait_bg_empty("parent-soft").await;
+
+    // (c) `session.background_task.cancel` on soft-yielded local child -> `cancelled` + upstream cancel
+    let c3 = cx
+        .dispatch_child("d3", "parent-soft", "bg3", Some(false))
+        .await;
+    cx.wait_idle(&c3).await;
+    cx.cancel_bg("bg-cancel-c3", "parent-soft", &c3).await;
+    cx.expect_child_terminal(&c3, "cancelled", "").await;
+    assert_eq!(cx.factory.cancels_for("acp-3").await, 1);
+    assert_eq!(cx.bg_count("sub-c3", "parent-soft").await, 0);
+
+    // (d) `session.switch_provider` -> `cancelled`
+    let c4 = cx
+        .dispatch_child("d4", "parent-soft", "bg4", Some(false))
+        .await;
+    cx.wait_idle(&c4).await;
+    cx.send(
+        "sw-c4",
+        "session.switch_provider",
+        json!({ "sessionId": c4, "targetAgentId": "codex" }),
+    )
+    .await;
+    cx.expect_child_terminal(&c4, "cancelled", "Provider switch")
+        .await;
+    cx.wait_bg_empty("parent-soft").await;
+
+    // (e) `session.compact` -> `cancelled`
+    let c5 = cx
+        .dispatch_child("d5", "parent-soft", "bg5", Some(false))
+        .await;
+    cx.wait_idle(&c5).await;
+    cx.send("cmp-c5", "session.compact", json!({ "sessionId": c5 }))
+        .await;
+    cx.expect_child_terminal(&c5, "cancelled", "Session compaction")
+        .await;
+    cx.wait_bg_empty("parent-soft").await;
+
+    assert_eq!(cx.bg_count("sub-soft-end", "parent-soft").await, 0);
+    cx.shutdown().await;
 }
 
 #[tokio::test]
 async fn soft_yielded_child_skips_post_turn_auto_compact_and_settles_pending_compact() {
-    // Part A: Track 2 `post_turn_auto_compact` safety net MUST NOT abort a live detached
-    // background job when the child turn soft-yields (`pending_compaction == None`,
-    // `context_used >= limit`); releasing the job completes cleanly.
-    let factory_a = Arc::new(ScriptedAcpFactory::new());
+    // Part A: Track 2 `post_turn_auto_compact` (`!yielded_to_background` guard) MUST NOT abort
+    // a live detached job when `pending_compaction == None` and `used >= limit`.
+    let mut cx_a = Cx::new(None).await;
+    let (seed_tx, seed_rx) = oneshot::channel();
+    let _ = seed_tx.send(DetachedRelease::EndTurn);
     let (rel_a_tx, rel_a_rx) = oneshot::channel();
-    // Seed `context_used = 800, context_size = 1000` on an initial turn while auto-compact
-    // is disabled, then enable `postTurnAutoCompact: true, budgetPercent: 50` via `session.update`
-    // so Turn 2 enters `settle_turn_result` with `pending_compaction == None` and `used >= limit`.
-    factory_a
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackgroundControlled {
-                tool_call_id: "bg-seed-usage".into(),
-                title: "schedule seed".into(),
-                reply: "Seeded usage.".into(),
-                usage: Some((800, 1000)),
-                release_rx: {
-                    let (tx, rx) = oneshot::channel();
-                    let _ = tx.send(DetachedRelease::EndTurn);
-                    rx
-                },
-            },
-        )
+    cx_a.factory
+        .push_detached("acp-1", "bg-seed", "Seeded.", Some((800, 1000)), seed_rx)
         .await;
-    factory_a
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackgroundControlled {
-                tool_call_id: "bg-auto-compact".into(),
-                title: "schedule long job".into(),
-                reply: "Background job active.".into(),
-                usage: None,
-                release_rx: rel_a_rx,
-            },
-        )
+    cx_a.factory
+        .push_detached("acp-1", "bg-keep", "Background active.", None, rel_a_rx)
         .await;
-
-    let engine_a = make_engine(Arc::clone(&factory_a)).await;
-    let mut rx_a = engine_a.subscribe_events();
-    hydrate(&engine_a, "parent-ac", "Parent AutoCompact").await;
-    send(
-        &engine_a,
-        "create-child-ac",
-        "session.create",
-        json!({
-            "sessionId": "child-ac",
-            "title": "Child AutoCompact",
-            "workspacePath": "/repo",
-            "agentId": "agy",
-            "parentSessionId": "parent-ac"
-        }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_a, "create-child-ac").await;
-
-    // Seed usage (800/1000) with auto-compact off.
-    send(
-        &engine_a,
-        "seed-child-ac",
-        "prompt.send",
-        json!({ "sessionId": "child-ac", "prompt": "Seed context usage" }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_a, "seed-child-ac").await;
-    let _ = next_matching(&mut rx_a, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == "child-ac"
-    })
-    .await;
-
-    // Enable Track 2 post-turn auto-compact (`limit = 500 < 800`).
-    send(
-        &engine_a,
-        "upd-child-ac",
-        "session.update",
-        json!({
-            "sessionId": "child-ac",
-            "compactionPolicy": {
-                "postTurnAutoCompact": true,
-                "budgetPercent": 50
-            }
-        }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_a, "upd-child-ac").await;
-
-    send(
-        &engine_a,
-        "send-child-ac",
-        "prompt.send",
-        json!({ "sessionId": "child-ac", "prompt": "Start detached job" }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_a, "send-child-ac").await;
-    let _ = next_matching(&mut rx_a, |e| is_idle_delta(e, "child-ac")).await;
-
-    // Detached job is STILL running (not killed by post-turn auto-compact).
-    let parent_snap_mid = snapshot(&engine_a, &mut rx_a, "sub-ac-mid", "parent-ac").await;
-    assert_eq!(bg_len(&parent_snap_mid), 1);
-
-    // Releasing the detached job completes the child cleanly.
+    cx_a.hydrate("parent-ac", "Parent").await;
+    cx_a.send("mk-ac", "session.create", json!({ "sessionId": "child-ac", "title": "Child", "workspacePath": "/repo", "agentId": "agy", "parentSessionId": "parent-ac" })).await;
+    let _ = cx_a.wait_ack("mk-ac").await;
+    cx_a.prompt("seed-ac", "child-ac", "Seed usage").await;
+    let _ = cx_a.wait_child_completed("child-ac").await;
+    cx_a.send("upd-ac", "session.update", json!({ "sessionId": "child-ac", "compactionPolicy": { "postTurnAutoCompact": true, "budgetPercent": 50 } })).await;
+    let _ = cx_a.wait_ack("upd-ac").await;
+    cx_a.prompt("run-ac", "child-ac", "Start bg").await;
+    cx_a.wait_idle("child-ac").await;
+    assert_eq!(cx_a.bg_count("sub-ac-mid", "parent-ac").await, 1);
     rel_a_tx.send(DetachedRelease::EndTurn).unwrap();
-    let ev_a = next_matching(&mut rx_a, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == "child-ac"
-    })
-    .await;
-    assert_eq!(ev_a.payload["status"], "completed");
-    assert_eq!(ev_a.payload["summary"], "Background job active.");
-    engine_a.shutdown().await;
+    cx_a.expect_child_terminal("child-ac", "completed", "Background active.")
+        .await;
+    cx_a.shutdown().await;
 
-    // Part B: Mid-turn `pending_compaction` armed before soft-yield (`postTurnAutoCompact: true,
-    // budgetPercent: 50` with long grace so soft-yield hits `settle_turn_result` while
-    // `pending_compaction` is set) supersedes the detached waiter AND emits
-    // `orchestration.child_completed(cancelled)`.
-    let factory_b = Arc::new(ScriptedAcpFactory::new());
+    // Part B: Mid-turn `pending_compaction` armed before soft-yield supersedes the detached
+    // waiter and emits `orchestration.child_completed(cancelled)`.
+    let mut cx_b = Cx::new(Some(Duration::from_secs(5))).await;
     let (_rel_b_tx, rel_b_rx) = oneshot::channel();
-    factory_b
-        .push(
-            "acp-1",
-            PromptScript::DetachedBackgroundControlled {
-                tool_call_id: "bg-pending-compact".into(),
-                title: "schedule wait".into(),
-                reply: "Yielding with pending compact.".into(),
-                usage: Some((800, 1000)),
-                release_rx: rel_b_rx,
-            },
-        )
+    cx_b.factory
+        .push_detached("acp-1", "bg-pc", "Yielding.", Some((800, 1000)), rel_b_rx)
         .await;
-    // Compaction summarizer prompt on "acp-2".
-    factory_b
-        .push(
-            "acp-2",
-            PromptScript::Immediate {
-                reply: "Compacted summary.".into(),
-            },
-        )
+    cx_b.factory.push_imm("acp-2", "Compacted summary.").await;
+    cx_b.hydrate("parent-pc", "Parent").await;
+    cx_b.send("mk-pc", "session.create", json!({
+        "sessionId": "child-pc", "title": "Child", "workspacePath": "/repo", "agentId": "agy",
+        "parentSessionId": "parent-pc", "compactionPolicy": { "postTurnAutoCompact": true, "budgetPercent": 50 }
+    })).await;
+    let _ = cx_b.wait_ack("mk-pc").await;
+    cx_b.prompt("run-pc", "child-pc", "Run bg").await;
+    cx_b.expect_child_terminal("child-pc", "cancelled", "Session compaction")
         .await;
-
-    let mut rt_b = crate::config::RuntimeConfig::default();
-    rt_b.timeouts.background_yield_debounce = Duration::from_millis(20);
-    rt_b.timeouts.mid_turn_auto_compact_grace = Duration::from_secs(5);
-    let engine_b = AcpdEngine::with_transport_factory(
-        EngineConfig {
-            node_id: "node-desktop-1".to_string(),
-            node_name: "Test Node".to_string(),
-            node_kind: NodeKind::Desktop,
-            providers_dir: None,
-            manifests: vec![fake_manifest("agy")],
-            coalesce_window_ms: 1,
-            runtime: rt_b,
-            ..EngineConfig::default()
-        },
-        factory_b,
-    )
-    .await
-    .expect("create engine_b");
-    let mut rx_b = engine_b.subscribe_events();
-    hydrate(&engine_b, "parent-pc", "Parent PendingCompact").await;
-    send(
-        &engine_b,
-        "create-child-pc",
-        "session.create",
-        json!({
-            "sessionId": "child-pc",
-            "title": "Child PendingCompact",
-            "workspacePath": "/repo",
-            "agentId": "agy",
-            "parentSessionId": "parent-pc",
-            "compactionPolicy": {
-                "postTurnAutoCompact": true,
-                "budgetPercent": 50
-            }
-        }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_b, "create-child-pc").await;
-
-    send(
-        &engine_b,
-        "send-child-pc",
-        "prompt.send",
-        json!({ "sessionId": "child-pc", "prompt": "Run bg with pending auto-compact" }),
-    )
-    .await;
-    let _ = wait_ack(&mut rx_b, "send-child-pc").await;
-
-    let ev_b = next_matching(&mut rx_b, |e| {
-        e.message_type == "orchestration.child_completed"
-            && e.payload["childSessionId"] == "child-pc"
-    })
-    .await;
-    assert_eq!(ev_b.payload["status"], "cancelled");
-    assert!(ev_b.payload["summary"]
-        .as_str()
-        .unwrap()
-        .contains("Session compaction"));
-    let _ = next_matching(&mut rx_b, |e| {
-        e.message_type == "session.delta"
-            && e.payload["sessionId"] == "parent-pc"
-            && e.payload["ops"].as_array().is_some_and(|ops| {
-                ops.iter().any(|op| {
-                    op["op"] == "background_tasks_replace"
-                        && op["tasks"].as_array().is_some_and(Vec::is_empty)
-                })
-            })
-    })
-    .await;
-    assert_eq!(
-        bg_len(&snapshot(&engine_b, &mut rx_b, "sub-pc-after", "parent-pc").await),
-        0
-    );
-    engine_b.shutdown().await;
+    cx_b.wait_bg_empty("parent-pc").await;
+    assert_eq!(cx_b.bg_count("sub-pc-end", "parent-pc").await, 0);
+    cx_b.shutdown().await;
 }
