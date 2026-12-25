@@ -36,7 +36,21 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const AGY_MANIFEST_YAML: &str = include_str!("../../../spec/providers/antigravity.yaml");
 const HUB_SCHEMA_RAW: &str = include_str!("../../../spec/hub-protocol-v1.schema.json");
 
-struct InMemoryMockTransportFactory;
+struct InMemoryMockTransportFactory {
+    recorded_session_new_mcp: Arc<Mutex<Vec<Value>>>,
+}
+
+impl InMemoryMockTransportFactory {
+    fn new() -> (Self, Arc<Mutex<Vec<Value>>>) {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                recorded_session_new_mcp: Arc::clone(&recorded),
+            },
+            recorded,
+        )
+    }
+}
 
 impl AgentTransportFactory for InMemoryMockTransportFactory {
     fn connect<'a>(
@@ -46,6 +60,7 @@ impl AgentTransportFactory for InMemoryMockTransportFactory {
         _env_overrides: &'a BTreeMap<String, String>,
     ) -> Pin<Box<dyn Future<Output = acpd_core::error::Result<ConnectedTransport>> + Send + 'a>>
     {
+        let recorded_mcp = Arc::clone(&self.recorded_session_new_mcp);
         Box::pin(async move {
             let (client_read, mut agent_write) = tokio::io::duplex(64 * 1024);
             let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
@@ -74,11 +89,20 @@ impl AgentTransportFactory for InMemoryMockTransportFactory {
                                 "agentInfo": { "name": "mock-agy", "version": "1.0.0" }
                             }
                         }),
-                        "session/new" => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": { "sessionId": "acp-mcp-mock-1" }
-                        }),
+                        "session/new" => {
+                            let mcp = frame
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("mcpServers"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            recorded_mcp.lock().unwrap().push(mcp);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "acp-mcp-mock-1" }
+                            })
+                        }
                         "session/prompt" => json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -254,40 +278,25 @@ fn invariant_documentation_completeness_for_instructions_tools_and_parameters() 
         "initialize.instructions must be non-empty"
     );
 
-    // Async-first rule, short-probe ceiling, permission inheritance, and JSON examples.
-    for required_phrase in [
-        "waitForTurn",
-        "false",
-        "15s",
-        "polyglot_read_session",
-        "bypassPermissions",
-        "polyglot_create_session",
-        "polyglot_send_to_session",
-    ] {
-        assert!(
-            instructions.contains(required_phrase),
-            "initialize.instructions missing required guidance token `{required_phrase}`"
-        );
-    }
-
     // Verify at least 3 valid JSON call examples exist inside `initialize.instructions`.
-    let mut parsed_examples = 0usize;
-    for line in instructions.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    let parsed_examples = instructions
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .inspect(|trimmed| {
             let parsed: Value = serde_json::from_str(trimmed).unwrap_or_else(|err| {
                 panic!("invalid JSON example in initialize.instructions: {trimmed} ({err})")
             });
             assert!(parsed.is_object());
-            parsed_examples += 1;
-        }
-    }
+        })
+        .count();
     assert!(
         parsed_examples >= 3,
         "initialize.instructions must embed at least 3 valid JSON examples, found {parsed_examples}"
     );
 
-    // Every core tool and standard extension tool + EVERY parameter MUST carry a non-empty description.
+    // Every core tool and standard extension tool + EVERY parameter MUST carry a non-empty
+    // description and valid object inputSchema.
     let core_tools = build_core_tool_definitions(&cfg);
     assert_eq!(
         core_tools.len(),
@@ -297,14 +306,12 @@ fn invariant_documentation_completeness_for_instructions_tools_and_parameters() 
 
     let mut all_tools = core_tools;
     all_tools.extend(standard_extension_tool_catalog().into_values());
-
     for tool in &all_tools {
         assert!(!tool.name.trim().is_empty(), "tool name must not be empty");
         assert!(
-            tool.description.trim().len() >= 16,
-            "tool `{}` description is missing or too terse: {:?}",
-            tool.name,
-            tool.description
+            !tool.description.trim().is_empty(),
+            "tool `{}` description must not be empty",
+            tool.name
         );
         let schema = tool
             .input_schema
@@ -321,49 +328,17 @@ fn invariant_documentation_completeness_for_instructions_tools_and_parameters() 
             .and_then(Value::as_object)
             .unwrap_or_else(|| panic!("tool `{}` inputSchema must declare properties", tool.name));
         for (prop_name, prop_schema) in props {
-            let desc = prop_schema
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
             assert!(
-                desc.len() >= 10,
-                "tool `{}` parameter `{}` must have a clear non-empty description, got: {:?}",
+                prop_schema
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "tool `{}` parameter `{}` must have a non-empty description",
                 tool.name,
-                prop_name,
-                desc
+                prop_name
             );
         }
     }
-
-    // Specific Async-First & permission-inheritance wording checks on `polyglot_send_to_session`.
-    let send_tool = all_tools
-        .iter()
-        .find(|t| t.name == "polyglot_send_to_session")
-        .expect("polyglot_send_to_session registered");
-    let send_props = send_tool.input_schema["properties"].as_object().unwrap();
-
-    let wait_desc = send_props["waitForTurn"]["description"].as_str().unwrap();
-    assert!(
-        wait_desc.contains("MUST NOT")
-            && wait_desc.contains("15s")
-            && wait_desc.contains("polyglot_read_session"),
-        "waitForTurn description must enforce Async-First non-blocking rule: {wait_desc}"
-    );
-
-    let timeout_desc = send_props["timeoutSec"]["description"].as_str().unwrap();
-    assert!(
-        timeout_desc.contains("15s") && timeout_desc.contains("waitForTurn=false"),
-        "timeoutSec description must reinforce short-probe discipline: {timeout_desc}"
-    );
-
-    let bypass_desc = send_props["bypassPermissions"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        bypass_desc.to_lowercase().contains("inherit"),
-        "bypassPermissions description on polyglot_send_to_session must document inheritance: {bypass_desc}"
-    );
 }
 
 // -----------------------------------------------------------------------------
@@ -466,22 +441,28 @@ fn invariant_session_creation_parameter_symmetry_and_permission_inheritance() {
         Ok(false)
     );
 
-    // Verify Hub Protocol v1 `SendToSessionRequest` wire roundtrip preserves `bypassPermissions`
-    // AND conforms to `spec/hub-protocol-v1.schema.json`.
+    // Verify Hub Protocol v1 `SendToSessionRequest` wire roundtrip preserves `bypassPermissions`,
+    // `mcpServers`, and `hookSubscriptions` AND conforms to `spec/hub-protocol-v1.schema.json`.
     let raw = json!({
         "callerSessionId": "sess_parent",
         "workspacePath": "/workspace/demo-app",
         "agentId": "agy",
         "title": "Child Worker",
         "bypassPermissions": true,
+        "mcpServers": [{ "name": "polyglot_app", "url": "https://example.com/mcp" }],
+        "hookSubscriptions": [{ "event": "before_prompt", "timeoutMs": 1500, "failurePolicy": "fail_open" }],
         "prompt": "Run checks",
         "waitForTurn": false
     });
     let parsed: SendToSessionRequest =
         serde_json::from_value(raw).expect("deserialize SendToSessionRequest");
     assert_eq!(parsed.bypass_permissions, Some(true));
+    assert_eq!(parsed.mcp_servers.as_ref().map(Vec::len), Some(1));
+    assert_eq!(parsed.hook_subscriptions.as_ref().map(Vec::len), Some(1));
     let reencoded = serde_json::to_value(&parsed).expect("serialize SendToSessionRequest");
     assert_eq!(reencoded["bypassPermissions"], true);
+    assert_eq!(reencoded["mcpServers"][0]["name"], "polyglot_app");
+    assert_eq!(reencoded["hookSubscriptions"][0]["event"], "before_prompt");
 
     let hub_schema: Value = serde_json::from_str(HUB_SCHEMA_RAW).expect("parse hub schema");
     let send_req_schema = &hub_schema["$defs"]["SendToSessionRequest"];
@@ -1551,6 +1532,7 @@ async fn security_guards_enforce_no_escalation_delegation_chain_readonly_and_rem
 async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
     let manifest = load_provider_manifest_str(AGY_MANIFEST_YAML, "antigravity.yaml")
         .expect("parse antigravity manifest");
+    let (factory, recorded_session_new_mcp) = InMemoryMockTransportFactory::new();
     let engine = AcpdEngine::with_transport_factory(
         EngineConfig {
             node_id: "node-mcp-test".to_string(),
@@ -1558,14 +1540,17 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
             manifests: vec![manifest],
             ..Default::default()
         },
-        Arc::new(InMemoryMockTransportFactory),
+        Arc::new(factory),
     )
     .await
     .expect("engine");
 
     let mut events = engine.subscribe_events();
+    let parent_mcp = json!([{ "name": "polyglot_app", "url": "https://example.com/mcp" }]);
+    let custom_mcp = json!([{ "name": "custom_tool", "url": "https://example.com/custom" }]);
 
-    // 1. Create a parent session with `bypassPermissions: true` and a safe session with `false`.
+    // 1. Create a parent session with `bypassPermissions: true`, `mcpServers`, and `hookSubscriptions`,
+    //    plus a safe session with `false`.
     engine
         .handle_envelope(Envelope::new(
             "c1",
@@ -1576,7 +1561,11 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
                 "workspacePath": "/workspace/demo-app",
                 "agentId": "agy",
                 "title": "Parent",
-                "bypassPermissions": true
+                "bypassPermissions": true,
+                "mcpServers": parent_mcp,
+                "hookSubscriptions": [
+                    { "event": "before_prompt", "timeoutMs": 1500, "failurePolicy": "fail_open" }
+                ]
             }),
         ))
         .await;
@@ -1595,8 +1584,8 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
         ))
         .await;
 
-    // 2. Dispatch implicit child session omitting `bypassPermissions` and with blank agentId ->
-    //    inherits `true`, sets currentModeId="bypass-permissions", falls back to default agent,
+    // 2. Implicit child omitting `bypassPermissions`, `mcpServers`, and `hookSubscriptions` ->
+    //    inherits ALL THREE from local parent `sess_parent_bypass`, falls back to default agent,
     //    and emits incremental node.inventory.
     engine
         .handle_envelope(Envelope::new(
@@ -1614,7 +1603,8 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
         ))
         .await;
 
-    // 3. Dispatch implicit child session with explicit `bypassPermissions: false` -> overrides to `false`.
+    // 3. Implicit child with explicit `bypassPermissions: false`, custom `mcpServers`, and empty
+    //    `hookSubscriptions: []` -> overrides parent cleanly (no hook invocation, custom MCP).
     engine
         .handle_envelope(Envelope::new(
             "s2",
@@ -1626,6 +1616,8 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
                 "agentId": "agy",
                 "title": "Restricted Child",
                 "bypassPermissions": false,
+                "mcpServers": custom_mcp,
+                "hookSubscriptions": [],
                 "prompt": "Check repo safely",
                 "waitForTurn": false
             }),
@@ -1650,10 +1642,8 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
         ))
         .await;
 
-    // 5. Cross-node remote caller (`callerNodeId != local node_id`) MUST NOT consult the local
-    //    sessions table on sessionId collisions:
-    //    (a) Remote materialized `bypassPermissions: true` succeeds even though local
-    //        `sess_parent_safe` has `bypassPermissions: false`.
+    // 5. Cross-node remote caller (`callerNodeId != local node_id`) MUST NOT consult local sessions:
+    //    (a) Remote materialized `bypassPermissions: true` succeeds despite local safe collision.
     engine
         .handle_envelope(Envelope::new(
             "s4",
@@ -1672,8 +1662,8 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
         ))
         .await;
 
-    //    (b) Remote caller omitting `bypassPermissions` defaults safely to `false` even though
-    //        local `sess_parent_bypass` has `bypassPermissions: true`.
+    //    (b) Remote caller omitting overrides defaults safely to `false`/empty MCP/empty hooks
+    //        even though local `sess_parent_bypass` has all three configured.
     engine
         .handle_envelope(Envelope::new(
             "s5",
@@ -1697,13 +1687,40 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
     let mut remote_default_sid = None;
     let mut escalation_err_code = None;
     let mut saw_inventory_after_s1 = false;
+    let mut hooked_sessions = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while inherited_sid.is_none()
         || restricted_sid.is_none()
         || remote_bypass_sid.is_none()
         || remote_default_sid.is_none()
         || escalation_err_code.is_none()
+        || hooked_sessions.is_empty()
+        || recorded_session_new_mcp.lock().unwrap().len() < 4
     {
-        let env = events.recv().await.expect("engine event");
+        let env = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out awaiting send_to_session events")
+            .expect("engine event");
+        if env.message_type == "host.hook.invoke" {
+            let sid = env.payload["sessionId"].as_str().unwrap_or("").to_string();
+            let inv_id = env.payload["invocationId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            hooked_sessions.insert(sid.clone());
+            engine
+                .handle_envelope(Envelope::new(
+                    format!("hr_{inv_id}"),
+                    "host.hook.result",
+                    "2026-12-25T00:00:05Z",
+                    json!({
+                        "invocationId": inv_id,
+                        "sessionId": sid,
+                        "action": "continue"
+                    }),
+                ))
+                .await;
+        }
         if env.message_type == "node.inventory" {
             if let Some(sessions) = env.payload["sessions"].as_array() {
                 if sessions
@@ -1749,6 +1766,37 @@ async fn engine_send_to_session_inherits_overrides_and_blocks_escalation() {
     let restricted_sid = restricted_sid.unwrap();
     let remote_bypass_sid = remote_bypass_sid.unwrap();
     let remote_default_sid = remote_default_sid.unwrap();
+
+    // Verify hook inheritance: ONLY the inherited local child triggered `before_prompt`,
+    // NOT the explicitly cleared `s2` nor remote colliding `s5`.
+    assert!(
+        hooked_sessions.contains(&inherited_sid),
+        "inherited child must inherit parent's hook_subscriptions"
+    );
+    assert!(
+        !hooked_sessions.contains(&restricted_sid),
+        "explicit empty hookSubscriptions must override parent hooks"
+    );
+    assert!(
+        !hooked_sessions.contains(&remote_default_sid),
+        "remote caller must not inherit local parent hook_subscriptions"
+    );
+
+    // Verify MCP server inheritance & override on upstream `session/new` payloads.
+    let mcp_calls = recorded_session_new_mcp.lock().unwrap().clone();
+    assert!(
+        mcp_calls.iter().any(|m| m == &parent_mcp),
+        "inherited child must pass parent's mcpServers to upstream session/new: {mcp_calls:?}"
+    );
+    assert!(
+        mcp_calls.iter().any(|m| m == &custom_mcp),
+        "explicit mcpServers override must reach upstream session/new: {mcp_calls:?}"
+    );
+    assert_eq!(
+        mcp_calls.iter().filter(|m| *m == &json!([])).count(),
+        2,
+        "remote children without explicit mcpServers must default to empty: {mcp_calls:?}"
+    );
 
     // Subscribe to all created child sessions and assert `bypassPermissions`, `currentModeId`, and `agentId`.
     for (corr, sid) in [

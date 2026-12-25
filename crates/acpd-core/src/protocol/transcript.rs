@@ -105,6 +105,8 @@ pub struct PromptAttachmentSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptAttachmentInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub kind: ComposerAttachmentKind,
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,6 +775,9 @@ pub struct QueuedPromptRecord {
     pub config_overrides: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restore_config_after_turn: BTreeMap<String, String>,
+    /// Epoch milliseconds when this prompt was queued (`hub-protocol-v1.schema.json` `QueuedPromptItem`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }

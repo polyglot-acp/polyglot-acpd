@@ -4,7 +4,7 @@
 //! No code generation: native Rust types stay idiomatic while tests enforce schema and
 //! cross-repo golden fixture parity on every `cargo test`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use acpd_core::acp::JsonRpcFrame;
 use acpd_core::engine::{AcpdEngine, AgentTransportFactory, ConnectedTransport, EngineConfig};
-use acpd_core::hub::{EngineLaggedEvent, Envelope, InboundCommand, NodeKind};
+use acpd_core::hub::{EngineLaggedEvent, Envelope, NodeKind};
 use acpd_core::provider::{load_provider_manifest_str, ProviderManifest};
 use acpd_core::transport::JsonRpcPeer;
 use serde_json::{json, Value};
@@ -181,299 +181,262 @@ fn load_schema_and_golden() -> (Value, BTreeMap<String, Value>) {
     (schema, cases)
 }
 
-#[test]
-fn golden_hub_fixtures_validate_against_schema() {
-    let (schema, cases) = load_schema_and_golden();
-    assert!(!cases.is_empty(), "golden fixture suite must not be empty");
-    for (name, env_val) in &cases {
-        validate_against_schema(&schema, &schema, env_val, name)
-            .unwrap_or_else(|err| panic!("golden fixture `{name}` failed schema check: {err}"));
+fn is_omittable_default(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Bool(b) => !*b,
+        Value::Number(n) => n.as_u64() == Some(0) || n.as_i64() == Some(0),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+        Value::String(_) => false,
+    }
+}
+
+fn collect_json_subset_mismatches(
+    orig: &Value,
+    reencoded: &Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    match (orig, reencoded) {
+        (Value::Null, _) => {}
+        (Value::Object(o_map), Value::Object(r_map)) => {
+            for (k, v) in o_map {
+                if v.is_null() {
+                    continue;
+                }
+                let child_path = format!("{path}.{k}");
+                match r_map.get(k) {
+                    Some(rv) => collect_json_subset_mismatches(v, rv, &child_path, out),
+                    None if is_omittable_default(v) => {}
+                    None => out.push(format!(
+                        "{child_path}: non-default field dropped during round-trip (orig={v})"
+                    )),
+                }
+            }
+        }
+        (Value::Array(o_arr), Value::Array(r_arr)) => {
+            if o_arr.len() != r_arr.len() {
+                out.push(format!(
+                    "{path}: array length drifted ({} -> {})",
+                    o_arr.len(),
+                    r_arr.len()
+                ));
+                return;
+            }
+            for (i, (ov, rv)) in o_arr.iter().zip(r_arr.iter()).enumerate() {
+                collect_json_subset_mismatches(ov, rv, &format!("{path}[{i}]"), out);
+            }
+        }
+        (Value::Number(on), Value::Number(rn)) => {
+            let eq = on == rn
+                || (on.as_f64().is_some()
+                    && rn.as_f64().is_some()
+                    && (on.as_f64().unwrap() - rn.as_f64().unwrap()).abs() < 1e-9);
+            if !eq {
+                out.push(format!(
+                    "{path}: number mismatch orig={on} vs reencoded={rn}"
+                ));
+            }
+        }
+        _ => {
+            if orig != reencoded {
+                out.push(format!(
+                    "{path}: value drifted orig={orig} vs reencoded={reencoded}"
+                ));
+            }
+        }
+    }
+}
+
+fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
+    use acpd_core::hub::*;
+
+    // Try outbound event/result types first; otherwise decode as InboundCommand.
+    match msg_type {
+        "session.snapshot" => {
+            let typed: SessionSnapshotEvent =
+                serde_json::from_value(payload).expect("decode SessionSnapshotEvent");
+            serde_json::to_value(&typed).expect("encode SessionSnapshotEvent")
+        }
+        "session.delta" => {
+            let typed: SessionDelta = serde_json::from_value(payload).expect("decode SessionDelta");
+            serde_json::to_value(&typed).expect("encode SessionDelta")
+        }
+        "approval.requested" => {
+            let typed: ApprovalRequestedEvent =
+                serde_json::from_value(payload).expect("decode ApprovalRequestedEvent");
+            serde_json::to_value(&typed).expect("encode ApprovalRequestedEvent")
+        }
+        "node.inventory" => {
+            let typed: NodeInventory =
+                serde_json::from_value(payload).expect("decode NodeInventory");
+            serde_json::to_value(&typed).expect("encode NodeInventory")
+        }
+        "engine.lagged" => {
+            let typed: EngineLaggedEvent =
+                serde_json::from_value(payload).expect("decode EngineLaggedEvent");
+            serde_json::to_value(&typed).expect("encode EngineLaggedEvent")
+        }
+        "host.hook.invoke" => {
+            let typed: HostHookInvokeEvent =
+                serde_json::from_value(payload).expect("decode HostHookInvokeEvent");
+            serde_json::to_value(&typed).expect("encode HostHookInvokeEvent")
+        }
+        "session.mainline.reset.result" => {
+            let typed: SessionMainlineResetResult =
+                serde_json::from_value(payload).expect("decode SessionMainlineResetResult");
+            serde_json::to_value(&typed).expect("encode SessionMainlineResetResult")
+        }
+        "session.branch.disposed" => {
+            let typed: SessionBranchDisposedEvent =
+                serde_json::from_value(payload).expect("decode SessionBranchDisposedEvent");
+            serde_json::to_value(&typed).expect("encode SessionBranchDisposedEvent")
+        }
+        "session.branch.broadcast.result" => {
+            let typed: SessionBranchBroadcastResult =
+                serde_json::from_value(payload).expect("decode SessionBranchBroadcastResult");
+            serde_json::to_value(&typed).expect("encode SessionBranchBroadcastResult")
+        }
+        "session.branch.land.result" => {
+            let typed: SessionBranchLandResult =
+                serde_json::from_value(payload).expect("decode SessionBranchLandResult");
+            serde_json::to_value(&typed).expect("encode SessionBranchLandResult")
+        }
+        "session.branch.land_batch.result" => {
+            let typed: SessionBranchLandBatchResult =
+                serde_json::from_value(payload).expect("decode SessionBranchLandBatchResult");
+            serde_json::to_value(&typed).expect("encode SessionBranchLandBatchResult")
+        }
+        "session.branch.peek.result" => {
+            let typed: SessionBranchPeekResult =
+                serde_json::from_value(payload).expect("decode SessionBranchPeekResult");
+            serde_json::to_value(&typed).expect("encode SessionBranchPeekResult")
+        }
+        _ => {
+            let cmd = InboundCommand::parse(msg_type, payload)
+                .unwrap_or_else(|err| panic!("failed to parse inbound `{msg_type}`: {err:?}"));
+            match cmd {
+                InboundCommand::SessionCreate(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionSubscribe(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::PromptSend(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SendToSession(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::ApprovalDecide(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::NodeFileTransferInit(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::NodeFileTransferChunk(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::NodeFileTransferCommit(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::NodeFileTransferAbort(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionMainlineReset(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionMainlineUndoReset(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchDispose(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchBroadcast(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchFork(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchLand(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchLandBatch(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchCancel(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchPrune(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchPeek(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchSend(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchUpdate(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBranchRestore(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionSearch(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionCompact(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::HostHookResult(r) => serde_json::to_value(&r).unwrap(),
+                other => panic!("unhandled golden InboundCommand variant: {other:?}"),
+            }
+        }
     }
 }
 
 #[test]
-fn inbound_golden_fixtures_decode_without_dropping_fields() {
-    let (_schema, cases) = load_schema_and_golden();
-
-    // 1. Web pure-image prompt.send must preserve bytesBase64 and mimeType without dropping fields.
-    let img_env: Envelope =
-        serde_json::from_value(cases["prompt_send_web_image_only"].clone()).expect("env");
-    let orig_att_keys: BTreeSet<String> = img_env.payload["attachments"][0]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
-    let cmd = InboundCommand::parse(&img_env.message_type, img_env.payload)
-        .expect("parse prompt_send_web_image_only");
-    match cmd {
-        InboundCommand::PromptSend(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.prompt, "");
-            assert_eq!(req.attachments.len(), 1);
-            let att = &req.attachments[0];
-            assert_eq!(att.mime_type.as_deref(), Some("image/png"));
-            assert!(att.bytes_base64.as_deref().is_some_and(|s| s.len() > 20));
-            // Verify every non-metadata key from the golden attachment survived deserialization.
-            let reencoded = serde_json::to_value(att).expect("serialize attachment");
-            for key in ["kind", "displayName", "mimeType", "bytesBase64"] {
-                assert!(orig_att_keys.contains(key), "fixture missing {key}");
-                assert!(
-                    reencoded.get(key).is_some_and(|v| !v.is_null()),
-                    "acpd dropped golden attachment field `{key}`"
-                );
-            }
-        }
-        other => panic!("expected PromptSend, got {other:?}"),
-    }
-
-    // 2. Text + quote + file prompt.send.
-    let quote_env: Envelope =
-        serde_json::from_value(cases["prompt_send_text_and_quote"].clone()).expect("env");
-    let cmd = InboundCommand::parse(&quote_env.message_type, quote_env.payload)
-        .expect("parse prompt_send_text_and_quote");
-    match cmd {
-        InboundCommand::PromptSend(req) => {
-            assert_eq!(req.attachments.len(), 2);
-            assert_eq!(
-                req.attachments[0].quoted_text.as_deref(),
-                Some("Schema validation beats codegen.")
-            );
-            assert_eq!(
-                req.attachments[1].path.as_deref(),
-                Some("/repo/crates/acpd-core/src/hub.rs")
-            );
-        }
-        other => panic!("expected PromptSend, got {other:?}"),
-    }
-
-    // 3. session.subscribe with fromSeq.
-    let sub_env: Envelope =
-        serde_json::from_value(cases["session_subscribe_from_seq"].clone()).expect("env");
-    match InboundCommand::parse(&sub_env.message_type, sub_env.payload).expect("parse subscribe") {
-        InboundCommand::SessionSubscribe(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.from_seq, Some(147));
-        }
-        other => panic!("expected SessionSubscribe, got {other:?}"),
-    }
-
-    // 4. node.file.transfer.{init,chunk,commit,abort} round-trip decode.
-    let init_env: Envelope =
-        serde_json::from_value(cases["node_file_transfer_init"].clone()).expect("env");
-    match InboundCommand::parse(&init_env.message_type, init_env.payload).expect("parse init") {
-        InboundCommand::NodeFileTransferInit(req) => {
-            assert_eq!(req.transfer_id, "xfer_golden_001");
-            assert_eq!(req.filename, "design-spec.pdf");
-            assert_eq!(req.byte_size, 11);
-            assert_eq!(req.preferred_transport.as_deref(), Some("relay_chunked"));
-        }
-        other => panic!("expected NodeFileTransferInit, got {other:?}"),
-    }
-
-    let chunk_env: Envelope =
-        serde_json::from_value(cases["node_file_transfer_chunk"].clone()).expect("env");
-    match InboundCommand::parse(&chunk_env.message_type, chunk_env.payload).expect("parse chunk") {
-        InboundCommand::NodeFileTransferChunk(req) => {
-            assert_eq!(req.transfer_id, "xfer_golden_001");
-            assert_eq!(req.offset, 0);
-            assert_eq!(req.data_base64, "aGVsbG8gd29ybGQ=");
-            assert_eq!(req.is_last, Some(true));
-        }
-        other => panic!("expected NodeFileTransferChunk, got {other:?}"),
-    }
-
-    let commit_env: Envelope =
-        serde_json::from_value(cases["node_file_transfer_commit"].clone()).expect("env");
-    match InboundCommand::parse(&commit_env.message_type, commit_env.payload).expect("parse commit")
-    {
-        InboundCommand::NodeFileTransferCommit(req) => {
-            assert_eq!(req.transfer_id, "xfer_golden_001");
-            assert!(req.sha256.is_some());
-        }
-        other => panic!("expected NodeFileTransferCommit, got {other:?}"),
-    }
-
-    let abort_env: Envelope =
-        serde_json::from_value(cases["node_file_transfer_abort"].clone()).expect("env");
-    match InboundCommand::parse(&abort_env.message_type, abort_env.payload).expect("parse abort") {
-        InboundCommand::NodeFileTransferAbort(req) => {
-            assert_eq!(req.transfer_id, "xfer_golden_001");
-            assert_eq!(req.reason.as_deref(), Some("user_removed_attachment"));
-        }
-        other => panic!("expected NodeFileTransferAbort, got {other:?}"),
-    }
-
-    // 5. ADR 0007 multi-branch & autonomous extensions round-trip decode.
-    let rich_bc: Envelope =
-        serde_json::from_value(cases["session_branch_broadcast_rich"].clone()).expect("env");
-    match InboundCommand::parse(&rich_bc.message_type, rich_bc.payload).expect("parse broadcast") {
-        InboundCommand::SessionBranchBroadcast(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.targets.len(), 2);
-            assert_eq!(
-                req.targets[0]
-                    .config_overrides
-                    .get("model")
-                    .map(String::as_str),
-                Some("gemini-4-neon")
-            );
-            assert_eq!(
-                req.return_policy,
-                Some(acpd_core::hub::BranchReturnPolicy::AgentDecided)
-            );
-            assert_eq!(req.max_rounds, Some(2));
-        }
-        other => panic!("expected SessionBranchBroadcast, got {other:?}"),
-    }
-
-    let land_batch: Envelope =
-        serde_json::from_value(cases["session_branch_land_batch"].clone()).expect("env");
-    match InboundCommand::parse(&land_batch.message_type, land_batch.payload)
-        .expect("parse land_batch")
-    {
-        InboundCommand::SessionBranchLandBatch(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.branch_ids, vec!["br-agy-1", "br-deepseek-1"]);
-            assert!(!req.switch_adopted);
-            assert_eq!(req.landed_by, Some(acpd_core::hub::BranchLandedBy::User));
-            assert_eq!(
-                req.summary_texts.get("br-agy-1").map(String::as_str),
-                Some("Verified lock-free read path.")
-            );
-        }
-        other => panic!("expected SessionBranchLandBatch, got {other:?}"),
-    }
-
-    let cancel_env: Envelope =
-        serde_json::from_value(cases["session_branch_cancel"].clone()).expect("env");
-    match InboundCommand::parse(&cancel_env.message_type, cancel_env.payload).expect("parse cancel")
-    {
-        InboundCommand::SessionBranchCancel(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.branch_id, "br-deepseek-1");
-        }
-        other => panic!("expected SessionBranchCancel, got {other:?}"),
-    }
-
-    let search_env: Envelope =
-        serde_json::from_value(cases["session_search_branch_scope"].clone()).expect("env");
-    match InboundCommand::parse(&search_env.message_type, search_env.payload).expect("parse search")
-    {
-        InboundCommand::SessionSearch(req) => {
-            assert_eq!(req.query, "caching");
-            assert_eq!(req.scope, acpd_core::hub::SessionSearchScope::Branch);
-            assert_eq!(req.branch_id.as_deref(), Some("br-agy-1"));
-        }
-        other => panic!("expected SessionSearch, got {other:?}"),
-    }
-
-    // 6. ADR 0007 v2 wire extensions round-trip decode without dropping fields.
-    let reset_v2: Envelope =
-        serde_json::from_value(cases["session_mainline_reset_include_anchor"].clone())
-            .expect("env");
-    match InboundCommand::parse(&reset_v2.message_type, reset_v2.payload).expect("parse reset v2") {
-        InboundCommand::SessionMainlineReset(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.anchor_entry_id, "entry-u2");
-            assert!(req.include_anchor);
-            assert_eq!(req.reason.as_deref(), Some("rewind_user_turn"));
-        }
-        other => panic!("expected SessionMainlineReset, got {other:?}"),
-    }
-
-    let land_v2: Envelope =
-        serde_json::from_value(cases["session_branch_land_v2"].clone()).expect("env");
-    match InboundCommand::parse(&land_v2.message_type, land_v2.payload).expect("parse land v2") {
-        InboundCommand::SessionBranchLand(req) => {
-            assert_eq!(req.branch_id, "br-agy-1");
-            assert_eq!(req.merge_group_id.as_deref(), Some("mg-golden-0001"));
-            assert!(req.skip_summarization);
-        }
-        other => panic!("expected SessionBranchLand, got {other:?}"),
-    }
-
-    let land_batch_v2: Envelope =
-        serde_json::from_value(cases["session_branch_land_batch_v2"].clone()).expect("env");
-    match InboundCommand::parse(&land_batch_v2.message_type, land_batch_v2.payload)
-        .expect("parse land_batch v2")
-    {
-        InboundCommand::SessionBranchLandBatch(req) => {
-            assert_eq!(req.branch_ids, vec!["br-agy-1", "br-deepseek-1"]);
-            assert_eq!(req.merge_group_id.as_deref(), Some("mg-golden-0002"));
-            assert!(!req.skip_summarization);
-        }
-        other => panic!("expected SessionBranchLandBatch, got {other:?}"),
-    }
-
-    let reset_res_v2: acpd_core::hub::SessionMainlineResetResult =
-        serde_json::from_value(cases["session_mainline_reset_result_v2"]["payload"].clone())
-            .expect("decode reset result v2");
-    assert_eq!(reset_res_v2.unlanded_branch_ids, vec!["br-u1-1"]);
-    assert!(!reset_res_v2.no_op);
-
-    let reset_res_noop: acpd_core::hub::SessionMainlineResetResult =
-        serde_json::from_value(cases["session_mainline_reset_result_noop"]["payload"].clone())
-            .expect("decode reset result noop");
-    assert!(reset_res_noop.no_op);
-    assert_eq!(reset_res_noop.mainline_epoch, 0);
-
-    let land_res_v2: acpd_core::hub::SessionBranchLandResult =
-        serde_json::from_value(cases["session_branch_land_result_v2"]["payload"].clone())
-            .expect("decode land result v2");
-    assert_eq!(
-        land_res_v2.merge_group_id.as_deref(),
-        Some("mg-golden-0001")
+fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
+    let (schema, cases) = load_schema_and_golden();
+    assert!(
+        cases.len() >= 50,
+        "expected >= 50 golden fixtures, got {}",
+        cases.len()
     );
-    assert!(land_res_v2.summarized);
+    let mut saw_assistant_message = false;
+    let mut saw_mcp_servers = false;
+    let mut saw_hook_subscriptions = false;
+    let mut saw_host_hook_invoke = false;
 
-    let land_batch_res_v2: acpd_core::hub::SessionBranchLandBatchResult =
-        serde_json::from_value(cases["session_branch_land_batch_result_v2"]["payload"].clone())
-            .expect("decode land_batch result v2");
-    assert_eq!(
-        land_batch_res_v2.merge_group_id.as_deref(),
-        Some("mg-golden-0002")
+    let mut mismatches = Vec::new();
+    for (name, env_val) in &cases {
+        validate_against_schema(&schema, &schema, env_val, name)
+            .unwrap_or_else(|err| panic!("golden fixture `{name}` failed schema check: {err}"));
+
+        let mut env: Envelope = serde_json::from_value(env_val.clone())
+            .unwrap_or_else(|err| panic!("golden fixture `{name}` failed Envelope decode: {err}"));
+        let orig_payload = env.payload.clone();
+        let reencoded_payload = roundtrip_typed_payload(&env.message_type, env.payload);
+
+        if name == "session_snapshot_active" {
+            let snap: acpd_core::hub::SessionSnapshotEvent =
+                serde_json::from_value(reencoded_payload.clone()).expect("redecode snapshot");
+            saw_assistant_message = snap
+                .entries
+                .iter()
+                .any(|e| matches!(e, acpd_core::hub::TranscriptEntry::AssistantMessage { .. }));
+        }
+        if env.message_type == "host.hook.invoke" {
+            saw_host_hook_invoke = true;
+        }
+        if reencoded_payload
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            saw_mcp_servers = true;
+        }
+        if reencoded_payload
+            .get("hookSubscriptions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            saw_hook_subscriptions = true;
+        }
+
+        collect_json_subset_mismatches(
+            &orig_payload,
+            &reencoded_payload,
+            &format!("{name}.payload"),
+            &mut mismatches,
+        );
+
+        env.payload = reencoded_payload;
+        let reencoded_env = serde_json::to_value(&env).expect("re-encode Envelope");
+        if let Err(err) = validate_against_schema(
+            &schema,
+            &schema,
+            &reencoded_env,
+            &format!("{name}.roundtrip"),
+        ) {
+            mismatches.push(format!("schema({name}.roundtrip): {err}"));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "golden round-trip mismatches:\n{}",
+        mismatches.join("\n")
     );
-    assert!(land_batch_res_v2.items[0].summarized);
-    assert!(!land_batch_res_v2.items[1].summarized);
 
-    let delta_v2: acpd_core::hub::SessionDelta =
-        serde_json::from_value(cases["session_delta_v2_convergence_and_reset"]["payload"].clone())
-            .expect("decode delta v2");
-    assert_eq!(delta_v2.ops.len(), 3);
-
-    // 7. approval.decide.
-    let apr_env: Envelope =
-        serde_json::from_value(cases["approval_decide_allow"].clone()).expect("env");
-    match InboundCommand::parse(&apr_env.message_type, apr_env.payload).expect("parse approval") {
-        InboundCommand::ApprovalDecide(req) => {
-            assert_eq!(req.approval_id, "apr-golden-1");
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(req.decided_by_device_id.as_deref(), Some("web-client-1"));
-        }
-        other => panic!("expected ApprovalDecide, got {other:?}"),
-    }
-
-    // 8. ADR 0004 session.compact and CompactionEntry + extended SessionUsage delta round-trip.
-    let compact_env: Envelope =
-        serde_json::from_value(cases["session_compact_manual"].clone()).expect("env");
-    match InboundCommand::parse(&compact_env.message_type, compact_env.payload)
-        .expect("parse session.compact")
-    {
-        InboundCommand::SessionCompact(req) => {
-            assert_eq!(req.session_id, "sess-golden-1");
-            assert_eq!(
-                req.instructions.as_deref(),
-                Some("Keep open TODOs and protocol decisions.")
-            );
-            assert_eq!(req.trigger, Some(acpd_core::acp::CompactionTrigger::Manual));
-        }
-        other => panic!("expected SessionCompact, got {other:?}"),
-    }
-    let compact_delta: acpd_core::hub::SessionDelta =
-        serde_json::from_value(cases["session_delta_compaction_and_usage"]["payload"].clone())
-            .expect("decode compaction delta");
-    assert_eq!(compact_delta.ops.len(), 2);
+    assert!(
+        saw_assistant_message,
+        "golden suite must cover assistant_message in session.snapshot"
+    );
+    assert!(
+        saw_host_hook_invoke,
+        "golden suite must cover host.hook.invoke"
+    );
+    assert!(
+        saw_mcp_servers,
+        "golden suite must cover mcpServers wire payloads"
+    );
+    assert!(
+        saw_hook_subscriptions,
+        "golden suite must cover hookSubscriptions wire payloads"
+    );
 }
 
 struct RecordingMockTransportFactory {

@@ -1035,6 +1035,64 @@
         "action": "continue",
         "prompt": "Run unit tests"
       }
+    },
+    "session_create_with_mcp_and_hooks": {
+      "version": 1,
+      "id": "msg-golden-create-mcp-hooks-1",
+      "type": "session.create",
+      "timestamp": "2026-12-20T10:41:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "projectId": "proj-golden-1",
+        "workspacePath": "/repo",
+        "agentId": "agy",
+        "title": "Demo App Session",
+        "bypassPermissions": true,
+        "mcpServers": [
+          {
+            "name": "polyglot_app",
+            "url": "https://example.com/mcp"
+          }
+        ],
+        "hookSubscriptions": [
+          {
+            "event": "before_prompt",
+            "timeoutMs": 2000,
+            "failurePolicy": "fail_open"
+          }
+        ]
+      }
+    },
+    "orchestration_send_to_session_with_context": {
+      "version": 1,
+      "id": "msg-golden-send-to-session-1",
+      "type": "orchestration.send_to_session",
+      "timestamp": "2026-12-20T10:41:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "callerNodeId": "node-desktop-1",
+        "callerSessionId": "sess-golden-1",
+        "workspacePath": "/repo",
+        "agentId": "agy",
+        "title": "Delegated Audit",
+        "bypassPermissions": true,
+        "mcpServers": [
+          {
+            "name": "polyglot_app",
+            "url": "https://example.com/mcp"
+          }
+        ],
+        "hookSubscriptions": [
+          {
+            "event": "before_prompt",
+            "timeoutMs": 1500,
+            "failurePolicy": "fail_closed"
+          }
+        ],
+        "prompt": "Verify workspace status",
+        "waitForTurn": false,
+        "queueIfBusy": true
+      }
     }
   }
 }

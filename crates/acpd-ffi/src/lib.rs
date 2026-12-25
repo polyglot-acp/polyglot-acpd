@@ -217,6 +217,13 @@ unsafe fn read_optional_c_str(ptr: *const c_char) -> Result<Option<String>, Stri
 }
 
 fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
+    create_handle_with_factory(cfg, None)
+}
+
+fn create_handle_with_factory(
+    cfg: FfiEngineConfig,
+    transport_factory: Option<Arc<dyn acpd_core::engine::AgentTransportFactory>>,
+) -> Result<AcpdHandle, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(32)
@@ -249,7 +256,12 @@ fn create_handle_internal(cfg: FfiEngineConfig) -> Result<AcpdHandle, String> {
     };
 
     let engine = runtime
-        .block_on(AcpdEngine::new(engine_config))
+        .block_on(async move {
+            match transport_factory {
+                Some(factory) => AcpdEngine::with_transport_factory(engine_config, factory).await,
+                None => AcpdEngine::new(engine_config).await,
+            }
+        })
         .map_err(|e| e.to_string())?;
 
     let engine_sink = EventSink::new(None);
@@ -925,5 +937,356 @@ mod tests {
         let utf8_err_val: Value = serde_json::from_str(&utf8_err_str).unwrap();
         assert_eq!(utf8_err_val["ok"], false);
         assert_eq!(utf8_err_val["code"], -32602);
+    }
+
+    #[test]
+    fn c_abi_callback_parity_create_prompt_hook_cancel_and_lag_backbone() {
+        use std::collections::BTreeMap;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::mpsc;
+
+        use acpd_core::acp::JsonRpcFrame;
+        use acpd_core::engine::{AgentTransportFactory, ConnectedTransport};
+        use acpd_core::transport::JsonRpcPeer;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::sync::{oneshot, Notify};
+
+        struct CallbackState {
+            tx: mpsc::Sender<Value>,
+            /// Optional barrier to pause the callback worker thread on the next event so
+            /// we can deterministically overflow the engine's broadcast channel and verify
+            /// real `engine.lagged` delivery over the C-ABI push callback.
+            pause_gate: Mutex<(bool, bool)>,
+            pause_cv: Condvar,
+        }
+
+        extern "C" fn test_event_cb(event_json: *mut c_char, user_data: *mut c_void) {
+            let text = unsafe { take_c_string(event_json) };
+            let state = unsafe { &*(user_data as *const CallbackState) };
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                let _ = state.tx.send(parsed);
+            }
+            let mut gate = state.pause_gate.lock().unwrap();
+            if gate.0 {
+                gate.1 = true;
+                state.pause_cv.notify_all();
+                while gate.0 {
+                    gate = state.pause_cv.wait(gate).unwrap();
+                }
+            }
+        }
+
+        struct FfiMockFactory {
+            turn_started: Arc<Notify>,
+        }
+
+        impl AgentTransportFactory for FfiMockFactory {
+            fn connect<'a>(
+                &'a self,
+                _manifest: &'a ProviderManifest,
+                _working_dir: &'a str,
+                _env_overrides: &'a BTreeMap<String, String>,
+            ) -> Pin<
+                Box<dyn Future<Output = acpd_core::error::Result<ConnectedTransport>> + Send + 'a>,
+            > {
+                let turn_started = Arc::clone(&self.turn_started);
+                Box::pin(async move {
+                    let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+                    let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+                    let agent_write = Arc::new(tokio::sync::Mutex::new(agent_write));
+                    let cancel_tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<()>>>> =
+                        Arc::new(tokio::sync::Mutex::new(None));
+
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(&mut agent_read).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let frame: JsonRpcFrame = match serde_json::from_str(&line) {
+                                Ok(f) => f,
+                                Err(_) => continue,
+                            };
+                            let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                            match frame.method.as_deref() {
+                                Some("initialize") => {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "protocolVersion": 1,
+                                            "agentCapabilities": { "loadSession": false },
+                                            "agentInfo": { "name": "ffi-mock", "version": "1.0.0" }
+                                        }
+                                    });
+                                    let mut w = agent_write.lock().await;
+                                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                                }
+                                Some("session/new") => {
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "sessionId": "acp-ffi-1" }
+                                    });
+                                    let mut w = agent_write.lock().await;
+                                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                                }
+                                Some("session/cancel") => {
+                                    if let Some(tx) = cancel_tx.lock().await.take() {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                                Some("session/prompt") => {
+                                    let (tx, rx) = oneshot::channel();
+                                    *cancel_tx.lock().await = Some(tx);
+                                    let w = Arc::clone(&agent_write);
+                                    let started = Arc::clone(&turn_started);
+                                    tokio::spawn(async move {
+                                        let upd = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "acp-ffi-1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "Working..." }
+                                                }
+                                            }
+                                        });
+                                        {
+                                            let mut guard = w.lock().await;
+                                            let _ = guard
+                                                .write_all(format!("{upd}\n").as_bytes())
+                                                .await;
+                                        }
+                                        started.notify_one();
+                                        let _ = rx.await;
+                                        let done = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "cancelled" }
+                                        });
+                                        let mut guard = w.lock().await;
+                                        let _ =
+                                            guard.write_all(format!("{done}\n").as_bytes()).await;
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+
+                    let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                    Ok(ConnectedTransport {
+                        peer,
+                        events,
+                        child: None,
+                        stderr: None,
+                    })
+                })
+            }
+        }
+
+        let turn_started = Arc::new(Notify::new());
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml").to_string();
+        let handle = Box::into_raw(Box::new(
+            create_handle_with_factory(
+                FfiEngineConfig {
+                    node_id: Some("ffi-cb-node".to_string()),
+                    node_name: Some("FFI Callback Parity".to_string()),
+                    manifests_yaml: vec![yaml],
+                    coalesce_window_ms: Some(0),
+                    ..Default::default()
+                },
+                Some(Arc::new(FfiMockFactory {
+                    turn_started: Arc::clone(&turn_started),
+                })),
+            )
+            .expect("create FFI handle with mock factory"),
+        ));
+
+        let (tx, rx) = mpsc::channel::<Value>();
+        let cb_state = Box::new(CallbackState {
+            tx,
+            pause_gate: Mutex::new((false, false)),
+            pause_cv: Condvar::new(),
+        });
+        let cb_ptr = Box::into_raw(cb_state);
+
+        let set_cb_ack = unsafe {
+            take_c_string(acpd_engine_set_event_callback(
+                handle,
+                Some(test_event_cb),
+                cb_ptr as *mut c_void,
+            ))
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&set_cb_ack).unwrap()["ok"],
+            true
+        );
+
+        let send_env = |env: Value| {
+            let raw = CString::new(env.to_string()).unwrap();
+            let ack = unsafe { take_c_string(acpd_engine_send_envelope(handle, raw.as_ptr())) };
+            assert_eq!(serde_json::from_str::<Value>(&ack).unwrap()["ok"], true);
+        };
+        let wait_event = |pred: &dyn Fn(&Value) -> bool| -> Value {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let rem = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("timed out waiting for C-ABI callback event");
+                let ev = rx
+                    .recv_timeout(rem)
+                    .expect("callback channel disconnected or timed out");
+                if pred(&ev) {
+                    return ev;
+                }
+            }
+        };
+
+        // 1. session.create with before_prompt hook subscription
+        send_env(json!({
+            "version": 1,
+            "id": "ffi-cb-create",
+            "type": "session.create",
+            "timestamp": "2026-12-25T00:00:00Z",
+            "payload": {
+                "sessionId": "sess-ffi-cb",
+                "workspacePath": "/workspace/demo-app",
+                "agentId": "agy",
+                "hookSubscriptions": [
+                    { "event": "before_prompt", "failurePolicy": "fail_open" }
+                ]
+            }
+        }));
+        let create_ack =
+            wait_event(&|ev| ev["type"] == "ack" && ev["correlationId"] == "ffi-cb-create");
+        assert_eq!(create_ack["payload"]["session"]["id"], "sess-ffi-cb");
+
+        // 2. prompt.send -> triggers host.hook.invoke over C-ABI callback
+        send_env(json!({
+            "version": 1,
+            "id": "ffi-cb-prompt",
+            "type": "prompt.send",
+            "timestamp": "2026-12-25T00:00:00Z",
+            "payload": {
+                "sessionId": "sess-ffi-cb",
+                "prompt": "Run full C-ABI parity flow"
+            }
+        }));
+        let hook_ev = wait_event(&|ev| ev["type"] == "host.hook.invoke");
+        let invocation_id = hook_ev["payload"]["invocationId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(hook_ev["payload"]["event"], "before_prompt");
+
+        // 3. host.hook.result (continue) -> unblocks agent turn
+        send_env(json!({
+            "version": 1,
+            "id": "ffi-cb-hook-res",
+            "type": "host.hook.result",
+            "timestamp": "2026-12-25T00:00:00Z",
+            "payload": {
+                "sessionId": "sess-ffi-cb",
+                "invocationId": invocation_id,
+                "action": "continue"
+            }
+        }));
+        // Wait for streaming chunk to confirm agent turn is actively running over C-ABI.
+        let _ = wait_event(&|ev| {
+            ev["type"] == "session.delta"
+                && ev["payload"]["ops"].as_array().is_some_and(|ops| {
+                    ops.iter().any(|op| {
+                        (op["op"] == "entry_append"
+                            && op["entry"]["text"]
+                                .as_str()
+                                .is_some_and(|t| t.contains("Working...")))
+                            || (op["op"] == "text_append"
+                                && op["delta"]
+                                    .as_str()
+                                    .is_some_and(|t| t.contains("Working...")))
+                    })
+                })
+        });
+
+        // 4. prompt.cancel -> settles cleanly to Idle over C-ABI callback
+        send_env(json!({
+            "version": 1,
+            "id": "ffi-cb-cancel",
+            "type": "prompt.cancel",
+            "timestamp": "2026-12-25T00:00:00Z",
+            "payload": { "sessionId": "sess-ffi-cb" }
+        }));
+        let _ = wait_event(&|ev| {
+            ev["type"] == "session.delta"
+                && ev["payload"]["ops"].as_array().is_some_and(|ops| {
+                    ops.iter()
+                        .any(|op| op["op"] == "status_update" && op["status"] == "idle")
+                })
+        });
+
+        // 5. Real broadcast overflow -> verify `engine.lagged` emitted via C-ABI callback
+        let state_ref = unsafe { &*cb_ptr };
+        {
+            let mut gate = state_ref.pause_gate.lock().unwrap();
+            gate.0 = true;
+            gate.1 = false;
+        }
+        // Trigger one envelope so the broadcast reader task parks inside `test_event_cb`.
+        send_env(json!({
+            "version": 1,
+            "id": "ffi-lag-park",
+            "type": "session.update",
+            "timestamp": "2026-12-25T00:00:00Z",
+            "payload": { "sessionId": "sess-ffi-cb", "title": "Park" }
+        }));
+        {
+            let mut gate = state_ref.pause_gate.lock().unwrap();
+            while !gate.1 {
+                gate = state_ref.pause_cv.wait(gate).unwrap();
+            }
+        }
+        // Overflow the configured broadcast ring while the callback task is deterministically paused.
+        let overflow_burst =
+            acpd_core::config::RuntimeLimits::default().outbound_channel_capacity + 128;
+        let handle_ref = unsafe { &*handle };
+        handle_ref.runtime.block_on(async {
+            for idx in 0..overflow_burst {
+                handle_ref
+                    .engine
+                    .handle_envelope(Envelope::new(
+                        format!("ffi-burst-{idx}"),
+                        "session.update",
+                        "2026-12-25T00:00:00Z",
+                        json!({ "sessionId": "sess-ffi-cb", "title": format!("Burst {idx}") }),
+                    ))
+                    .await;
+            }
+        });
+        // Release the callback barrier and assert a real `engine.lagged` envelope arrives.
+        {
+            let mut gate = state_ref.pause_gate.lock().unwrap();
+            gate.0 = false;
+            state_ref.pause_cv.notify_all();
+        }
+        let lagged_ev = wait_event(&|ev| ev["type"] == "engine.lagged");
+        assert_eq!(lagged_ev["version"], 1);
+        assert_eq!(lagged_ev["nodeId"], "ffi-cb-node");
+        assert!(lagged_ev["payload"]["skipped"].as_u64().unwrap_or(0) > 0);
+
+        // Detach callback before destroying handle and freeing callback state.
+        let clear_ack = unsafe {
+            take_c_string(acpd_engine_set_event_callback(
+                handle,
+                None,
+                std::ptr::null_mut(),
+            ))
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&clear_ack).unwrap()["ok"],
+            true
+        );
+        unsafe { acpd_destroy(handle) };
+        drop(unsafe { Box::from_raw(cb_ptr) });
     }
 }
