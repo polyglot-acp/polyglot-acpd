@@ -8,7 +8,8 @@ mod runtime;
 
 pub use host_policy::HostPolicy;
 pub use runtime::{
-    BranchLimits, McpProtocolConfig, RuntimeConfig, RuntimeLimits, TelemetryConfig, TimeoutBudget,
+    BranchLimits, IdleReaperConfig, McpProtocolConfig, RuntimeConfig, RuntimeLimits,
+    TelemetryConfig, TimeoutBudget,
 };
 
 #[cfg(test)]
@@ -28,6 +29,11 @@ mod tests {
         assert_eq!(cfg.limits.max_delegation_depth, 5);
         assert_eq!(cfg.timeouts.summary_fork.as_millis(), 20_000);
         assert_eq!(cfg.timeouts.summary_ephemeral.as_millis(), 25_000);
+        assert!(cfg.idle_reaper.enabled);
+        assert_eq!(cfg.idle_reaper.sweep_interval.as_secs(), 60);
+        assert_eq!(cfg.idle_reaper.idle_disconnect_ttl.as_secs(), 30 * 60);
+        assert_eq!(cfg.idle_reaper.idle_evict_ttl.as_secs(), 60 * 60);
+        assert_eq!(cfg.idle_reaper.max_recent_interventions, 64);
     }
 
     #[test]

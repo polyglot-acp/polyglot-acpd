@@ -4,7 +4,7 @@
 //! zero external cryptographic/encoding crates (FIPS 180-4 SHA-256 + RFC 4648 Base64)
 //! and strictly sanitized staging paths isolated from project Git worktrees.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -31,8 +31,11 @@ pub const MAX_CONCURRENT_TRANSFERS: usize = 12;
 /// Stale `.part` expiration age for lazy pruning on `init` (24 hours).
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Committed staging file retention age for lazy pruning on `init` (7 days).
+/// Committed staging file retention age for lazy/periodic pruning (7 days).
 const STAGING_FILE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Aggregate disk budget (`200 MiB`) for committed staging storage per node (`ADR 0006`).
+pub const DEFAULT_STAGING_MAX_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct TransferInitOutcome {
@@ -183,8 +186,8 @@ impl FileTransferManager {
             validate_sha256_hex(hex)?;
         }
 
-        // Opportunistic lazy pruning (no background polling thread).
-        let _ = self.prune_stale_entries();
+        // Opportunistic lazy pruning (complemented by periodic engine maintenance).
+        let _ = self.prune_stale_entries_with_cap(DEFAULT_STAGING_MAX_BYTES);
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing_file) = guard.committed.get(&transfer_id) {
@@ -510,60 +513,124 @@ impl FileTransferManager {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active.retain(|_, v| v.session_scope != scope);
         let scope_dir = self.staging_root.join(&scope);
+        guard
+            .committed
+            .retain(|_, v| !Path::new(&v.resolved_path).starts_with(&scope_dir));
         let _ = fs::remove_dir_all(&scope_dir);
     }
 
-    fn prune_stale_entries(&self) -> std::io::Result<()> {
+    /// Prunes expired `.part` / committed staging files, enforces the `200 MiB`
+    /// aggregate disk budget (oldest-first while preserving in-flight uploads),
+    /// and collapses empty subdirectories (`ADR 0006`).
+    pub fn prune_stale_entries_now(&self) {
+        let _ = self.prune_stale_entries_with_cap(DEFAULT_STAGING_MAX_BYTES);
+    }
+
+    fn prune_stale_entries_with_cap(&self, max_total_bytes: u64) -> std::io::Result<()> {
         if !self.staging_root.exists() {
             return Ok(());
         }
+        let (active_paths, active_dirs): (HashSet<PathBuf>, HashSet<PathBuf>) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut files = HashSet::with_capacity(guard.active.len() * 2);
+            let mut dirs = HashSet::with_capacity(guard.active.len() * 2);
+            for item in guard.active.values() {
+                files.insert(item.part_path.clone());
+                files.insert(item.final_path.clone());
+                for mut cur in [
+                    item.final_dir.as_path(),
+                    item.part_path.parent().unwrap_or(&self.staging_root),
+                ] {
+                    while cur != self.staging_root && cur.starts_with(&self.staging_root) {
+                        dirs.insert(cur.to_path_buf());
+                        let Some(parent) = cur.parent() else {
+                            break;
+                        };
+                        cur = parent;
+                    }
+                }
+            }
+            (files, dirs)
+        };
+
         let now = SystemTime::now();
-        for scope_entry in fs::read_dir(&self.staging_root)? {
-            let Ok(scope_entry) = scope_entry else {
+        let mut survivors: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        let mut stack: Vec<PathBuf> = vec![self.staging_root.clone()];
+        let mut visited_dirs: Vec<PathBuf> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            let scope_path = scope_entry.path();
-            if !scope_path.is_dir() {
+            let is_parts_dir = dir.file_name().and_then(|n| n.to_str()) == Some(".parts");
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    visited_dirs.push(path.clone());
+                    stack.push(path);
+                    continue;
+                }
+                if !file_type.is_file() || active_paths.contains(&path) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let modified = meta.modified().unwrap_or(now);
+                let age = now.duration_since(modified).unwrap_or_default();
+                let max_age = if is_parts_dir {
+                    STALE_PART_MAX_AGE
+                } else {
+                    STAGING_FILE_MAX_AGE
+                };
+                if age > max_age {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                let size = meta.len();
+                total_bytes = total_bytes.saturating_add(size);
+                survivors.push((modified, size, path));
+            }
+        }
+
+        if total_bytes > max_total_bytes {
+            survivors.sort_by_key(|(modified, _, _)| *modified);
+            for (_, size, path) in survivors {
+                if total_bytes <= max_total_bytes {
+                    break;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(size);
+                }
+            }
+        }
+
+        // Collapse empty subdirectories deepest-first (never deleting `staging_root` or active dirs).
+        visited_dirs.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+        for dir in visited_dirs {
+            if active_dirs.contains(&dir) {
                 continue;
             }
-            let parts_dir = scope_path.join(".parts");
-            if parts_dir.is_dir() {
-                if let Ok(parts) = fs::read_dir(&parts_dir) {
-                    for part in parts.flatten() {
-                        let p = part.path();
-                        if let Ok(meta) = part.metadata() {
-                            if let Ok(modified) = meta.modified() {
-                                if now.duration_since(modified).unwrap_or_default()
-                                    > STALE_PART_MAX_AGE
-                                {
-                                    let _ = fs::remove_file(p);
-                                }
-                            }
-                        }
-                    }
+            if let Ok(mut rd) = fs::read_dir(&dir) {
+                if rd.next().is_none() {
+                    let _ = fs::remove_dir(&dir);
                 }
             }
-            if let Ok(children) = fs::read_dir(&scope_path) {
-                for child in children.flatten() {
-                    let p = child.path();
-                    if p.file_name().and_then(|n| n.to_str()) == Some(".parts") {
-                        continue;
-                    }
-                    if let Ok(meta) = child.metadata() {
-                        if let Ok(modified) = meta.modified() {
-                            if now.duration_since(modified).unwrap_or_default()
-                                > STAGING_FILE_MAX_AGE
-                            {
-                                if p.is_dir() {
-                                    let _ = fs::remove_dir_all(p);
-                                } else {
-                                    let _ = fs::remove_file(p);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        }
+
+        // Prune committed metadata entries whose staged files were expired or evicted above.
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .committed
+                .retain(|_, v| Path::new(&v.resolved_path).exists());
         }
         Ok(())
     }
@@ -1130,5 +1197,72 @@ mod tests {
         assert_eq!(sniff_image_mime_type(b"GIF89a\x01\x00"), Some("image/gif"));
         assert_eq!(sniff_image_mime_type(b"BM\x00\x00"), Some("image/bmp"));
         assert_eq!(sniff_image_mime_type(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn prune_stale_entries_enforces_cap_preserves_active_uploads_and_collapses_empty_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("acpd_transfer_prune_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mgr = FileTransferManager::new(root.clone());
+
+        let active_init = mgr
+            .init(&NodeFileTransferInitRequest {
+                node_id: None,
+                transfer_id: "tx_active".to_string(),
+                session_id: Some("sess-active".to_string()),
+                direction: Some("upload".to_string()),
+                target_scope: Some("staging".to_string()),
+                filename: "in_flight.bin".to_string(),
+                mime_type: None,
+                byte_size: 400,
+                sha256: None,
+                preferred_transport: None,
+                workspace_path: None,
+            })
+            .expect("init active");
+        assert_eq!(active_init.transfer_id, "tx_active");
+
+        let old_dir = root.join("sess-old").join("xfer-1");
+        let new_dir = root.join("sess-new").join("xfer-2");
+        let empty_dir = root.join("sess-empty").join("nested");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        let older_file = old_dir.join("a.bin");
+        fs::write(&older_file, vec![1u8; 600]).unwrap();
+        let older_mtime = SystemTime::now() - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&older_file)
+            .unwrap()
+            .set_modified(older_mtime)
+            .unwrap();
+        let newer_file = new_dir.join("b.bin");
+        fs::write(&newer_file, vec![2u8; 500]).unwrap();
+
+        mgr.prune_stale_entries_with_cap(700).expect("prune cap");
+
+        assert!(
+            !older_file.exists(),
+            "oldest committed file must be evicted under cap"
+        );
+        assert!(
+            newer_file.exists(),
+            "newest committed file within cap must remain"
+        );
+        assert!(!empty_dir.exists(), "empty subdirectory must collapse");
+        assert!(!old_dir.exists(), "emptied parent directory must collapse");
+        let active_part = root
+            .join("sess-active")
+            .join(".parts")
+            .join("tx_active.part");
+        assert!(
+            active_part.exists(),
+            "active in-flight upload must never be evicted"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

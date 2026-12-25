@@ -99,8 +99,10 @@ impl AcpdEngine {
             if let Some(bypass) = req.bypass_permissions {
                 sess.bypass_permissions = bypass;
             }
-            // A fresh user prompt resets the consecutive mid-turn auto-compact streak.
+            // A fresh user prompt resets the consecutive mid-turn auto-compact streak
+            // and marks the session active for the backstop idle reaper.
             sess.mid_turn_auto_compact_streak = 0;
+            sess.touch_activity();
             let is_compacting = sess.compacting;
             let running = is_compacting
                 || matches!(

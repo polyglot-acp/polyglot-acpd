@@ -1290,6 +1290,7 @@ impl AcpdEngine {
                 return;
             };
             sess.subscribers = sess.subscribers.saturating_add(1);
+            sess.touch_activity();
 
             if let Some(from_seq) = req.from_seq {
                 match sess.delta_ring.replay_since(from_seq) {
@@ -1378,6 +1379,7 @@ impl AcpdEngine {
                     return;
                 };
                 sess.bypass_permissions = true;
+                sess.touch_activity();
                 sess.preferred_mode_id = Some(bypass_mode_id.to_string());
                 sess.state.header.current_mode_id = Some(bypass_mode_id.to_string());
                 for opt in &mut sess.state.config_options {
@@ -1409,6 +1411,7 @@ impl AcpdEngine {
             if req.config_id == "mode" {
                 sess.bypass_permissions = false;
             }
+            sess.touch_activity();
             let busy = sess.compacting
                 || matches!(
                     sess.state.header.status,

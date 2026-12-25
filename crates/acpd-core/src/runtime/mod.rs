@@ -17,10 +17,15 @@ mod hook;
 mod inventory;
 mod prompt;
 mod provider;
+mod reaper;
 mod session;
 #[cfg(test)]
 mod tests;
 mod transfer;
+
+pub use reaper::{
+    EngineResourceTelemetry, ReaperAction, ReaperInterventionRecord, ReaperSweepReport,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -493,6 +498,8 @@ pub(super) struct ManagedSession {
     pub(super) notify_parent_on_complete: bool,
     /// Resolved parent target for the currently executing child turn, atomically taken on settlement.
     pub(super) active_turn_parent_target: Option<ActiveChildParentTarget>,
+    /// Monotonic Tokio instant of the most recent turn, delta, or control activity (`ADR 0006`).
+    pub(super) last_activity_at: tokio::time::Instant,
 }
 
 impl ManagedSession {
@@ -563,7 +570,13 @@ impl ManagedSession {
             parent_node_id: None,
             notify_parent_on_complete: false,
             active_turn_parent_target: None,
+            last_activity_at: tokio::time::Instant::now(),
         }
+    }
+
+    /// Refreshes the session's monotonic activity timestamp for backstop idle reaping (`ADR 0006`).
+    pub(super) fn touch_activity(&mut self) {
+        self.last_activity_at = tokio::time::Instant::now();
     }
 
     pub(super) fn hook_subscription_for(
@@ -647,6 +660,8 @@ pub(super) struct EngineInner {
     pub(in crate::runtime) pending_hooks: Mutex<HashMap<String, hook::PendingHookEntry>>,
     pub(super) auth_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     pub(super) transfers: FileTransferManager,
+    pub(in crate::runtime) reaper: Mutex<reaper::ReaperState>,
+    pub(super) shutdown_tx: tokio::sync::watch::Sender<bool>,
     pub(super) flush_notify: Arc<Notify>,
     pub(super) flush_pending: AtomicBool,
     pub(super) summary_fork_timeout_ms: AtomicU64,
@@ -656,6 +671,7 @@ pub(super) struct EngineInner {
 impl Drop for EngineInner {
     fn drop(&mut self) {
         self.flush_notify.notify_one();
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -688,11 +704,13 @@ impl AcpdEngine {
         let outbound_capacity = config.runtime.limits.outbound_channel_capacity.max(1);
         let (outbound_tx, _) = broadcast::channel(outbound_capacity);
         let flush_notify = Arc::new(Notify::new());
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let transfers = FileTransferManager::for_node(&config.node_id);
         let summary_fork_timeout_ms = config.runtime.timeouts.summary_fork.as_millis() as u64;
         let summary_ephemeral_timeout_ms =
             config.runtime.timeouts.summary_ephemeral.as_millis() as u64;
         let min_coalesce_ms = config.runtime.timeouts.min_coalesce_window_ms.max(1);
+        let reaper_cfg = config.runtime.idle_reaper.clone();
         let engine = Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -708,12 +726,70 @@ impl AcpdEngine {
                 pending_hooks: Mutex::new(HashMap::new()),
                 auth_cancels: Mutex::new(HashMap::new()),
                 transfers,
+                reaper: Mutex::new(reaper::ReaperState::default()),
+                shutdown_tx: shutdown_tx.clone(),
                 flush_notify: Arc::clone(&flush_notify),
                 flush_pending: AtomicBool::new(false),
                 summary_fork_timeout_ms: AtomicU64::new(summary_fork_timeout_ms),
                 summary_ephemeral_timeout_ms: AtomicU64::new(summary_ephemeral_timeout_ms),
             }),
         };
+
+        // Diagnostic safety-net backstop idle reaper + hourly transfer staging GC (`ADR 0006`):
+        // holds only a `Weak<EngineInner>` and exits immediately when `EngineInner` drops or
+        // `shutdown()` sets the sticky `shutdown_tx` watch channel to `true`.
+        if reaper_cfg.enabled
+            && !reaper_cfg.sweep_interval.is_zero()
+            && (!reaper_cfg.idle_disconnect_ttl.is_zero() || !reaper_cfg.idle_evict_ttl.is_zero())
+        {
+            let weak_reaper_inner = Arc::downgrade(&engine.inner);
+            let sweep_interval = reaper_cfg.sweep_interval;
+            let mut shutdown_rx = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                const TRANSFER_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+                // Run one initial off-executor staging prune at startup, then hourly.
+                if let Some(inner) = weak_reaper_inner.upgrade() {
+                    let inner_prune = Arc::clone(&inner);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        inner_prune.transfers.prune_stale_entries_now();
+                    })
+                    .await;
+                }
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                let mut last_transfer_prune = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(sweep_interval) => {}
+                    }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let Some(inner) = weak_reaper_inner.upgrade() else {
+                        break;
+                    };
+                    if last_transfer_prune.elapsed() >= TRANSFER_PRUNE_INTERVAL {
+                        last_transfer_prune = tokio::time::Instant::now();
+                        let inner_prune = Arc::clone(&inner);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            inner_prune.transfers.prune_stale_entries_now();
+                        })
+                        .await;
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    let sweeper = AcpdEngine { inner };
+                    let _ = sweeper.reap_idle_once().await;
+                }
+            });
+        }
 
         // Event-driven coalescer flusher: parks with 0 Hz wakeups while idle,
         // wakes immediately when deltas buffer, and drains at `window_ms` until quiet.
@@ -959,11 +1035,15 @@ impl AcpdEngine {
             }
         }
     }
-    /// Cleanly terminates all running child agent subprocesses (mainline and side branches).
+    /// Cleanly terminates all running child agent subprocesses (mainline and side branches),
+    /// drains pending approvals/hooks/auth cancels under canonical lock ordering, and stops
+    /// background maintenance loops (`ADR 0006`).
     pub async fn shutdown(&self) {
-        self.inner.pending_hooks.lock().await.clear();
+        let _ = self.inner.shutdown_tx.send(true);
         let mut to_close: Vec<LiveAgentHandle> = Vec::new();
+        let drained_approvals: Vec<PendingApprovalEntry>;
         {
+            // Canonical lock order: sessions -> approvals -> pending_hooks -> auth_cancels.
             let mut sessions = self.inner.sessions.lock().await;
             for sess in sessions.values_mut() {
                 if let Some(tx) = sess.active_compaction_cancel.take() {
@@ -982,7 +1062,32 @@ impl AcpdEngine {
                 sess.pending_branch_disposals.clear();
                 sess.cancelled_branches.clear();
                 sess.unseen_mainline_entry_ids.clear();
+                sess.state.header.has_pending_permission = false;
+                sess.state.header.has_pending_question = false;
             }
+            drained_approvals = self
+                .inner
+                .approvals
+                .lock()
+                .await
+                .drain()
+                .map(|(_, entry)| entry)
+                .collect();
+            self.inner.pending_hooks.lock().await.clear();
+            let cancels: Vec<_> = self
+                .inner
+                .auth_cancels
+                .lock()
+                .await
+                .drain()
+                .map(|(_, tx)| tx)
+                .collect();
+            for tx in cancels {
+                let _ = tx.send(());
+            }
+        }
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
         }
         for mut live in to_close {
             live.client.close().await;
@@ -1000,6 +1105,7 @@ impl AcpdEngine {
         if ops.is_empty() {
             return;
         }
+        sess.touch_activity();
         let mut should_flush = false;
         for op in ops {
             if sess.coalescer.push(op) {
