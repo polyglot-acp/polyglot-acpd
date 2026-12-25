@@ -13,10 +13,10 @@ use crate::config::HostPolicy;
 use crate::error::AcpdError;
 use crate::hub::{
     AgentActivityState, BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus,
-    ChildCompletionStatus, ComposerAttachmentKind, Envelope, PromptAttachmentInput,
-    PromptCancelRequest, PromptDispatchMode, PromptQueueControlRequest, PromptSendRequest,
-    ProviderAffinityRecord, SendToSessionRequest, SessionStatus, SteerPhase, TranscriptDeltaOp,
-    TranscriptEntry,
+    ChildCompletedEvent, ChildCompletionStatus, ComposerAttachmentKind, Envelope,
+    PromptAttachmentInput, PromptCancelRequest, PromptDispatchMode, PromptQueueControlRequest,
+    PromptSendRequest, ProviderAffinityRecord, SendToSessionRequest, SessionStatus, SteerPhase,
+    TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
@@ -2300,7 +2300,7 @@ impl AcpdEngine {
                 //    preamble for the steered prompt.
                 enum PreConnectCheck {
                     Superseded,
-                    Preempted(Box<QueuedPrompt>, u64),
+                    Preempted(Box<QueuedPrompt>, u64, Option<ChildCompletedEvent>),
                     Proceed(Option<String>),
                 }
                 let pre_connect = {
@@ -2323,7 +2323,15 @@ impl AcpdEngine {
                             let sop = sess.steer_state_update_op();
                             self.push_ops_and_maybe_flush(sess, vec![sop]);
                             match steered {
-                                Some(s) => PreConnectCheck::Preempted(Box::new(s), next_gen),
+                                Some(s) => {
+                                    let preempted_ev = self.take_child_completed_event(
+                                        sess,
+                                        ChildCompletionStatus::Cancelled,
+                                        Some("Turn cancelled."),
+                                        &now_rfc3339(),
+                                    );
+                                    PreConnectCheck::Preempted(Box::new(s), next_gen, preempted_ev)
+                                }
                                 None => {
                                     PreConnectCheck::Proceed(sess.pending_handoff_context.take())
                                 }
@@ -2337,8 +2345,11 @@ impl AcpdEngine {
                         turn_guard.disarm();
                         return;
                     }
-                    PreConnectCheck::Preempted(steered_item, next_gen) => {
+                    PreConnectCheck::Preempted(steered_item, next_gen, preempted_ev) => {
                         turn_guard.disarm();
+                        if let Some(ev) = preempted_ev {
+                            self.emit_and_deliver_child_completed(ev).await;
+                        }
                         next_item = Some((*steered_item, next_gen));
                         continue;
                     }
@@ -3113,7 +3124,7 @@ impl AcpdEngine {
                 sess.state
                     .apply_turn_result_with_background(&res, &now, duration_ms, &bg_ids)
             };
-            let child_completed = if !yielded_to_background {
+            let mut child_completed = if !yielded_to_background {
                 let (status, override_summary) = if res.stop_reason == StopReason::Cancelled {
                     (ChildCompletionStatus::Cancelled, Some("Turn cancelled."))
                 } else {
@@ -3237,6 +3248,7 @@ impl AcpdEngine {
                 }
             } else {
                 let post_turn_auto = popped.is_none()
+                    && !yielded_to_background
                     && res.stop_reason == crate::acp::StopReason::EndTurn
                     && !sess.compacting
                     && sess.compaction_policy.post_turn_auto_compact
@@ -3267,6 +3279,15 @@ impl AcpdEngine {
                     None
                 }
             };
+            if child_completed.is_none() && yielded_to_background && scheduled_compaction.is_some()
+            {
+                child_completed = self.take_child_completed_event(
+                    sess,
+                    ChildCompletionStatus::Cancelled,
+                    Some("Session compaction superseded detached background work."),
+                    &now,
+                );
+            }
 
             // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
             // On explicit cancellation, preserve queued prompts and guarantee paused state

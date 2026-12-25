@@ -399,19 +399,40 @@ pub(super) fn resolve_turn_parent_target(
     if item.is_child_completion_notification || item.suppress_user_entry {
         return None;
     }
-    let parent_session_id = item
+    let explicit_parent_sid = item
         .source_session_id
         .as_deref()
-        .or(sess.state.header.parent_session_id.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != sess.state.header.id.as_str())?
+        .filter(|s| !s.is_empty());
+    let header_parent_sid = sess
+        .state
+        .header
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let parent_session_id = explicit_parent_sid
+        .or(header_parent_sid)
+        .filter(|s| *s != sess.state.header.id.as_str())?
         .to_string();
-    let parent_node_id = item
+    let explicit_source_node = item
         .source_node_id
         .as_deref()
-        .or(sess.parent_node_id.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let inherit_session_parent_node =
+        explicit_parent_sid.is_none() || explicit_parent_sid == header_parent_sid;
+    let parent_node_id = explicit_source_node
+        .or_else(|| {
+            if inherit_session_parent_node {
+                sess.parent_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        })
         .map(str::to_string);
     let notify_parent_on_complete = item
         .notify_parent_on_complete
@@ -548,5 +569,61 @@ mod tests {
         let truncated = truncate_compact_summary("abcdefghij", 5);
         assert_eq!(truncated, "abcd…");
         assert_eq!(truncated.chars().count(), 5);
+    }
+
+    #[test]
+    fn resolve_turn_parent_target_does_not_inherit_stale_remote_parent_node_for_distinct_caller() {
+        let mut sess = make_session_with_entries(Vec::new());
+        sess.parent_node_id = Some("node-desktop-remote".to_string());
+        sess.notify_parent_on_complete = false;
+
+        let make_item = |src_sid: Option<&str>, src_node: Option<&str>| QueuedPrompt {
+            id: "q1".to_string(),
+            prompt: "work".to_string(),
+            blocks: Vec::new(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            workflow_mode_name: None,
+            sender_device_name: None,
+            source_node_id: src_node.map(str::to_string),
+            source_session_id: src_sid.map(str::to_string),
+            source_session_title: None,
+            delegation_depth: None,
+            delegation_chain: Vec::new(),
+            notify_parent_on_complete: Some(true),
+            is_child_completion_notification: false,
+            config_overrides: BTreeMap::new(),
+            restore_config_after_turn: BTreeMap::new(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+            suppress_user_entry: false,
+            before_prompt_evaluated: false,
+        };
+
+        // Distinct local caller (`source_node_id: None`) must NOT inherit stale remote `parent_node_id`.
+        let local_distinct =
+            resolve_turn_parent_target(&sess, &make_item(Some("parent-local"), None))
+                .expect("target");
+        assert_eq!(local_distinct.parent_session_id, "parent-local");
+        assert_eq!(local_distinct.parent_node_id, None);
+        assert!(local_distinct.notify_parent_on_complete);
+
+        // Whitespace-only `source_session_id` falls back to session's original parent & remote node.
+        let blank_src = resolve_turn_parent_target(&sess, &make_item(Some("   "), None))
+            .expect("fallback target");
+        assert_eq!(blank_src.parent_session_id, "parent-1");
+        assert_eq!(
+            blank_src.parent_node_id.as_deref(),
+            Some("node-desktop-remote")
+        );
+
+        // Matching original parent still inherits `sess.parent_node_id` when `source_node_id` omitted.
+        let same_parent = resolve_turn_parent_target(&sess, &make_item(Some("parent-1"), None))
+            .expect("same parent target");
+        assert_eq!(same_parent.parent_session_id, "parent-1");
+        assert_eq!(
+            same_parent.parent_node_id.as_deref(),
+            Some("node-desktop-remote")
+        );
     }
 }

@@ -29,6 +29,13 @@ enum PromptScript {
         reply: String,
         release_rx: oneshot::Receiver<DetachedRelease>,
     },
+    DetachedBackgroundControlled {
+        tool_call_id: String,
+        title: String,
+        reply: String,
+        usage: Option<(u64, u64)>,
+        release_rx: oneshot::Receiver<DetachedRelease>,
+    },
     Blocked {
         reply: String,
         started_tx: Option<oneshot::Sender<()>>,
@@ -245,6 +252,59 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                                             ],
                                         )
                                         .await;
+                                        let final_frame = tokio::select! {
+                                            res = release_rx => match res.unwrap_or(DetachedRelease::EndTurn) {
+                                                DetachedRelease::EndTurn => Some(prompt_result(&fid, "end_turn")),
+                                                DetachedRelease::RpcError(msg) => Some(json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": fid,
+                                                    "error": { "code": -32000, "message": msg }
+                                                })),
+                                                DetachedRelease::DropTransport => {
+                                                    *w.lock().await = None;
+                                                    None
+                                                }
+                                            },
+                                            _ = &mut c_rx => Some(prompt_result(&fid, "cancelled")),
+                                        };
+                                        if let Some(frame) = final_frame {
+                                            write_frames(&w, &[frame]).await;
+                                        }
+                                    }
+                                    PromptScript::DetachedBackgroundControlled {
+                                        tool_call_id,
+                                        title,
+                                        reply,
+                                        usage,
+                                        release_rx,
+                                    } => {
+                                        let mut pre_frames = vec![update_frame(
+                                            &sid,
+                                            json!({
+                                                "sessionUpdate": "tool_call",
+                                                "toolCallId": tool_call_id,
+                                                "title": title,
+                                                "kind": "other",
+                                                "status": "in_progress",
+                                                "rawInput": { "tool": "schedule", "cron": "*/5 * * * *" }
+                                            }),
+                                        )];
+                                        if let Some((used, size)) = usage {
+                                            pre_frames.push(update_frame(
+                                                &sid,
+                                                json!({
+                                                    "sessionUpdate": "usage_update",
+                                                    "used": used,
+                                                    "size": size
+                                                }),
+                                            ));
+                                        }
+                                        pre_frames.push(text_chunk(&sid, &reply));
+                                        pre_frames.push(update_frame(
+                                            &sid,
+                                            json!({ "sessionUpdate": "state_update", "state": "idle" }),
+                                        ));
+                                        write_frames(&w, &pre_frames).await;
                                         let final_frame = tokio::select! {
                                             res = release_rx => match res.unwrap_or(DetachedRelease::EndTurn) {
                                                 DetachedRelease::EndTurn => Some(prompt_result(&fid, "end_turn")),
@@ -1673,4 +1733,221 @@ async fn per_task_cancel_of_idle_child_returns_not_found_without_pausing_queue()
     let child_snap = snapshot(&engine, &mut rx, "sub-idle-c", &child_id).await;
     assert_eq!(child_snap.payload["isQueuePaused"], false);
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn soft_yielded_child_skips_post_turn_auto_compact_and_settles_pending_compact() {
+    // Part A: Track 2 `post_turn_auto_compact` safety net MUST NOT abort a live detached
+    // background job when the child turn soft-yields (`pending_compaction == None`,
+    // `context_used >= limit`); releasing the job completes cleanly.
+    let factory_a = Arc::new(ScriptedAcpFactory::new());
+    let (rel_a_tx, rel_a_rx) = oneshot::channel();
+    // Seed `context_used = 800, context_size = 1000` on an initial turn while auto-compact
+    // is disabled, then enable `postTurnAutoCompact: true, budgetPercent: 50` via `session.update`
+    // so Turn 2 enters `settle_turn_result` with `pending_compaction == None` and `used >= limit`.
+    factory_a
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackgroundControlled {
+                tool_call_id: "bg-seed-usage".into(),
+                title: "schedule seed".into(),
+                reply: "Seeded usage.".into(),
+                usage: Some((800, 1000)),
+                release_rx: {
+                    let (tx, rx) = oneshot::channel();
+                    let _ = tx.send(DetachedRelease::EndTurn);
+                    rx
+                },
+            },
+        )
+        .await;
+    factory_a
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackgroundControlled {
+                tool_call_id: "bg-auto-compact".into(),
+                title: "schedule long job".into(),
+                reply: "Background job active.".into(),
+                usage: None,
+                release_rx: rel_a_rx,
+            },
+        )
+        .await;
+
+    let engine_a = make_engine(Arc::clone(&factory_a)).await;
+    let mut rx_a = engine_a.subscribe_events();
+    hydrate(&engine_a, "parent-ac", "Parent AutoCompact").await;
+    send(
+        &engine_a,
+        "create-child-ac",
+        "session.create",
+        json!({
+            "sessionId": "child-ac",
+            "title": "Child AutoCompact",
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "parentSessionId": "parent-ac"
+        }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_a, "create-child-ac").await;
+
+    // Seed usage (800/1000) with auto-compact off.
+    send(
+        &engine_a,
+        "seed-child-ac",
+        "prompt.send",
+        json!({ "sessionId": "child-ac", "prompt": "Seed context usage" }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_a, "seed-child-ac").await;
+    let _ = next_matching(&mut rx_a, |e| {
+        e.message_type == "orchestration.child_completed"
+            && e.payload["childSessionId"] == "child-ac"
+    })
+    .await;
+
+    // Enable Track 2 post-turn auto-compact (`limit = 500 < 800`).
+    send(
+        &engine_a,
+        "upd-child-ac",
+        "session.update",
+        json!({
+            "sessionId": "child-ac",
+            "compactionPolicy": {
+                "postTurnAutoCompact": true,
+                "budgetPercent": 50
+            }
+        }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_a, "upd-child-ac").await;
+
+    send(
+        &engine_a,
+        "send-child-ac",
+        "prompt.send",
+        json!({ "sessionId": "child-ac", "prompt": "Start detached job" }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_a, "send-child-ac").await;
+    let _ = next_matching(&mut rx_a, |e| is_idle_delta(e, "child-ac")).await;
+
+    // Detached job is STILL running (not killed by post-turn auto-compact).
+    let parent_snap_mid = snapshot(&engine_a, &mut rx_a, "sub-ac-mid", "parent-ac").await;
+    assert_eq!(bg_len(&parent_snap_mid), 1);
+
+    // Releasing the detached job completes the child cleanly.
+    rel_a_tx.send(DetachedRelease::EndTurn).unwrap();
+    let ev_a = next_matching(&mut rx_a, |e| {
+        e.message_type == "orchestration.child_completed"
+            && e.payload["childSessionId"] == "child-ac"
+    })
+    .await;
+    assert_eq!(ev_a.payload["status"], "completed");
+    assert_eq!(ev_a.payload["summary"], "Background job active.");
+    engine_a.shutdown().await;
+
+    // Part B: Mid-turn `pending_compaction` armed before soft-yield (`postTurnAutoCompact: true,
+    // budgetPercent: 50` with long grace so soft-yield hits `settle_turn_result` while
+    // `pending_compaction` is set) supersedes the detached waiter AND emits
+    // `orchestration.child_completed(cancelled)`.
+    let factory_b = Arc::new(ScriptedAcpFactory::new());
+    let (_rel_b_tx, rel_b_rx) = oneshot::channel();
+    factory_b
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackgroundControlled {
+                tool_call_id: "bg-pending-compact".into(),
+                title: "schedule wait".into(),
+                reply: "Yielding with pending compact.".into(),
+                usage: Some((800, 1000)),
+                release_rx: rel_b_rx,
+            },
+        )
+        .await;
+    // Compaction summarizer prompt on "acp-2".
+    factory_b
+        .push(
+            "acp-2",
+            PromptScript::Immediate {
+                reply: "Compacted summary.".into(),
+            },
+        )
+        .await;
+
+    let mut rt_b = crate::config::RuntimeConfig::default();
+    rt_b.timeouts.background_yield_debounce = Duration::from_millis(20);
+    rt_b.timeouts.mid_turn_auto_compact_grace = Duration::from_secs(5);
+    let engine_b = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-desktop-1".to_string(),
+            node_name: "Test Node".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![fake_manifest("agy")],
+            coalesce_window_ms: 1,
+            runtime: rt_b,
+            ..EngineConfig::default()
+        },
+        factory_b,
+    )
+    .await
+    .expect("create engine_b");
+    let mut rx_b = engine_b.subscribe_events();
+    hydrate(&engine_b, "parent-pc", "Parent PendingCompact").await;
+    send(
+        &engine_b,
+        "create-child-pc",
+        "session.create",
+        json!({
+            "sessionId": "child-pc",
+            "title": "Child PendingCompact",
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "parentSessionId": "parent-pc",
+            "compactionPolicy": {
+                "postTurnAutoCompact": true,
+                "budgetPercent": 50
+            }
+        }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_b, "create-child-pc").await;
+
+    send(
+        &engine_b,
+        "send-child-pc",
+        "prompt.send",
+        json!({ "sessionId": "child-pc", "prompt": "Run bg with pending auto-compact" }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_b, "send-child-pc").await;
+
+    let ev_b = next_matching(&mut rx_b, |e| {
+        e.message_type == "orchestration.child_completed"
+            && e.payload["childSessionId"] == "child-pc"
+    })
+    .await;
+    assert_eq!(ev_b.payload["status"], "cancelled");
+    assert!(ev_b.payload["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Session compaction"));
+    let _ = next_matching(&mut rx_b, |e| {
+        e.message_type == "session.delta"
+            && e.payload["sessionId"] == "parent-pc"
+            && e.payload["ops"].as_array().is_some_and(|ops| {
+                ops.iter().any(|op| {
+                    op["op"] == "background_tasks_replace"
+                        && op["tasks"].as_array().is_some_and(Vec::is_empty)
+                })
+            })
+    })
+    .await;
+    assert_eq!(
+        bg_len(&snapshot(&engine_b, &mut rx_b, "sub-pc-after", "parent-pc").await),
+        0
+    );
+    engine_b.shutdown().await;
 }
