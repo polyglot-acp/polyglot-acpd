@@ -758,7 +758,7 @@ impl AcpdEngine {
             .await
             .map(|m| m.extensions.background_tool_names)
             .unwrap_or_default();
-        let (header, old_live, snapshot_to_emit) = {
+        let (header, old_live, snapshot_to_emit, superseded_child) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -791,6 +791,16 @@ impl AcpdEngine {
                 self.emit_ack(corr_id, Some("provider_unchanged".to_string()), Some(h));
                 return;
             }
+            let superseded_child = if sess.detached_bg_wait_gen.is_some() {
+                self.take_child_completed_event(
+                    sess,
+                    ChildCompletionStatus::Cancelled,
+                    Some("Provider switch superseded detached background work."),
+                    &now_rfc3339(),
+                )
+            } else {
+                None
+            };
             let old_live = sess.detach_live();
             sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
             sess.detached_bg_wait_gen = None;
@@ -1006,8 +1016,17 @@ impl AcpdEngine {
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }
-            (sess.state.header.clone(), old_live, snapshot_to_emit)
+            (
+                sess.state.header.clone(),
+                old_live,
+                snapshot_to_emit,
+                superseded_child,
+            )
         };
+
+        if let Some(child_ev) = superseded_child {
+            self.emit_and_deliver_child_completed(child_ev).await;
+        }
 
         if let Some(snap) = snapshot_to_emit {
             let mut env = Envelope::new(

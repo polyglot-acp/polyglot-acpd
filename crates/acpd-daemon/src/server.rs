@@ -125,19 +125,18 @@ fn normalize_inbound_for_node_id_override(
     let Some(override_id) = node_id_override else {
         return;
     };
-    if env.message_type == "orchestration.child_completed" {
-        if let Some(obj) = env.payload.as_object_mut() {
-            if obj
-                .get("parentNodeId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                == Some(override_id)
-            {
-                obj.insert(
-                    "parentNodeId".to_string(),
-                    serde_json::Value::String(engine_node_id.to_string()),
-                );
-            }
+    let field = match env.message_type.as_str() {
+        "orchestration.child_completed" | "session.create" | "session.hydrate" => "parentNodeId",
+        "orchestration.send_to_session" | "session.dispatch" => "callerNodeId",
+        "prompt.send" | "session.prompt" => "sourceNodeId",
+        _ => return,
+    };
+    if let Some(obj) = env.payload.as_object_mut() {
+        if obj.get(field).and_then(|v| v.as_str()).map(str::trim) == Some(override_id) {
+            obj.insert(
+                field.to_string(),
+                serde_json::Value::String(engine_node_id.to_string()),
+            );
         }
     }
 }
@@ -1190,34 +1189,49 @@ mod tests {
     }
 
     #[test]
-    fn normalize_inbound_maps_overridden_parent_node_id_back_to_engine_node_id() {
-        let mut matching = Envelope::new(
-            "msg-in-1",
-            "orchestration.child_completed",
-            "2026-12-26T00:00:00Z",
-            serde_json::json!({
-                "parentNodeId": "worker-override-9",
-                "parentSessionId": "parent-1",
-                "childSessionId": "child-remote",
-                "sourceNodeId": "desktop-home-1",
-                "sourceSessionId": "child-remote",
-                "status": "completed",
-                "summary": "done",
-                "completedAt": "2026-12-26T00:00:00Z",
-                "notifyParentOnComplete": true
-            }),
-        );
-        normalize_inbound_for_node_id_override(
-            &mut matching,
-            Some("worker-override-9"),
-            "acpd-local",
-        );
-        assert_eq!(matching.payload["parentNodeId"], "acpd-local");
+    fn normalize_inbound_maps_overridden_node_ids_symmetrically_back_to_engine_node_id() {
+        let cases = [
+            ("orchestration.child_completed", "parentNodeId"),
+            ("session.create", "parentNodeId"),
+            ("session.hydrate", "parentNodeId"),
+            ("orchestration.send_to_session", "callerNodeId"),
+            ("session.dispatch", "callerNodeId"),
+            ("prompt.send", "sourceNodeId"),
+            ("session.prompt", "sourceNodeId"),
+        ];
+        for (msg_type, field) in cases {
+            let mut matching = Envelope::new(
+                "msg-in-match",
+                msg_type,
+                "2026-12-26T00:00:00Z",
+                serde_json::json!({ field: "worker-override-9" }),
+            );
+            normalize_inbound_for_node_id_override(
+                &mut matching,
+                Some("worker-override-9"),
+                "acpd-local",
+            );
+            assert_eq!(
+                matching.payload[field], "acpd-local",
+                "{msg_type}.{field} should map override -> engine_node_id"
+            );
 
-        // Mismatched parentNodeId targeting a different node must remain untouched.
-        let mut other = matching.clone();
-        other.payload["parentNodeId"] = serde_json::json!("other-node-2");
-        normalize_inbound_for_node_id_override(&mut other, Some("worker-override-9"), "acpd-local");
-        assert_eq!(other.payload["parentNodeId"], "other-node-2");
+            // Distinct remote node IDs must remain untouched.
+            let mut remote = Envelope::new(
+                "msg-in-remote",
+                msg_type,
+                "2026-12-26T00:00:00Z",
+                serde_json::json!({ field: "desktop-home-1" }),
+            );
+            normalize_inbound_for_node_id_override(
+                &mut remote,
+                Some("worker-override-9"),
+                "acpd-local",
+            );
+            assert_eq!(
+                remote.payload[field], "desktop-home-1",
+                "{msg_type}.{field} must preserve distinct remote node id"
+            );
+        }
     }
 }

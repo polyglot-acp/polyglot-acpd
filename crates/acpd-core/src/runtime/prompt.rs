@@ -21,7 +21,6 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::reducer::SessionState;
 
-use super::child_completion::resolve_turn_parent_target;
 use super::connection::ConnectOwner;
 use super::hook::BeforePromptHookOutcome;
 use super::{
@@ -1764,35 +1763,35 @@ impl AcpdEngine {
                     CancelBeforeStart,
                     Superseded,
                 }
-                let pre_hook_check = {
+                let (pre_hook_check, superseded_child_ev) = {
                     let mut map = self.inner.sessions.lock().await;
-                    let (check, register_local_parent) = match map.get_mut(&session_id) {
-                        Some(sess) if sess.active_turn_gen == reserved_gen => {
-                            let target = resolve_turn_parent_target(sess, &item);
-                            sess.active_turn_parent_target = target.clone();
-                            if sess.cancel_before_turn_start {
-                                (PreHookCheck::CancelBeforeStart, None)
-                            } else {
-                                let local_parent = target.and_then(|t| {
-                                    let is_local_parent = t
-                                        .parent_node_id
-                                        .as_deref()
-                                        .map_or(true, |nid| nid == self.node_id());
-                                    if is_local_parent && t.parent_session_id != session_id {
-                                        Some((
-                                            t.parent_session_id,
-                                            sess.state.header.title.clone(),
-                                            now_rfc3339(),
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                });
-                                (PreHookCheck::Proceed, local_parent)
+                    let (check, register_local_parent, superseded_ev) =
+                        match map.get_mut(&session_id) {
+                            Some(sess) if sess.active_turn_gen == reserved_gen => {
+                                let now = now_rfc3339();
+                                let (target, superseded_ev) =
+                                    self.install_turn_parent_target(sess, &item, &now);
+                                if sess.cancel_before_turn_start {
+                                    (PreHookCheck::CancelBeforeStart, None, superseded_ev)
+                                } else {
+                                    let local_parent = target.and_then(|t| {
+                                        let is_local_parent =
+                                            self.is_local_parent_node(t.parent_node_id.as_deref());
+                                        if is_local_parent && t.parent_session_id != session_id {
+                                            Some((
+                                                t.parent_session_id,
+                                                sess.state.header.title.clone(),
+                                                now,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    (PreHookCheck::Proceed, local_parent, superseded_ev)
+                                }
                             }
-                        }
-                        _ => (PreHookCheck::Superseded, None),
-                    };
+                            _ => (PreHookCheck::Superseded, None, None),
+                        };
                     if let Some((parent_sid, child_title, started_at)) = register_local_parent {
                         if let Some(parent) = map.get_mut(&parent_sid) {
                             let title = if child_title.trim().is_empty() {
@@ -1823,8 +1822,11 @@ impl AcpdEngine {
                             }
                         }
                     }
-                    check
+                    (check, superseded_ev)
                 };
+                if let Some(child_ev) = superseded_child_ev {
+                    self.emit_and_deliver_child_completed(child_ev).await;
+                }
                 if matches!(pre_hook_check, PreHookCheck::Superseded) {
                     return;
                 }

@@ -309,7 +309,7 @@ async fn make_engine(factory: Arc<ScriptedAcpFactory>) -> AcpdEngine {
             node_name: "Test Node".to_string(),
             node_kind: NodeKind::Desktop,
             providers_dir: None,
-            manifests: vec![fake_manifest("agy")],
+            manifests: vec![fake_manifest("agy"), fake_manifest("codex")],
             coalesce_window_ms: 1,
             runtime,
             ..EngineConfig::default()
@@ -1227,5 +1227,450 @@ async fn per_task_cancel_of_existing_delegated_local_session_cancels_active_turn
     .await;
     assert_eq!(ev.payload["status"], "cancelled");
     assert_eq!(factory.cancels_for("acp-1").await, 1);
+    engine.shutdown().await;
+}
+
+#[test]
+fn orchestrated_child_tasks_do_not_trigger_parent_soft_yield_or_fail_on_disconnect() {
+    use crate::acp::{ParsedSessionUpdate, StopReason, TokenUsage, ToolCallStatus};
+    use crate::semantic::{SemanticEvent, SemanticEventAggregator};
+
+    let mut agg = SemanticEventAggregator::new(Vec::new());
+    let now = "2026-12-26T02:00:00Z";
+
+    // Register an externally orchestrated child session on the parent.
+    assert!(agg.upsert_background_task(BackgroundTaskRecord {
+        id: "child-orch-1".to_string(),
+        tool_call_id: None,
+        title: "Orchestrated Child".to_string(),
+        kind: BackgroundTaskKind::Subagent,
+        status: BackgroundTaskStatus::Running,
+        started_at: Some(now.to_string()),
+        detail: None,
+    }));
+    assert_eq!(agg.active_background_count(), 1);
+    assert_eq!(agg.active_agent_background_count(), 0);
+
+    // Parent emits assistant text + turn usage + idle/turn-completed updates while only the
+    // orchestrated child is running: MUST NOT emit `BackgroundWaitCandidate`.
+    agg.on_turn_started();
+    assert!(agg
+        .observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Working on parent turn...".to_string(),
+                message_id: None,
+                phase: None,
+            },
+            now,
+        )
+        .is_empty());
+    let usage_events = agg.observe_update(
+        &ParsedSessionUpdate::UsageUpdate {
+            used: 100,
+            size: 1000,
+            cost_amount: None,
+            cost_currency: None,
+            effective_limit: None,
+            turn_usage: Some(TokenUsage {
+                input_tokens: Some(50),
+                output_tokens: Some(50),
+                ..TokenUsage::default()
+            }),
+        },
+        now,
+    );
+    assert!(
+        !usage_events
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundWaitCandidate { .. })),
+        "orchestrated child must not trigger UsageUpdate soft-yield"
+    );
+    let idle_events = agg.observe_update(
+        &ParsedSessionUpdate::StateUpdate {
+            state: Some("idle".to_string()),
+            background: None,
+        },
+        now,
+    );
+    assert!(
+        !idle_events
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundWaitCandidate { .. })),
+        "orchestrated child must not trigger StateUpdate(idle) soft-yield"
+    );
+    let turn_done_events = agg.observe_update(
+        &ParsedSessionUpdate::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            elapsed_ms: None,
+            prompt_id: None,
+            usage: None,
+        },
+        now,
+    );
+    assert!(
+        !turn_done_events
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundWaitCandidate { .. })),
+        "orchestrated child must not trigger TurnCompleted soft-yield"
+    );
+
+    // Add an in-agent detached tool alongside the orchestrated child.
+    let _ = agg.observe_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "in-agent-sched-1".to_string(),
+            title: "schedule timer".to_string(),
+            kind: Some("other".to_string()),
+            status: ToolCallStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: Some(json!({ "tool": "schedule", "cron": "*/5 * * * *" })),
+            raw_output: None,
+            is_background_meta: false,
+        },
+        now,
+    );
+    assert_eq!(agg.active_background_count(), 2);
+    assert_eq!(agg.active_agent_background_count(), 1);
+
+    // Disconnecting the parent's own ACP subprocess fails the in-agent tool ONLY,
+    // preserving the independently running orchestrated child session.
+    let disconnect_events = agg.on_agent_disconnected();
+    assert!(disconnect_events.iter().any(|e| matches!(
+        e,
+        SemanticEvent::BackgroundTaskSettled {
+            task_id,
+            status: BackgroundTaskStatus::Failed
+        } if task_id == "in-agent-sched-1"
+    )));
+    assert!(!disconnect_events.iter().any(|e| matches!(
+        e,
+        SemanticEvent::BackgroundTaskSettled { task_id, .. } if task_id == "child-orch-1"
+    )));
+    let remaining = agg.background_tasks_snapshot();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "child-orch-1");
+    assert_eq!(remaining[0].status, BackgroundTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn soft_yielded_child_switch_provider_emits_cancelled_child_completed() {
+    let factory = Arc::new(ScriptedAcpFactory::new());
+    let (_rel_tx, rel_rx) = oneshot::channel();
+    factory
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackground {
+                tool_call_id: "child-bg-switch".into(),
+                title: "schedule wait".into(),
+                reply: "Running detached job.".into(),
+                release_rx: rel_rx,
+            },
+        )
+        .await;
+
+    let engine = make_engine(Arc::clone(&factory)).await;
+    let mut rx = engine.subscribe_events();
+    hydrate(&engine, "parent-sw", "Parent").await;
+
+    let child_id =
+        dispatch_child(&engine, &mut rx, "d-sw", "parent-sw", "Run bg", Some(false)).await;
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
+    assert_eq!(
+        bg_len(&snapshot(&engine, &mut rx, "sub-sw-run", "parent-sw").await),
+        1
+    );
+
+    send(
+        &engine,
+        "sw-1",
+        "session.switch_provider",
+        json!({ "sessionId": child_id, "targetAgentId": "codex" }),
+    )
+    .await;
+    let ev = next_matching(&mut rx, |e| {
+        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
+    })
+    .await;
+    assert_eq!(ev.payload["status"], "cancelled");
+    assert!(ev.payload["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Provider switch"));
+    assert_eq!(
+        bg_len(&snapshot(&engine, &mut rx, "sub-sw-after", "parent-sw").await),
+        0
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn soft_yielded_child_manual_compact_emits_cancelled_child_completed() {
+    let factory = Arc::new(ScriptedAcpFactory::new());
+    let (_rel_tx, rel_rx) = oneshot::channel();
+    factory
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackground {
+                tool_call_id: "child-bg-compact".into(),
+                title: "schedule wait".into(),
+                reply: "Running detached job.".into(),
+                release_rx: rel_rx,
+            },
+        )
+        .await;
+    // Compaction summary prompt on the fresh ACP session ("acp-2").
+    factory
+        .push(
+            "acp-2",
+            PromptScript::Immediate {
+                reply: "Compacted summary.".into(),
+            },
+        )
+        .await;
+
+    let engine = make_engine(Arc::clone(&factory)).await;
+    let mut rx = engine.subscribe_events();
+    hydrate(&engine, "parent-cmp", "Parent").await;
+
+    let child_id = dispatch_child(
+        &engine,
+        &mut rx,
+        "d-cmp",
+        "parent-cmp",
+        "Run bg",
+        Some(false),
+    )
+    .await;
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
+    assert_eq!(
+        bg_len(&snapshot(&engine, &mut rx, "sub-cmp-run", "parent-cmp").await),
+        1
+    );
+
+    send(
+        &engine,
+        "cmp-1",
+        "session.compact",
+        json!({ "sessionId": child_id }),
+    )
+    .await;
+    let ev = next_matching(&mut rx, |e| {
+        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
+    })
+    .await;
+    assert_eq!(ev.payload["status"], "cancelled");
+    assert!(ev.payload["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Session compaction"));
+    assert_eq!(
+        bg_len(&snapshot(&engine, &mut rx, "sub-cmp-after", "parent-cmp").await),
+        0
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn soft_yielded_child_superseded_by_foreground_turn_and_grandchild_wakeup() {
+    // Part A: Standalone delegated session (`parent_session_id == None`) soft-yields Turn 1,
+    // then receives an unrelated foreground `prompt.send` -> Turn 1's completion is emitted
+    // with Turn 1's summary rather than silently dropped.
+    let factory_a = Arc::new(ScriptedAcpFactory::new());
+    let (_rel_tx, rel_rx) = oneshot::channel();
+    factory_a
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackground {
+                tool_call_id: "bg-sup-a".into(),
+                title: "schedule bg".into(),
+                reply: "Turn 1 delegated result.".into(),
+                release_rx: rel_rx,
+            },
+        )
+        .await;
+    factory_a
+        .push(
+            "acp-1",
+            PromptScript::Immediate {
+                reply: "Unrelated Turn 2 foreground reply.".into(),
+            },
+        )
+        .await;
+
+    let engine_a = make_engine(Arc::clone(&factory_a)).await;
+    let mut rx_a = engine_a.subscribe_events();
+    hydrate(&engine_a, "parent-a", "Parent A").await;
+    hydrate(&engine_a, "worker-a", "Standalone Worker A").await;
+
+    send(
+        &engine_a,
+        "disp-a",
+        "orchestration.send_to_session",
+        json!({
+            "callerNodeId": "node-desktop-1",
+            "callerSessionId": "parent-a",
+            "sessionId": "worker-a",
+            "prompt": "Run delegated bg",
+            "notifyParentOnComplete": false
+        }),
+    )
+    .await;
+    let _ = wait_ack(&mut rx_a, "disp-a").await;
+    let _ = next_matching(&mut rx_a, |e| is_idle_delta(e, "worker-a")).await;
+
+    send(
+        &engine_a,
+        "fg-a",
+        "prompt.send",
+        json!({ "sessionId": "worker-a", "prompt": "New unrelated user turn" }),
+    )
+    .await;
+    let ev_a = next_matching(&mut rx_a, |e| {
+        e.message_type == "orchestration.child_completed"
+            && e.payload["childSessionId"] == "worker-a"
+    })
+    .await;
+    assert_eq!(ev_a.payload["status"], "completed");
+    assert_eq!(ev_a.payload["parentSessionId"], "parent-a");
+    assert_eq!(ev_a.payload["summary"], "Turn 1 delegated result.");
+    assert_eq!(
+        bg_len(&snapshot(&engine_a, &mut rx_a, "sub-a-after", "parent-a").await),
+        0
+    );
+    engine_a.shutdown().await;
+
+    // Part B: Middle-tier child orchestrator soft-yields Turn 1 (`notifyParentOnComplete: true`),
+    // then wakes up on a grandchild `orchestration.child_completed` notification -> preserves
+    // the unsettled parent target and emits Turn 2's synthesized summary to the grandparent.
+    let factory_b = Arc::new(ScriptedAcpFactory::new());
+    let (_rel_b_tx, rel_b_rx) = oneshot::channel();
+    factory_b
+        .push(
+            "acp-1",
+            PromptScript::DetachedBackground {
+                tool_call_id: "bg-mid-b".into(),
+                title: "schedule wait grandchild".into(),
+                reply: "Waiting for grandchild.".into(),
+                release_rx: rel_b_rx,
+            },
+        )
+        .await;
+    factory_b
+        .push(
+            "acp-1",
+            PromptScript::Immediate {
+                reply: "Final synthesized report from grandchild.".into(),
+            },
+        )
+        .await;
+    // Grandparent wakeup turn ("acp-2").
+    factory_b
+        .push(
+            "acp-2",
+            PromptScript::Immediate {
+                reply: "Grandparent received synthesis.".into(),
+            },
+        )
+        .await;
+
+    let engine_b = make_engine(Arc::clone(&factory_b)).await;
+    let mut rx_b = engine_b.subscribe_events();
+    hydrate(&engine_b, "grandparent-b", "Grandparent").await;
+
+    let mid_id = dispatch_child(
+        &engine_b,
+        &mut rx_b,
+        "disp-mid",
+        "grandparent-b",
+        "Coordinate grandchild",
+        Some(true),
+    )
+    .await;
+    let _ = next_matching(&mut rx_b, |e| is_idle_delta(e, &mid_id)).await;
+
+    // Deliver inbound grandchild completion notification to soft-yielded middle-tier child.
+    send(
+        &engine_b,
+        "gc-done",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": mid_id,
+            "childSessionId": "grandchild-1",
+            "sourceNodeId": "node-worker-9",
+            "sourceSessionId": "grandchild-1",
+            "status": "completed",
+            "summary": "Grandchild finished.",
+            "completedAt": "2026-12-26T02:05:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+
+    let ev_b = next_matching(&mut rx_b, |e| {
+        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == mid_id
+    })
+    .await;
+    assert_eq!(ev_b.payload["parentSessionId"], "grandparent-b");
+    assert_eq!(ev_b.payload["status"], "completed");
+    assert_eq!(ev_b.payload["notifyParentOnComplete"], true);
+    assert_eq!(
+        ev_b.payload["summary"],
+        "Final synthesized report from grandchild."
+    );
+    let _ = next_matching(&mut rx_b, |e| is_idle_delta(e, "grandparent-b")).await;
+    let gp_prompts = factory_b.prompts_for("acp-2").await;
+    assert_eq!(gp_prompts.len(), 1);
+    assert!(gp_prompts[0].contains("Final synthesized report from grandchild."));
+    engine_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_task_cancel_of_idle_child_returns_not_found_without_pausing_queue() {
+    let factory = Arc::new(ScriptedAcpFactory::new());
+    factory
+        .push(
+            "acp-1",
+            PromptScript::Immediate {
+                reply: "Child already finished.".into(),
+            },
+        )
+        .await;
+
+    let engine = make_engine(Arc::clone(&factory)).await;
+    let mut rx = engine.subscribe_events();
+    hydrate(&engine, "parent-idle-c", "Parent").await;
+
+    let child_id = dispatch_child(
+        &engine,
+        &mut rx,
+        "disp-idle-c",
+        "parent-idle-c",
+        "Quick task",
+        Some(false),
+    )
+    .await;
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, &child_id)).await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "orchestration.child_completed" && e.payload["childSessionId"] == child_id
+    })
+    .await;
+
+    // Cancelling the already-idle child must return `not_found` and leave `isQueuePaused == false`.
+    send(
+        &engine,
+        "cancel-idle-c",
+        "session.background_task.cancel",
+        json!({ "sessionId": "parent-idle-c", "taskId": child_id }),
+    )
+    .await;
+    let err = next_matching(&mut rx, |e| {
+        e.message_type == "error" && e.correlation_id.as_deref() == Some("cancel-idle-c")
+    })
+    .await;
+    assert_eq!(err.payload["code"], "not_found");
+
+    let child_snap = snapshot(&engine, &mut rx, "sub-idle-c", &child_id).await;
+    assert_eq!(child_snap.payload["isQueuePaused"], false);
     engine.shutdown().await;
 }

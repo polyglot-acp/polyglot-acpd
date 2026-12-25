@@ -1081,7 +1081,7 @@ impl AcpdEngine {
                                                 SessionStatus::Running | SessionStatus::Connecting
                                             )
                                             && !sess.semantic.has_active_foreground_tools()
-                                            && sess.semantic.active_background_count() > 0
+                                            && sess.semantic.active_agent_background_count() > 0
                                         {
                                             if let Some(tx) = sess.foreground_yield_tx.take() {
                                                 let _ = tx.send(());

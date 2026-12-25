@@ -288,11 +288,27 @@ impl SemanticEventAggregator {
         !self.active_foreground.is_empty()
     }
 
-    /// Number of currently running detached background tasks.
+    /// Number of currently running detached background tasks (including externally
+    /// orchestrated child sessions).
     pub fn active_background_count(&self) -> usize {
         self.background_tasks
             .values()
             .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .count()
+    }
+
+    /// Number of currently running in-agent detached background tasks (excluding externally
+    /// orchestrated child sessions tracked via `upsert_background_task`).
+    ///
+    /// Foreground soft-yield must only consider in-agent background tools so running child
+    /// sessions never prematurely soft-yield the parent's own foreground turns.
+    pub fn active_agent_background_count(&self) -> usize {
+        self.background_tasks
+            .iter()
+            .filter(|(id, t)| {
+                t.status == BackgroundTaskStatus::Running
+                    && !self.orchestrated_task_ids.contains(*id)
+            })
             .count()
     }
 
@@ -427,7 +443,7 @@ impl SemanticEventAggregator {
                     .is_some_and(|s| s.eq_ignore_ascii_case("idle"))
                     && self.active_foreground.is_empty()
                 {
-                    let active_bg = self.active_background_count();
+                    let active_bg = self.active_agent_background_count();
                     if active_bg > 0 {
                         events.push(SemanticEvent::BackgroundWaitCandidate {
                             active_background_count: active_bg,
@@ -437,7 +453,7 @@ impl SemanticEventAggregator {
                 events
             }
             ParsedSessionUpdate::TurnCompleted { .. } => {
-                let active_bg = self.active_background_count();
+                let active_bg = self.active_agent_background_count();
                 if self.active_foreground.is_empty() && active_bg > 0 {
                     vec![SemanticEvent::BackgroundWaitCandidate {
                         active_background_count: active_bg,
@@ -463,7 +479,9 @@ impl SemanticEventAggregator {
                 if !text.is_empty() {
                     self.saw_assistant_output_in_step = true;
                     for (id, task) in &self.background_tasks {
-                        if task.status == BackgroundTaskStatus::Running {
+                        if task.status == BackgroundTaskStatus::Running
+                            && !self.orchestrated_task_ids.contains(id)
+                        {
                             self.spoke_after_detach.insert(id.clone());
                         }
                     }
@@ -474,7 +492,7 @@ impl SemanticEventAggregator {
                 turn_usage: Some(_),
                 ..
             } => {
-                let active_bg = self.active_background_count();
+                let active_bg = self.active_agent_background_count();
                 if self.saw_assistant_output_in_step
                     && self.active_foreground.is_empty()
                     && active_bg > 0
@@ -872,12 +890,16 @@ impl SemanticEventAggregator {
         events
     }
 
-    /// Settles both foreground tools and detached background tasks when the agent subprocess exits.
+    /// Settles foreground tools and in-agent detached background tasks when the agent
+    /// subprocess exits, while preserving externally orchestrated child sessions running
+    /// in their own independent `ManagedSession`s.
     pub fn on_agent_disconnected(&mut self) -> Vec<SemanticEvent> {
         let mut events = self.on_turn_settled(StopReason::Cancelled);
         self.spoke_after_detach.clear();
         for (id, task) in &mut self.background_tasks {
-            if task.status == BackgroundTaskStatus::Running {
+            if task.status == BackgroundTaskStatus::Running
+                && !self.orchestrated_task_ids.contains(id)
+            {
                 task.status = BackgroundTaskStatus::Failed;
                 self.background_dirty = true;
                 events.push(SemanticEvent::BackgroundTaskSettled {

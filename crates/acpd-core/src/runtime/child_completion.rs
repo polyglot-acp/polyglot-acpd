@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::hub::{
     BackgroundTaskStatus, ChildCompletedEvent, ChildCompletionStatus, Envelope,
-    SessionBackgroundTaskCancelRequest, TranscriptDeltaOp, TranscriptEntry,
+    SessionBackgroundTaskCancelRequest, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
 };
 
 use super::prompt::try_reserve_turn_status;
@@ -46,6 +46,62 @@ impl AcpdEngine {
                 .max_child_completion_summary_chars,
             self.node_id(),
         ))
+    }
+
+    /// Installs the active parent target for a starting foreground turn, settling any
+    /// unsettled target from a superseded soft-yielded turn cleanly (`TD-002a`).
+    pub(super) fn install_turn_parent_target(
+        &self,
+        sess: &mut ManagedSession,
+        item: &QueuedPrompt,
+        now: &str,
+    ) -> (Option<ActiveChildParentTarget>, Option<ChildCompletedEvent>) {
+        let new_target = resolve_turn_parent_target(sess, item);
+        let prev_target = sess.active_turn_parent_target.take();
+        let mut superseded_ev = None;
+        let effective = match (prev_target, new_target) {
+            (Some(prev), None) if item.is_child_completion_notification => {
+                // Grandchild completion notification waking a soft-yielded middle-tier
+                // child orchestrator: keep the unsettled parent target so the synthesized
+                // turn settles once to the original parent.
+                Some(prev)
+            }
+            (Some(prev), Some(next))
+                if prev.parent_session_id == next.parent_session_id
+                    && prev.parent_node_id == next.parent_node_id =>
+            {
+                // Same parent sent a follow-up turn while the prior turn was soft-yielded:
+                // merge opt-in flag and settle once when the follow-up finishes.
+                Some(ActiveChildParentTarget {
+                    parent_session_id: next.parent_session_id,
+                    parent_node_id: next.parent_node_id,
+                    notify_parent_on_complete: prev.notify_parent_on_complete
+                        || next.notify_parent_on_complete,
+                })
+            }
+            (Some(prev), next) => {
+                // Unrelated foreground turn superseded a soft-yielded delegated turn:
+                // emit the prior turn's completion using its assistant output before the
+                // new turn appends its UserPrompt.
+                superseded_ev = Some(build_child_completed_event(
+                    sess,
+                    prev,
+                    ChildCompletionStatus::Completed,
+                    None,
+                    now,
+                    self.inner
+                        .config
+                        .runtime
+                        .limits
+                        .max_child_completion_summary_chars,
+                    self.node_id(),
+                ));
+                next
+            }
+            (None, next) => next,
+        };
+        sess.active_turn_parent_target = effective.clone();
+        (effective, superseded_ev)
     }
 
     /// Returns true if `parent_node_id` targets this engine's node (or is unspecified).
@@ -83,11 +139,21 @@ impl AcpdEngine {
                 return;
             }
             let is_local_child = map.get(&task_id).is_some_and(|child| {
-                child.state.header.parent_session_id.as_deref() == Some(req.session_id.as_str())
+                let is_owned_child = child.state.header.parent_session_id.as_deref()
+                    == Some(req.session_id.as_str())
                     || child.active_turn_parent_target.as_ref().is_some_and(|t| {
                         t.parent_session_id == req.session_id
                             && self.is_local_parent_node(t.parent_node_id.as_deref())
-                    })
+                    });
+                let is_active = child.compacting
+                    || child.detached_bg_wait_gen.is_some()
+                    || matches!(
+                        child.state.header.status,
+                        SessionStatus::Running
+                            | SessionStatus::Connecting
+                            | SessionStatus::NeedsPermission
+                    );
+                is_owned_child && is_active
             });
             let sess = map.get_mut(&req.session_id).expect("checked above");
             let stopped_task = sess.semantic.cancel_background_task(&task_id);
