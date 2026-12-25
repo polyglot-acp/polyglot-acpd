@@ -28,6 +28,7 @@ This top-level domain is the **async orchestration engine** (`AcpdEngine`) share
 - `inventory.rs` — Provider capability probing cache, `node.register` / `node.inventory` envelope construction, and config option projection.
 - `provider.rs` — `provider.{upsert,remove,probe,auth,logout,query}` command handlers.
 - `transfer.rs` — `node.file_transfer.*` command handlers delegating to `crate::transfer::FileTransferManager`.
+- `reaper.rs` — Diagnostic backstop idle reaper (`reap_idle_once`, `resource_telemetry`, `session.evicted` emission, and hourly transfer staging pruning; see [ADR 0006](../../../../docs/adr/0006-engine-resource-lifecycle-and-backstop-reaper.md)).
 - `branch/` — Parallel side-branch broadcast, follow-up cold resume, landing, summarization, permission guards, and disposal (see [`branch/README.md`](./branch/README.md)).
 
 ## Upstream / Downstream Map

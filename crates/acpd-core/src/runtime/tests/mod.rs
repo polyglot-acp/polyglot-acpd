@@ -3,6 +3,7 @@ mod child_async_completion;
 mod compaction_and_estop;
 mod hook;
 mod liveness_invariants;
+mod resource_invariants;
 mod steering;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

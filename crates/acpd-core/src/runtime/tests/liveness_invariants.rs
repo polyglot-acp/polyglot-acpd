@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use crate::hub::*;
 use crate::provider::load_provider_manifest_str;
 
 #[derive(Debug, Clone, Copy)]
-enum DropPoint {
+pub(super) enum DropPoint {
     SessionSetup,
     CompactRpc,
     SlashCompact,
@@ -35,10 +36,13 @@ enum DropPoint {
 }
 
 #[derive(Debug, Clone)]
-enum ChaosBehavior {
+pub(super) enum ChaosBehavior {
     Healthy {
         advertise_compact_rpc: bool,
     },
+    HealthyWithActiveGoal,
+    ErrorOnPrompt,
+    HangOnPermissionRequest,
     HangOnCompactRpc {
         ignore_cancel: bool,
     },
@@ -63,23 +67,78 @@ enum ChaosBehavior {
     CompactEmitsTerminalUpdateThenHangs,
 }
 
-struct ChaosTransportFactory {
+/// Drop guard counting every active mock server transport spawned by [`ChaosTransportFactory`].
+struct LiveTransportGuard {
+    live_count: Arc<AtomicUsize>,
+    zero_notify: Arc<Notify>,
+}
+
+impl LiveTransportGuard {
+    fn acquire(live_count: Arc<AtomicUsize>, zero_notify: Arc<Notify>) -> Self {
+        live_count.fetch_add(1, Ordering::AcqRel);
+        Self {
+            live_count,
+            zero_notify,
+        }
+    }
+}
+
+impl Drop for LiveTransportGuard {
+    fn drop(&mut self) {
+        if self.live_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.zero_notify.notify_waiters();
+        }
+    }
+}
+
+pub(super) struct ChaosTransportFactory {
     queue: Arc<Mutex<VecDeque<ChaosBehavior>>>,
-    op_started: Arc<Notify>,
+    pub(super) op_started: Arc<Notify>,
     healthy_advertise_rpc: bool,
+    live_count: Arc<AtomicUsize>,
+    zero_notify: Arc<Notify>,
 }
 
 impl ChaosTransportFactory {
-    fn new(behaviors: Vec<ChaosBehavior>, healthy_advertise_rpc: bool) -> (Self, Arc<Notify>) {
+    pub(super) fn new(
+        behaviors: Vec<ChaosBehavior>,
+        healthy_advertise_rpc: bool,
+    ) -> (Arc<Self>, Arc<Notify>) {
         let op_started = Arc::new(Notify::new());
-        (
-            Self {
-                queue: Arc::new(Mutex::new(behaviors.into())),
-                op_started: op_started.clone(),
-                healthy_advertise_rpc,
-            },
-            op_started,
-        )
+        let factory = Arc::new(Self {
+            queue: Arc::new(Mutex::new(behaviors.into())),
+            op_started: op_started.clone(),
+            healthy_advertise_rpc,
+            live_count: Arc::new(AtomicUsize::new(0)),
+            zero_notify: Arc::new(Notify::new()),
+        });
+        (factory, op_started)
+    }
+
+    pub(super) fn live(&self) -> usize {
+        self.live_count.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn wait_until_zero_live(&self, context: &str) {
+        for _ in 0..64 {
+            if self.live() == 0 {
+                return;
+            }
+            let notified = self.zero_notify.notified();
+            if self.live() == 0 {
+                return;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(
+            self.live(),
+            0,
+            "[{context}] pairing invariant violated: leaked {} live transport(s)",
+            self.live()
+        );
     }
 }
 
@@ -108,7 +167,7 @@ async fn write_upd(w: &mut tokio::io::DuplexStream, update: serde_json::Value) {
     .await;
 }
 
-async fn send_cmd(
+pub(super) async fn send_cmd(
     engine: &AcpdEngine,
     id: impl Into<String>,
     msg_type: &str,
@@ -135,12 +194,14 @@ impl AgentTransportFactory for ChaosTransportFactory {
                 advertise_compact_rpc: self.healthy_advertise_rpc,
             });
         let op_started = self.op_started.clone();
+        let guard = LiveTransportGuard::acquire(self.live_count.clone(), self.zero_notify.clone());
 
         Box::pin(async move {
             let (client_read, mut server_write) = tokio::io::duplex(32768);
             let (server_read, client_write) = tokio::io::duplex(32768);
 
             tokio::spawn(async move {
+                let _guard = guard;
                 let mut reader = BufReader::new(server_read);
                 let mut line = String::new();
                 let mut pending_cancel_id = None;
@@ -174,11 +235,14 @@ impl AgentTransportFactory for ChaosTransportFactory {
                                     | ChaosBehavior::CompactEmitsTerminalUpdateThenHangs
                             );
                             let load_session = matches!(behavior, ChaosBehavior::HangOnSessionLoad);
-                            let session_caps = if advertise_compact {
+                            let mut session_caps = if advertise_compact {
                                 json!({ "compact": { "method": "_polyglot/compact" } })
                             } else {
                                 json!({})
                             };
+                            if !load_session {
+                                session_caps["resume"] = json!({});
+                            }
                             write_rpc_ok(
                                 &mut server_write,
                                 &frame.id,
@@ -193,7 +257,11 @@ impl AgentTransportFactory for ChaosTransportFactory {
                         Some("session/new") => match behavior {
                             ChaosBehavior::HangOnSessionSetup => {
                                 op_started.notify_one();
-                                std::future::pending::<()>().await;
+                                let mut drain = String::new();
+                                while reader.read_line(&mut drain).await.unwrap_or(0) > 0 {
+                                    drain.clear();
+                                }
+                                break;
                             }
                             ChaosBehavior::DropPeer(DropPoint::SessionSetup) => {
                                 op_started.notify_one();
@@ -214,10 +282,24 @@ impl AgentTransportFactory for ChaosTransportFactory {
                                 .await;
                             }
                         },
+                        Some("session/resume") => {
+                            let sid = frame
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("sessionId"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("acp-chaos-1");
+                            write_rpc_ok(&mut server_write, &frame.id, json!({ "sessionId": sid }))
+                                .await;
+                        }
                         Some("session/load") => {
                             if matches!(behavior, ChaosBehavior::HangOnSessionLoad) {
                                 op_started.notify_one();
-                                std::future::pending::<()>().await;
+                                let mut drain = String::new();
+                                while reader.read_line(&mut drain).await.unwrap_or(0) > 0 {
+                                    drain.clear();
+                                }
+                                break;
                             } else {
                                 write_rpc_ok(&mut server_write, &frame.id, json!({})).await;
                             }
@@ -364,6 +446,58 @@ impl AgentTransportFactory for ChaosTransportFactory {
                             }
 
                             match behavior {
+                                ChaosBehavior::HealthyWithActiveGoal => {
+                                    write_upd(
+                                        &mut server_write,
+                                        json!({
+                                            "sessionUpdate": "goal_update",
+                                            "status": "active",
+                                            "objective": "Autonomous overnight run"
+                                        }),
+                                    )
+                                    .await;
+                                    write_rpc_ok(
+                                        &mut server_write,
+                                        &frame.id,
+                                        json!({ "stopReason": "end_turn" }),
+                                    )
+                                    .await;
+                                }
+                                ChaosBehavior::ErrorOnPrompt => {
+                                    write_frame(
+                                        &mut server_write,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": frame.id,
+                                            "error": { "code": -32000, "message": "provider failure" }
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                ChaosBehavior::HangOnPermissionRequest => {
+                                    write_frame(
+                                        &mut server_write,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 9901,
+                                            "method": "session/request_permission",
+                                            "params": {
+                                                "sessionId": "acp-chaos-1",
+                                                "toolCall": {
+                                                    "toolCallId": "tc-perm-1",
+                                                    "title": "Run tool",
+                                                    "kind": "execute",
+                                                    "status": "pending"
+                                                },
+                                                "options": [
+                                                    { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }
+                                                ]
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                    op_started.notify_one();
+                                }
                                 ChaosBehavior::HangOnPromptTurn {
                                     ignore_cancel,
                                     emit_tool,
@@ -486,7 +620,12 @@ async fn build_chaos_engine(
     behaviors: Vec<ChaosBehavior>,
     healthy_advertise_rpc: bool,
     timeouts: TimeoutBudget,
-) -> (AcpdEngine, broadcast::Receiver<Envelope>, Arc<Notify>) {
+) -> (
+    AcpdEngine,
+    broadcast::Receiver<Envelope>,
+    Arc<Notify>,
+    Arc<ChaosTransportFactory>,
+) {
     let manifest = load_provider_manifest_str(
         include_str!("../../../../../spec/providers/antigravity.yaml"),
         "antigravity.yaml",
@@ -504,12 +643,32 @@ async fn build_chaos_engine(
             runtime,
             ..EngineConfig::default()
         },
-        Arc::new(factory),
+        factory.clone(),
     )
     .await
     .expect("chaos engine");
     let rx = engine.subscribe_events();
-    (engine, rx, op_started)
+    (engine, rx, op_started, factory)
+}
+
+pub(super) async fn shutdown_and_assert_paired(
+    engine: &AcpdEngine,
+    factory: &ChaosTransportFactory,
+    context: &str,
+) {
+    engine.shutdown().await;
+    factory.wait_until_zero_live(context).await;
+    let tel = engine.resource_telemetry().await;
+    assert_eq!(
+        tel.live_mainline_count, 0,
+        "[{context}] leaked live mainline"
+    );
+    assert_eq!(tel.live_branch_count, 0, "[{context}] leaked live branch");
+    assert_eq!(
+        tel.pending_approval_count, 0,
+        "[{context}] leaked pending approval"
+    );
+    assert_eq!(tel.pending_hook_count, 0, "[{context}] leaked pending hook");
 }
 
 async fn create_session(engine: &AcpdEngine, session_id: &str) {
@@ -915,7 +1074,7 @@ async fn chaos_matrix_timeout_and_peer_eof_unconditionally_recover() {
     ];
 
     for (name, behavior, advertise_rpc, trigger) in cases {
-        let (engine, mut rx, op_started) =
+        let (engine, mut rx, op_started, factory) =
             build_chaos_engine(vec![behavior], advertise_rpc, short_timeouts.clone()).await;
         let sid = format!("sess-{name}");
         match trigger {
@@ -965,7 +1124,7 @@ async fn chaos_matrix_timeout_and_peer_eof_unconditionally_recover() {
             .await
             .unwrap_or_else(|_| panic!("op_started not signaled for {name}"));
         assert_session_recovers_and_accepts_followup(&engine, &mut rx, &sid, name).await;
-        engine.shutdown().await;
+        shutdown_and_assert_paired(&engine, &factory, name).await;
     }
 }
 
@@ -1087,7 +1246,7 @@ async fn chaos_matrix_cancel_force_steer_and_disconnect_break_every_hang() {
     ];
 
     for (name, behavior, advertise_rpc, is_compact, interrupt) in cases {
-        let (engine, mut rx, op_started) = build_chaos_engine(
+        let (engine, mut rx, op_started, factory) = build_chaos_engine(
             vec![behavior],
             advertise_rpc,
             long_hang_short_cancel.clone(),
@@ -1187,11 +1346,11 @@ async fn chaos_matrix_cancel_force_steer_and_disconnect_break_every_hang() {
         }
 
         assert_session_recovers_and_accepts_followup(&engine, &mut rx, &sid, name).await;
-        engine.shutdown().await;
+        shutdown_and_assert_paired(&engine, &factory, name).await;
     }
 
     // Cancel mid `session/load` during cold resume MUST never blackhole future chunks.
-    let (engine, mut rx, op_started) = build_chaos_engine(
+    let (engine, mut rx, op_started, factory) = build_chaos_engine(
         vec![ChaosBehavior::HangOnSessionLoad],
         true,
         long_hang_short_cancel,
@@ -1237,7 +1396,7 @@ async fn chaos_matrix_cancel_force_steer_and_disconnect_break_every_hang() {
     .await;
     assert_session_recovers_and_accepts_followup(&engine, &mut rx, sid, "cancel_session_load")
         .await;
-    engine.shutdown().await;
+    shutdown_and_assert_paired(&engine, &factory, "cancel_session_load").await;
 }
 
 /// Backbone 3: Mid-turn compaction (`ScheduledCancelNow`) and detached background daemon waiter
@@ -1255,7 +1414,7 @@ async fn chaos_compaction_mid_turn_and_detached_daemon_liveness() {
     };
 
     // 1. Mid-turn `session.compact` on a hung no-tools turn cancels and recovers cleanly.
-    let (engine, mut rx, op_started) = build_chaos_engine(
+    let (engine, mut rx, op_started, factory) = build_chaos_engine(
         vec![ChaosBehavior::HangOnPromptTurn {
             ignore_cancel: true,
             emit_tool: false,
@@ -1286,11 +1445,11 @@ async fn chaos_compaction_mid_turn_and_detached_daemon_liveness() {
     .await;
     assert_session_recovers_and_accepts_followup(&engine, &mut rx, sid, "midturn_compact_hang")
         .await;
-    engine.shutdown().await;
+    shutdown_and_assert_paired(&engine, &factory, "midturn_compact_hang").await;
 
     // 2. Detached daemon waiter resolving during compaction NEVER drops a prompt queued during
     //    compaction: the queued prompt MUST execute and land its reply after compaction settles.
-    let (engine, mut rx, op_started) = build_chaos_engine(
+    let (engine, mut rx, op_started, factory) = build_chaos_engine(
         vec![ChaosBehavior::DaemonYieldThenResolveDuringCompact],
         true,
         timeouts,
@@ -1349,14 +1508,15 @@ async fn chaos_compaction_mid_turn_and_detached_daemon_liveness() {
             .await
             .expect("queued prompt during detached daemon compaction was dropped or wedged");
     }
-    engine.shutdown().await;
+    shutdown_and_assert_paired(&engine, &factory, "daemon_compact").await;
 }
 
 /// Backbone 4: Cold `session.hydrate` sanitization and `session.mainline.reset` connection
 /// affinity detachment invariants (boundary-only).
 #[tokio::test]
 async fn cold_hydrate_and_mainline_reset_sanitization_invariants() {
-    let (engine, mut rx, _) = build_chaos_engine(vec![], true, TimeoutBudget::default()).await;
+    let (engine, mut rx, _, factory) =
+        build_chaos_engine(vec![], true, TimeoutBudget::default()).await;
     let sid = "sess-cold-hydrate";
     send_cmd(
         &engine,
@@ -1419,5 +1579,5 @@ async fn cold_hydrate_and_mainline_reset_sanitization_invariants() {
     assert_eq!(res.message_type, "session.mainline.reset.result");
     assert_session_recovers_and_accepts_followup(&engine, &mut rx, sid, "post_mainline_reset")
         .await;
-    engine.shutdown().await;
+    shutdown_and_assert_paired(&engine, &factory, "post_mainline_reset").await;
 }

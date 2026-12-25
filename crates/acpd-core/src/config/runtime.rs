@@ -251,6 +251,41 @@ impl Default for McpProtocolConfig {
     }
 }
 
+/// Diagnostic safety-net idle reaper budgets (`ADR 0006`, `AGENTS.md §3`).
+///
+/// The engine-level reaper is strictly a backstop for missed host disconnects, stale `Error`
+/// sessions, and headless daemon workloads—never a substitute for clean primary teardown paths.
+/// Every intervention increments diagnostic counters and records a bounded history entry so
+/// sawtooth memory patterns can be traced back to the leaking caller path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleReaperConfig {
+    /// Enables the background backstop reaper task when at least one TTL is non-zero.
+    pub enabled: bool,
+    /// Cadence between background backstop sweep passes.
+    pub sweep_interval: Duration,
+    /// Idle duration before backstop-disconnecting an eligible live mainline or side-branch
+    /// handle (`Duration::ZERO` disables automatic disconnect). Defaults strictly above typical
+    /// host prompt-cache-aligned disconnect windows (`8–12 min`).
+    pub idle_disconnect_ttl: Duration,
+    /// Idle duration before backstop-evicting an eligible disconnected, unsubscribed
+    /// `ManagedSession` from `EngineInner.sessions` (`Duration::ZERO` disables automatic eviction).
+    pub idle_evict_ttl: Duration,
+    /// Maximum number of recent diagnostic intervention records retained in memory.
+    pub max_recent_interventions: usize,
+}
+
+impl Default for IdleReaperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sweep_interval: Duration::from_secs(60),
+            idle_disconnect_ttl: Duration::from_secs(30 * 60),
+            idle_evict_ttl: Duration::from_secs(60 * 60),
+            max_recent_interventions: 64,
+        }
+    }
+}
+
 /// Aggregate operational configuration injected into `AcpdEngine` via `EngineConfig` (`ADR 0003`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeConfig {
@@ -264,4 +299,6 @@ pub struct RuntimeConfig {
     pub telemetry: TelemetryConfig,
     /// Standardized `polyglot_app` MCP protocol bounds and defaults (`ADR 0005`).
     pub mcp: McpProtocolConfig,
+    /// Diagnostic safety-net idle reaper budgets (`ADR 0006`).
+    pub idle_reaper: IdleReaperConfig,
 }
