@@ -4,6 +4,7 @@
 pub mod coalescer;
 pub mod config;
 pub mod error;
+pub mod mcp;
 pub mod protocol;
 pub mod providers;
 pub mod runtime;

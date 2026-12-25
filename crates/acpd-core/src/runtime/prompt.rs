@@ -661,16 +661,78 @@ impl AcpdEngine {
                     .map(|m| m.id.clone())
                     .unwrap_or_else(|| "agy".to_string())
             };
-            let agent_id = req.agent_id.unwrap_or(default_agent);
-            let state = SessionState::new(
+            let agent_id = req
+                .agent_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_agent);
+            let caller_sid = req
+                .caller_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let caller_is_local = req
+                .caller_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or(true, |n| n == self.inner.config.node_id);
+            let caller_bypass = if caller_is_local {
+                match caller_sid {
+                    Some(cid) => self
+                        .inner
+                        .sessions
+                        .lock()
+                        .await
+                        .get(cid)
+                        .map(|s| s.bypass_permissions),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let caller_session_is_scoped = caller_sid.is_some() && caller_is_local;
+            let effective_bypass = match crate::mcp::resolve_session_bypass_permissions(
+                req.bypass_permissions,
+                caller_bypass,
+                caller_session_is_scoped,
+                true,
+            ) {
+                Ok(val) => val,
+                Err(err) => {
+                    self.emit_error(corr_id, "permission_escalation_denied", err.to_string());
+                    return;
+                }
+            };
+            let explicit_title = req
+                .title
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let title = explicit_title
+                .clone()
+                .unwrap_or_else(|| "Delegated Session".to_string());
+            let mut state = SessionState::new(
                 sid.clone(),
                 Some(self.inner.config.node_id.clone()),
                 req.project_id,
                 req.workspace_path.unwrap_or_default(),
                 agent_id,
-                req.title.unwrap_or_else(|| "Delegated Session".to_string()),
+                title,
                 &now_rfc3339(),
             );
+            if let Some(custom) =
+                explicit_title.filter(|t| !crate::reducer::is_placeholder_title(t))
+            {
+                state.header.custom_title = Some(custom);
+            }
+            if effective_bypass {
+                state.header.current_mode_id = Some(
+                    self.inner
+                        .config
+                        .host_policy
+                        .bypass_permissions_mode_id
+                        .clone(),
+                );
+            }
             self.inner.sessions.lock().await.insert(
                 sid.clone(),
                 ManagedSession::new(
@@ -679,9 +741,10 @@ impl AcpdEngine {
                     Vec::new(),
                     None,
                     BTreeMap::new(),
-                    false,
+                    effective_bypass,
                 ),
             );
+            self.emit(self.build_incremental_inventory_envelope().await);
             sid
         };
 

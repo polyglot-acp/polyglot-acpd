@@ -33,4 +33,4 @@ This top-level domain is the **async orchestration engine** (`AcpdEngine`) share
 ## Upstream / Downstream Map
 
 - **Upstream callers:** `acpd-ffi` (Desktop C-ABI bridge), `acpd-daemon` (UDS / WebSocket server & Cloud Worker outbound client), and future SDK hosts.
-- **Downstream callees:** `config/`, `providers/`, `state/`, `hub/` (`protocol/`), `coalescer`, `sync`, and `transfer`.
+- **Downstream callees:** `config/`, `mcp/`, `providers/`, `state/`, `hub/` (`protocol/`), `coalescer`, `sync`, and `transfer`.

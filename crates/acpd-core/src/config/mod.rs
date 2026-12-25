@@ -7,7 +7,9 @@ mod host_policy;
 mod runtime;
 
 pub use host_policy::HostPolicy;
-pub use runtime::{BranchLimits, RuntimeConfig, RuntimeLimits, TelemetryConfig, TimeoutBudget};
+pub use runtime::{
+    BranchLimits, McpProtocolConfig, RuntimeConfig, RuntimeLimits, TelemetryConfig, TimeoutBudget,
+};
 
 #[cfg(test)]
 mod tests {

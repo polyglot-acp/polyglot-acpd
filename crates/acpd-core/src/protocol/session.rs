@@ -73,6 +73,11 @@ pub struct PromptSendRequest {
 }
 
 /// `orchestration.send_to_session` cross-session/cross-device dispatch request.
+///
+/// Origin: Hub Protocol v1 & `ADR 0005` (permission symmetry with `session.create`).
+/// Invariant: When `session_id` is omitted (implicit session creation), `bypass_permissions`
+/// explicitly overrides permissions when `Some(bool)` or inherits the calling session's
+/// `bypass_permissions` policy when `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendToSessionRequest {
@@ -92,6 +97,10 @@ pub struct SendToSessionRequest {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Explicit permission bypass override when creating a new target session (`ADR 0005`).
+    /// When `None`, implicit creation inherits the calling session's `bypass_permissions` flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_permissions: Option<bool>,
     pub prompt: String,
     #[serde(default)]
     pub wait_for_turn: bool,

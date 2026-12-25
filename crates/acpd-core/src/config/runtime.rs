@@ -144,6 +144,92 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Standardized `polyglot_app` MCP protocol operational knobs (`ADR 0005`, `AGENTS.md §3`).
+///
+/// Centralizes timeout clamps, short-probe guidance thresholds, and bounded transcript/diff
+/// pagination limits shared across `acpd-core::mcp` schema descriptions, validation, and hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpProtocolConfig {
+    /// Default MCP protocol version advertised when a client omits `params.protocolVersion`.
+    pub default_protocol_version: String,
+    /// Recommended upper bound (seconds) for synchronous `waitForTurn: true` short probes (`ADR 0005`).
+    pub sync_probe_recommended_max_sec: u32,
+    /// Default `timeoutSec` applied when `polyglot_send_to_session` runs with `waitForTurn: true`.
+    pub send_wait_default_timeout_sec: u32,
+    /// Minimum permitted `timeoutSec` for `polyglot_send_to_session`.
+    pub send_wait_min_timeout_sec: u32,
+    /// Maximum permitted `timeoutSec` for `polyglot_send_to_session`.
+    pub send_wait_max_timeout_sec: u32,
+    /// Default `timeoutSec` for `polyglot_branch_fanout` when `waitForCompletion: true`.
+    pub branch_wait_default_timeout_sec: u32,
+    /// Minimum permitted `timeoutSec` for `polyglot_branch_fanout`.
+    pub branch_wait_min_timeout_sec: u32,
+    /// Maximum permitted `timeoutSec` for `polyglot_branch_fanout`.
+    pub branch_wait_max_timeout_sec: u32,
+    /// Maximum allowed side-branch fan-out nesting depth advertised & enforced by the MCP router.
+    pub branch_max_fanout_depth: u64,
+    /// Maximum number of target agents permitted per `polyglot_branch_fanout` call.
+    pub branch_max_fanout_targets: usize,
+    /// Maximum cross-session delegation chain length enforced by the MCP router on `polyglot_send_to_session`.
+    pub max_delegation_depth: usize,
+    /// Default `tailTurns` returned by `polyglot_read_session`.
+    pub read_default_tail_turns: u32,
+    /// Maximum `tailTurns` accepted by `polyglot_read_session`.
+    pub read_max_tail_turns: u32,
+    /// Default `maxEntries` returned by `polyglot_read_session`.
+    pub read_default_max_entries: u32,
+    /// Maximum `maxEntries` accepted by `polyglot_read_session`.
+    pub read_max_max_entries: u32,
+    /// Minimum `maxCharsPerEntry` accepted by `polyglot_read_session`.
+    pub read_min_chars_per_entry: u32,
+    /// Default `maxCharsPerEntry` returned by `polyglot_read_session`.
+    pub read_default_max_chars_per_entry: u32,
+    /// Maximum `maxCharsPerEntry` accepted by `polyglot_read_session`.
+    pub read_max_chars_per_entry: u32,
+    /// Default `limit` returned by `polyglot_search_sessions`.
+    pub search_default_limit: u32,
+    /// Maximum `limit` accepted by `polyglot_search_sessions`.
+    pub search_max_limit: u32,
+    /// Minimum `maxCharsPerDiff` accepted by `polyglot_read_session_diffs`.
+    pub diff_min_chars: u32,
+    /// Default `maxCharsPerDiff` returned by `polyglot_read_session_diffs`.
+    pub diff_default_max_chars: u32,
+    /// Maximum `maxCharsPerDiff` accepted by `polyglot_read_session_diffs`.
+    pub diff_max_chars: u32,
+}
+
+impl Default for McpProtocolConfig {
+    fn default() -> Self {
+        let branch_defaults = BranchLimits::default();
+        let runtime_defaults = RuntimeLimits::default();
+        Self {
+            default_protocol_version: "2025-06-18".to_string(),
+            sync_probe_recommended_max_sec: 15,
+            send_wait_default_timeout_sec: 120,
+            send_wait_min_timeout_sec: 5,
+            send_wait_max_timeout_sec: 600,
+            branch_wait_default_timeout_sec: 120,
+            branch_wait_min_timeout_sec: 1,
+            branch_wait_max_timeout_sec: 300,
+            branch_max_fanout_depth: branch_defaults.max_fanout_depth,
+            branch_max_fanout_targets: branch_defaults.max_fanout_targets,
+            max_delegation_depth: runtime_defaults.max_delegation_depth,
+            read_default_tail_turns: 12,
+            read_max_tail_turns: 100,
+            read_default_max_entries: 80,
+            read_max_max_entries: 200,
+            read_min_chars_per_entry: 256,
+            read_default_max_chars_per_entry: 8_000,
+            read_max_chars_per_entry: 32_000,
+            search_default_limit: 20,
+            search_max_limit: 100,
+            diff_min_chars: 256,
+            diff_default_max_chars: 6_000,
+            diff_max_chars: 24_000,
+        }
+    }
+}
+
 /// Aggregate operational configuration injected into `AcpdEngine` via `EngineConfig` (`ADR 0003`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeConfig {
@@ -155,4 +241,6 @@ pub struct RuntimeConfig {
     pub limits: RuntimeLimits,
     /// Segment-level generation telemetry sampling parameters (`ADR 0004`).
     pub telemetry: TelemetryConfig,
+    /// Standardized `polyglot_app` MCP protocol bounds and defaults (`ADR 0005`).
+    pub mcp: McpProtocolConfig,
 }
