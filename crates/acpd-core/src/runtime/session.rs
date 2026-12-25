@@ -6,14 +6,15 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::config::HostPolicy;
+use crate::error::AcpdError;
 use crate::hub::{
-    ApprovalRequestedEvent, Envelope, SessionConfigSetRequest, SessionCreateRequest,
-    SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
+    AgentActivityState, ApprovalRequestedEvent, Envelope, SessionConfigSetRequest,
+    SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
     SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest, SessionHeader,
     SessionHydrateRequest, SessionIdRequest, SessionListResult, SessionSearchHit,
     SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent, SessionStatus,
     SessionSubscribeRequest, SessionSwitchProviderRequest, SessionUnsubscribeRequest,
-    SessionUpdateRequest, TranscriptDeltaOp, TranscriptEntry,
+    SessionUpdateRequest, SteerPhase, TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::now_rfc3339;
 use crate::reducer::{
@@ -25,7 +26,10 @@ use super::inventory::{
     apply_preferences_to_config_options, is_mode_config_option, is_model_config_option,
     is_thought_config_option, project_config_options_for_model,
 };
-use super::{new_msg_id, AcpdEngine, LiveAgentHandle, ManagedSession, QueuedPrompt};
+use super::{
+    new_msg_id, AcpdEngine, CompactionInterrupt, LiveAgentHandle, ManagedSession, QueuedPrompt,
+    TurnInterrupt,
+};
 
 impl AcpdEngine {
     pub(super) async fn handle_session_list(&self, corr_id: String) {
@@ -214,6 +218,10 @@ impl AcpdEngine {
             state.header.updated_at = Some(updated);
         }
         state.entries = req.entries;
+        // Cold-hydrated sessions have no live upstream agent; settle any lingering open
+        // mainline entries (e.g. compaction/tool_call/streaming text) so nothing resurrects
+        // wedged in `in_progress`.
+        let _ = state.finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
         state.mainline_epoch = req.mainline_epoch;
         state.side_branches = req.side_branches;
         sanitize_cold_restored_branches(&mut state, &now);
@@ -264,20 +272,43 @@ impl AcpdEngine {
         }
         let header = managed.state.header.clone();
 
-        let old_handles = {
+        let (old_handles, had_old, drained_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             let mut handles = Vec::new();
-            if let Some(mut old) = map.remove(&req.session_id) {
-                if let Some(live) = old.live.take() {
+            let (had_old, drained) = if let Some(mut old) = map.remove(&req.session_id) {
+                // Preserve strictly monotonic generations & connection IDs across replacement
+                // so in-flight tasks from the displaced session cannot suffer ABA collisions.
+                managed.active_turn_gen = old.active_turn_gen.wrapping_add(1);
+                managed.compaction_gen = old.compaction_gen.wrapping_add(1);
+                managed.next_conn_id = old.next_conn_id.wrapping_add(1);
+                if let Some(tx) = old.active_compaction_cancel.take() {
+                    let _ = tx.send(CompactionInterrupt::Disconnected);
+                }
+                if let Some(tx) = old.active_turn_cancel.take() {
+                    let _ = tx.send(TurnInterrupt::Disconnected);
+                }
+                if let Some(live) = old.detach_live() {
                     handles.push(live);
                 }
                 for (_, branch_live) in old.live_branches.drain() {
                     handles.push(branch_live);
                 }
-            }
-            map.insert(req.session_id, managed);
-            handles
+                let drained = self
+                    .drain_pending_approvals_under_sessions_lock(&req.session_id)
+                    .await;
+                (true, drained)
+            } else {
+                (false, Vec::new())
+            };
+            map.insert(req.session_id.clone(), managed);
+            (handles, had_old, drained)
         };
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
+        }
+        if had_old {
+            self.cancel_pending_hooks_for_session(&req.session_id).await;
+        }
         for mut live in old_handles {
             live.client.close().await;
             if let Some(mut child) = live.child.take() {
@@ -316,18 +347,14 @@ impl AcpdEngine {
                 if sess.state.header.workspace_path != ws {
                     sess.state.header.workspace_path = ws.clone();
                     sess.state.header.has_workspace = !ws.trim().is_empty();
-                    disconnect_live = sess.live.take();
-                    sess.live_synced_up_to_entry_id = None;
-                    sess.state.header.is_connected = false;
+                    disconnect_live = sess.detach_live();
                 }
             }
             if let Some(mcp) = req.mcp_servers {
                 if sess.mcp_servers != mcp {
                     sess.mcp_servers = mcp;
                     if disconnect_live.is_none() {
-                        disconnect_live = sess.live.take();
-                        sess.live_synced_up_to_entry_id = None;
-                        sess.state.header.is_connected = false;
+                        disconnect_live = sess.detach_live();
                     }
                 }
             }
@@ -335,9 +362,7 @@ impl AcpdEngine {
                 if sess.system_prompt.as_ref() != Some(&sp) {
                     sess.system_prompt = if sp.is_null() { None } else { Some(sp) };
                     if disconnect_live.is_none() {
-                        disconnect_live = sess.live.take();
-                        sess.live_synced_up_to_entry_id = None;
-                        sess.state.header.is_connected = false;
+                        disconnect_live = sess.detach_live();
                     }
                 }
             }
@@ -345,9 +370,7 @@ impl AcpdEngine {
                 if sess.env_overrides != env_ov {
                     sess.env_overrides = env_ov;
                     if disconnect_live.is_none() {
-                        disconnect_live = sess.live.take();
-                        sess.live_synced_up_to_entry_id = None;
-                        sess.state.header.is_connected = false;
+                        disconnect_live = sess.detach_live();
                     }
                 }
             }
@@ -355,6 +378,14 @@ impl AcpdEngine {
                 sess.native_auto_compact_env_injected = false;
                 sess.pending_compaction = None;
                 sess.mid_turn_auto_compact_streak = 0;
+                let now = now_rfc3339();
+                ops.extend(
+                    sess.state
+                        .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed),
+                );
+                if sess.semantic.take_background_dirty() {
+                    ops.push(sess.background_tasks_replace_op());
+                }
             }
             if let Some(bypass) = req.bypass_permissions {
                 sess.bypass_permissions = bypass;
@@ -406,12 +437,28 @@ impl AcpdEngine {
     }
 
     pub(super) async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
-        self.cancel_pending_approvals_for_session(&req.session_id)
-            .await;
+        // Remove session AND drain approvals atomically under the canonical `sessions -> approvals`
+        // lock order so no newly recreated session with the same ID can have its approval cancelled.
+        let (removed, drained_approvals) = {
+            let mut map = self.inner.sessions.lock().await;
+            let removed = map.remove(&req.session_id);
+            let drained = self
+                .drain_pending_approvals_under_sessions_lock(&req.session_id)
+                .await;
+            (removed, drained)
+        };
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
+        }
         self.cancel_pending_hooks_for_session(&req.session_id).await;
-        let removed = { self.inner.sessions.lock().await.remove(&req.session_id) };
         if let Some(mut sess) = removed {
-            if let Some(mut live) = sess.live.take() {
+            if let Some(tx) = sess.active_compaction_cancel.take() {
+                let _ = tx.send(CompactionInterrupt::Disconnected);
+            }
+            if let Some(tx) = sess.active_turn_cancel.take() {
+                let _ = tx.send(TurnInterrupt::Disconnected);
+            }
+            if let Some(mut live) = sess.detach_live() {
                 live.client.close().await;
                 if let Some(mut child) = live.child.take() {
                     child.kill_tree().await;
@@ -434,15 +481,23 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionDisconnectRequest,
     ) {
-        self.cancel_pending_approvals_for_session(&req.session_id)
-            .await;
-        self.cancel_pending_hooks_for_session(&req.session_id).await;
-        let to_close = {
+        // Mutate session state, detach live handles (`active_conn_id = None`), AND drain pending
+        // approvals atomically under `sessions -> approvals` so a follow-up turn starting after
+        // disconnect can never have its newly registered approval cancelled by this teardown.
+        let (to_close, drained_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             let mut handles = Vec::new();
+            let mut should_drain = false;
             if req.evict {
                 if let Some(mut s) = map.remove(&req.session_id) {
-                    if let Some(live) = s.live.take() {
+                    should_drain = true;
+                    if let Some(tx) = s.active_compaction_cancel.take() {
+                        let _ = tx.send(CompactionInterrupt::Disconnected);
+                    }
+                    if let Some(tx) = s.active_turn_cancel.take() {
+                        let _ = tx.send(TurnInterrupt::Disconnected);
+                    }
+                    if let Some(live) = s.detach_live() {
                         handles.push(live);
                     }
                     for (_, branch_live) in s.live_branches.drain() {
@@ -450,15 +505,90 @@ impl AcpdEngine {
                     }
                 }
             } else if let Some(sess) = map.get_mut(&req.session_id) {
+                should_drain = true;
+                if let Some(tx) = sess.active_compaction_cancel.take() {
+                    let _ = tx.send(CompactionInterrupt::Disconnected);
+                }
+                if let Some(tx) = sess.active_turn_cancel.take() {
+                    let _ = tx.send(TurnInterrupt::Disconnected);
+                }
+                let was_compacting = sess.compacting
+                    || sess.active_compaction_gen.is_some()
+                    || sess.state.usage.compaction_in_progress;
+                let was_busy = matches!(
+                    sess.state.header.status,
+                    SessionStatus::Running
+                        | SessionStatus::Connecting
+                        | SessionStatus::NeedsPermission
+                );
+                // Invalidate any in-flight foreground/detached turn generation so a late
+                // transport error from closing `live` cannot clobber the settled `Idle` state.
+                sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                sess.cancel_before_turn_start = false;
                 sess.state.header.is_connected = false;
+                sess.state.header.has_pending_permission = false;
+                sess.state.header.has_pending_question = false;
                 sess.state.acp_session_id = None;
                 sess.live_synced_up_to_entry_id = None;
                 sess.pending_compaction = None;
+                sess.compacting = false;
+                sess.compaction_started = false;
+                sess.active_compaction_gen = None;
+                sess.compaction_summary_buf.clear();
+                sess.compaction_tokens_before = None;
+                sess.state.usage.compaction_in_progress = false;
+                let had_live_tps = sess.state.usage.live_tps.take().is_some();
+                sess.telemetry.reset();
+                sess.foreground_yield_tx = None;
+                sess.detached_bg_wait_gen = None;
                 sess.native_auto_compact_env_injected = false;
                 sess.mid_turn_auto_compact_streak = 0;
-                sess.coalescer.clear();
+                let steer_was_active =
+                    sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty();
+                if steer_was_active {
+                    sess.steer_buffer.clear();
+                    sess.steer_phase = SteerPhase::Idle;
+                }
+                let now = now_rfc3339();
+                let mut ops = sess
+                    .state
+                    .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
+                let _ = sess.semantic.on_agent_disconnected();
+                if sess.semantic.take_background_dirty() {
+                    ops.push(sess.background_tasks_replace_op());
+                }
+                if was_busy || was_compacting {
+                    sess.state.header.status = SessionStatus::Idle;
+                    sess.state.header.activity_state = AgentActivityState::Idle;
+                    sess.state.header.updated_at = Some(now);
+                    ops.push(TranscriptDeltaOp::StatusUpdate {
+                        status: SessionStatus::Idle,
+                        activity_state: AgentActivityState::Idle,
+                        detail: Some("Session disconnected.".to_string()),
+                        last_stop_reason: None,
+                    });
+                }
+                if was_compacting || had_live_tps {
+                    ops.push(TranscriptDeltaOp::UsageUpdate {
+                        usage: sess.state.usage.clone(),
+                    });
+                }
+                if steer_was_active {
+                    ops.push(sess.steer_state_update_op());
+                }
+                if !ops.is_empty() {
+                    self.push_ops_and_maybe_flush(sess, ops);
+                    if let Some(batch) =
+                        sess.coalescer.flush(&req.session_id, sess.state.next_seq())
+                    {
+                        sess.delta_ring.push(batch.clone());
+                        self.emit_delta(batch);
+                    }
+                } else {
+                    sess.coalescer.clear();
+                }
                 sess.delta_ring.clear();
-                if let Some(live) = sess.live.take() {
+                if let Some(live) = sess.detach_live() {
                     handles.push(live);
                 }
                 for (_, branch_live) in sess.live_branches.drain() {
@@ -468,8 +598,18 @@ impl AcpdEngine {
                 sess.pending_branch_disposals.clear();
                 sess.cancelled_branches.clear();
             }
-            handles
+            let drained = if should_drain {
+                self.drain_pending_approvals_under_sessions_lock(&req.session_id)
+                    .await
+            } else {
+                Vec::new()
+            };
+            (handles, drained)
         };
+        if !drained_approvals.is_empty() {
+            self.finish_cancelled_approvals(drained_approvals).await;
+        }
+        self.cancel_pending_hooks_for_session(&req.session_id).await;
         for mut live in to_close {
             live.client.close().await;
             if let Some(mut child) = live.child.take() {
@@ -602,10 +742,17 @@ impl AcpdEngine {
                 self.emit_ack(corr_id, Some("provider_unchanged".to_string()), Some(h));
                 return;
             }
-            let old_live = sess.live.take();
-            sess.live_synced_up_to_entry_id = None;
-            sess.state.header.is_connected = false;
+            let old_live = sess.detach_live();
+            sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+            sess.detached_bg_wait_gen = None;
+            sess.foreground_yield_tx = None;
+            sess.cancel_before_turn_start = false;
+            if let Some(tx) = sess.active_turn_cancel.take() {
+                let _ = tx.send(TurnInterrupt::Disconnected);
+            }
             sess.deferred_config_updates.clear();
+            let _ = sess.semantic.on_agent_disconnected();
+            let bg_dirty = sess.semantic.take_background_dirty();
             sess.semantic
                 .set_background_tool_names(target_manifest_bg_tools);
             let current_epoch = sess.state.mainline_epoch;
@@ -678,6 +825,12 @@ impl AcpdEngine {
             let usage_changed = sess.state.usage != prev_usage;
 
             let now = now_rfc3339();
+            let detached_entry_ops = if old_live.is_some() {
+                sess.state
+                    .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed)
+            } else {
+                Vec::new()
+            };
             let pending_origin = match sess.state.entries.last() {
                 Some(TranscriptEntry::ProviderHandoff {
                     id, from_agent_id, ..
@@ -742,7 +895,8 @@ impl AcpdEngine {
                         detached: false,
                         detached_at_epoch: None,
                     };
-                    let mut ops = sess.state.append_or_upsert_entry(updated_entry, true, &now);
+                    let mut ops = detached_entry_ops;
+                    ops.extend(sess.state.append_or_upsert_entry(updated_entry, true, &now));
                     ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                         config_options: sess.state.config_options.clone(),
                     });
@@ -750,6 +904,9 @@ impl AcpdEngine {
                         ops.push(TranscriptDeltaOp::UsageUpdate {
                             usage: sess.state.usage.clone(),
                         });
+                    }
+                    if bg_dirty {
+                        ops.push(sess.background_tasks_replace_op());
                     }
                     ops.push(sess.affinities_replace_op());
                     self.push_ops_and_maybe_flush(sess, ops);
@@ -781,9 +938,11 @@ impl AcpdEngine {
                     detached: false,
                     detached_at_epoch: None,
                 };
-                let mut ops = sess
-                    .state
-                    .append_or_upsert_entry(handoff_entry, false, &now);
+                let mut ops = detached_entry_ops;
+                ops.extend(
+                    sess.state
+                        .append_or_upsert_entry(handoff_entry, false, &now),
+                );
                 ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                     config_options: sess.state.config_options.clone(),
                 });
@@ -791,6 +950,9 @@ impl AcpdEngine {
                     ops.push(TranscriptDeltaOp::UsageUpdate {
                         usage: sess.state.usage.clone(),
                     });
+                }
+                if bg_dirty {
+                    ops.push(sess.background_tasks_replace_op());
                 }
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
@@ -842,15 +1004,24 @@ impl AcpdEngine {
         };
 
         if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
-            match client
-                .control_goal(
+            let rpc_timeout = self.inner.config.runtime.timeouts.control_rpc;
+            let goal_res = match tokio::time::timeout(
+                rpc_timeout,
+                client.control_goal(
                     &acp_sid,
                     &req.action,
                     req.objective.as_deref(),
                     req.token_budget,
-                )
-                .await
+                ),
+            )
+            .await
             {
+                Ok(r) => r,
+                Err(_) => Err(AcpdError::Timeout(
+                    "session goal control RPC timed out".to_string(),
+                )),
+            };
+            match goal_res {
                 Ok(res) => {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(&req.session_id) {
@@ -1194,10 +1365,20 @@ impl AcpdEngine {
 
         if !is_busy {
             if let (Some(client), Some(acp_sid)) = (live_client, acp_sid) {
-                match client
-                    .set_config_option(&acp_sid, &req.config_id, &req.value)
-                    .await
+                let rpc_timeout = self.inner.config.runtime.timeouts.control_rpc;
+                let set_res = match tokio::time::timeout(
+                    rpc_timeout,
+                    client.set_config_option(&acp_sid, &req.config_id, &req.value),
+                )
+                .await
                 {
+                    Ok(r) => r,
+                    Err(_) => Err(AcpdError::Timeout(format!(
+                        "session/set_config_option timed out for \"{}\"",
+                        req.config_id
+                    ))),
+                };
+                match set_res {
                     Ok(res) => {
                         let mut map = self.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&req.session_id) {
@@ -1222,9 +1403,29 @@ impl AcpdEngine {
                     }
                     Err(err) if err.is_method_not_found() => {
                         let legacy = if req.config_id == "model" {
-                            client.set_model(&acp_sid, &req.value).await
+                            match tokio::time::timeout(
+                                rpc_timeout,
+                                client.set_model(&acp_sid, &req.value),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(AcpdError::Timeout(
+                                    "session/set_model timed out".to_string(),
+                                )),
+                            }
                         } else if req.config_id == "mode" {
-                            client.set_mode(&acp_sid, &req.value).await
+                            match tokio::time::timeout(
+                                rpc_timeout,
+                                client.set_mode(&acp_sid, &req.value),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(AcpdError::Timeout(
+                                    "session/set_mode timed out".to_string(),
+                                )),
+                            }
                         } else {
                             Err(err)
                         };

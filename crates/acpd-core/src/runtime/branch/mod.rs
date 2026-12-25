@@ -157,7 +157,7 @@ impl AcpdEngine {
                     }
                 }
                 // Disconnect any active live upstream session and any detached branch handles.
-                let old_live = sess.live.take();
+                let old_live = sess.detach_live();
                 sess.live_synced_up_to_entry_id = None;
                 sess.unseen_mainline_entry_ids.clear();
                 let detached_set: HashSet<&str> = outcome
@@ -184,7 +184,7 @@ impl AcpdEngine {
                 sess.state.header.is_connected = false;
                 sess.pending_handoff_context = None;
 
-                let ops = vec![
+                let mut ops = vec![
                     TranscriptDeltaOp::MainlineReset {
                         anchor_entry_id: req.anchor_entry_id.clone(),
                         previous_epoch: outcome.previous_epoch,
@@ -201,6 +201,9 @@ impl AcpdEngine {
                     },
                     sess.affinities_replace_op(),
                 ];
+                if sess.semantic.take_background_dirty() {
+                    ops.push(sess.background_tasks_replace_op());
+                }
                 self.push_ops_and_maybe_flush(sess, ops);
 
                 (
@@ -264,7 +267,7 @@ impl AcpdEngine {
             };
             // Disconnect any post-reset live session and invalidate prior-epoch affinities
             // so the next mainline turn cleanly replays the restored canonical transcript.
-            let old_live = sess.live.take();
+            let old_live = sess.detach_live();
             sess.live_synced_up_to_entry_id = None;
             sess.unseen_mainline_entry_ids.clear();
             sess.state.acp_session_id = None;
@@ -276,7 +279,7 @@ impl AcpdEngine {
                 }
             }
 
-            let ops = vec![
+            let mut ops = vec![
                 TranscriptDeltaOp::MainlineUndoReset {
                     restored_epoch: outcome.restored_epoch,
                     mainline_epoch: outcome.mainline_epoch,
@@ -291,6 +294,9 @@ impl AcpdEngine {
                 },
                 sess.affinities_replace_op(),
             ];
+            if sess.semantic.take_background_dirty() {
+                ops.push(sess.background_tasks_replace_op());
+            }
             self.push_ops_and_maybe_flush(sess, ops);
             (sess.state.header.clone(), old_live)
         };

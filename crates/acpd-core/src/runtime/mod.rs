@@ -273,6 +273,24 @@ impl QueuedPrompt {
 /// allowed within a single user prompt without fresh user input or context shrinkage.
 pub(super) const MAX_MID_TURN_AUTO_COMPACT_STREAK: u8 = 3;
 
+/// Out-of-band interrupt signal delivered to an active `execute_session_compaction` task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactionInterrupt {
+    UserCancelled,
+    ForceSteer,
+    PeerClosed,
+    Disconnected,
+}
+
+/// Out-of-band interrupt signal delivered to an active `run_prompt_turn` task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnInterrupt {
+    UserCancelled,
+    ForceSteer,
+    PeerClosed,
+    Disconnected,
+}
+
 /// Deferred compaction scheduled mid-turn to fire at the next `ToolBoundaryReached`
 /// (or immediately when no foreground tools are executing).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +347,11 @@ pub(super) struct LiveAgentHandle {
 pub(super) struct ManagedSession {
     pub(super) state: SessionState,
     pub(super) live: Option<LiveAgentHandle>,
+    /// Monotonic counter issuing a unique ID for each mainline transport connection.
+    pub(super) next_conn_id: u64,
+    /// ID of the currently authoritative mainline transport connection (`None` when detached).
+    /// Guards `spawn_peer_event_pump` against stale `PeerEvent`s from superseded connections.
+    pub(super) active_conn_id: Option<u64>,
     /// Dedicated per-side-branch live ACP handles keyed by `branch_id` (ADR 0007 M2).
     pub(super) live_branches: HashMap<String, LiveAgentHandle>,
     /// Branch IDs currently executing an in-flight ACP `session/prompt` turn (used for
@@ -365,8 +388,12 @@ pub(super) struct ManagedSession {
     pub(super) steer_phase: SteerPhase,
     /// Synchronous L1 -> L2 semantic event aggregator (`tool.*`, `background.*`).
     pub(super) semantic: SemanticEventAggregator,
-    /// Monotonic generation incremented each time a foreground turn starts.
+    /// Monotonic generation incremented each time a foreground turn starts or is externally settled.
     pub(super) active_turn_gen: u64,
+    /// Set by `prompt.cancel` when a turn has reserved status (`Running`/`Connecting`) while an
+    /// async `before_prompt` hook is still awaiting, preventing `FailOpen` hooks from resurrecting
+    /// the cancelled turn.
+    pub(super) cancel_before_turn_start: bool,
     /// Monotonic tick incremented on every inbound L1 update to debounce background-wait yields.
     pub(super) last_update_tick: u64,
     /// Oneshot fired when L2 confirms the foreground turn yielded to detached background waiting.
@@ -387,10 +414,21 @@ pub(super) struct ManagedSession {
     pub(super) telemetry: TurnTelemetryTracker,
     /// Guard preventing concurrent manual/automatic compaction passes on this session.
     pub(super) compacting: bool,
+    /// Runtime-owned flag distinguishing a pre-reserved compaction (not yet entered
+    /// `execute_session_compaction`) from an actively executing compaction pass. Unlike
+    /// `state.usage.compaction_in_progress`, this is NEVER cleared by inbound upstream
+    /// `CompactionUpdate` notifications before the RPC/prompt finishes settling.
+    pub(super) compaction_started: bool,
     /// Monotonic generation counter for engine-owned `execute_session_compaction` passes.
     pub(super) compaction_gen: u64,
     /// Active engine-owned compaction pass generation (`Some` while `execute_session_compaction` owns teardown).
     pub(super) active_compaction_gen: Option<u64>,
+    /// Out-of-band interrupt channel allowing `prompt.cancel`, `force_interrupt`, `PeerEvent::Closed`,
+    /// or `session.disconnect` to break out of a hung compaction RPC in bounded time.
+    pub(super) active_compaction_cancel: Option<oneshot::Sender<CompactionInterrupt>>,
+    /// Out-of-band interrupt channel allowing `prompt.cancel`, `force_interrupt`, `PeerEvent::Closed`,
+    /// or `session.disconnect` to break out of a hung foreground prompt turn in bounded time.
+    pub(super) active_turn_cancel: Option<oneshot::Sender<TurnInterrupt>>,
     /// Captures streamed `agent_message_chunk` text emitted during a `/compact` prompt fallback
     /// so it populates the compaction milestone summary instead of leaking an orphan mainline message.
     pub(super) compaction_summary_buf: String,
@@ -424,6 +462,8 @@ impl ManagedSession {
         Self {
             state,
             live: None,
+            next_conn_id: 0,
+            active_conn_id: None,
             live_branches: HashMap::new(),
             active_branch_turns: HashSet::new(),
             pending_branch_disposals: HashMap::new(),
@@ -449,6 +489,7 @@ impl ManagedSession {
             steer_phase: SteerPhase::Idle,
             semantic: SemanticEventAggregator::default(),
             active_turn_gen: 0,
+            cancel_before_turn_start: false,
             last_update_tick: 0,
             foreground_yield_tx: None,
             detached_bg_wait_gen: None,
@@ -461,8 +502,11 @@ impl ManagedSession {
             compaction_policy: CompactionPolicy::default(),
             telemetry: TurnTelemetryTracker::default(),
             compacting: false,
+            compaction_started: false,
             compaction_gen: 0,
             active_compaction_gen: None,
+            active_compaction_cancel: None,
+            active_turn_cancel: None,
             compaction_summary_buf: String::new(),
             compaction_tokens_before: None,
             last_auto_compacted_context_used: None,
@@ -524,6 +568,20 @@ impl ManagedSession {
             provider_affinities: self.provider_affinities.clone(),
             acp_session_id: self.state.acp_session_id.clone(),
         }
+    }
+
+    /// Detaches the active mainline ACP handle and invalidates `active_conn_id` so delayed
+    /// `PeerEvent` notifications or EOF (`PeerEvent::Closed`) from the superseded transport
+    /// cannot clobber a newer connection or active steer buffer. Also settles any foreground
+    /// tools and running background tasks tracked by `SemanticEventAggregator` since killing
+    /// the detached handle suppresses `PeerEvent::Closed`.
+    pub(super) fn detach_live(&mut self) -> Option<LiveAgentHandle> {
+        self.active_conn_id = None;
+        self.replaying_load = false;
+        self.live_synced_up_to_entry_id = None;
+        self.state.header.is_connected = false;
+        let _ = self.semantic.on_agent_disconnected();
+        self.live.take()
     }
 }
 
@@ -855,7 +913,13 @@ impl AcpdEngine {
         {
             let mut sessions = self.inner.sessions.lock().await;
             for sess in sessions.values_mut() {
-                if let Some(live) = sess.live.take() {
+                if let Some(tx) = sess.active_compaction_cancel.take() {
+                    let _ = tx.send(CompactionInterrupt::Disconnected);
+                }
+                if let Some(tx) = sess.active_turn_cancel.take() {
+                    let _ = tx.send(TurnInterrupt::Disconnected);
+                }
+                if let Some(live) = sess.detach_live() {
                     to_close.push(live);
                 }
                 for (_, branch_live) in sess.live_branches.drain() {
@@ -864,7 +928,6 @@ impl AcpdEngine {
                 sess.active_branch_turns.clear();
                 sess.pending_branch_disposals.clear();
                 sess.cancelled_branches.clear();
-                sess.live_synced_up_to_entry_id = None;
                 sess.unseen_mainline_entry_ids.clear();
             }
         }

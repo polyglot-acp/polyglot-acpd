@@ -20,8 +20,26 @@ use crate::transport::PeerEvent;
 use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
 use super::session::build_handoff_summary;
 use super::{
-    AcpdEngine, LiveAgentHandle, PendingBoundaryCompaction, MAX_MID_TURN_AUTO_COMPACT_STREAK,
+    AcpdEngine, CompactionInterrupt, LiveAgentHandle, PendingBoundaryCompaction, TurnInterrupt,
+    MAX_MID_TURN_AUTO_COMPACT_STREAK,
 };
+
+/// Identifies which session-exclusive owner initiated `ensure_connected`, preventing a
+/// cancelled or superseded connection attempt from overwriting `active_conn_id` or `live`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnectOwner {
+    Turn(u64),
+    Compaction(u64),
+}
+
+impl ConnectOwner {
+    fn matches(self, sess: &super::ManagedSession) -> bool {
+        match self {
+            Self::Turn(gen) => sess.active_turn_gen == gen,
+            Self::Compaction(gen) => sess.active_compaction_gen == Some(gen),
+        }
+    }
+}
 
 impl AcpdEngine {
     /// Ensures a live ACP subprocess + session exists for `session_id`, executing the 3-tier cold
@@ -29,7 +47,11 @@ impl AcpdEngine {
     /// 1. `session/resume`
     /// 2. `session/load` (with replay dedup)
     /// 3. `session/new` (with handoff context fallback)
-    pub(super) async fn ensure_connected(&self, session_id: &str) -> Result<(AcpClient, String)> {
+    pub(super) async fn ensure_connected(
+        &self,
+        session_id: &str,
+        owner: ConnectOwner,
+    ) -> Result<(AcpClient, String)> {
         let (
             agent_id,
             workspace_path,
@@ -46,6 +68,11 @@ impl AcpdEngine {
             let sess = map
                 .get_mut(session_id)
                 .ok_or_else(|| AcpdError::NotFound(format!("session \"{session_id}\"")))?;
+            if !owner.matches(sess) {
+                return Err(AcpdError::Protocol(
+                    "connection attempt superseded".to_string(),
+                ));
+            }
             // Build active canonical mainline history strictly excluding detached entries,
             // side-branch entries, and the current turn's just-appended UserPrompt so the
             // active prompt never echoes itself (even when a side branch streams concurrently).
@@ -108,6 +135,7 @@ impl AcpdEngine {
                     return Ok((live.client.clone(), acp_sid.clone()));
                 }
             }
+            sess.replaying_load = false;
             sess.state.header.status = SessionStatus::Connecting;
             let agent_id = sess.state.header.agent_id.clone();
             let current_epoch = sess.state.mainline_epoch;
@@ -191,15 +219,45 @@ impl AcpdEngine {
             }
         }
 
-        let connected = self
+        let mut connected = self
             .inner
             .transport_factory
             .connect(&manifest, &workspace_path, &effective_env)
             .await?;
         let client = AcpClient::new(connected.peer);
 
+        // Register a unique connection ID BEFORE spawning the inbound event pump so stale
+        // notifications/EOF from superseded transports are ignored and EOF during startup is
+        // attributable to the active connection.
+        let conn_id = {
+            let mut map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get_mut(session_id) else {
+                drop(map);
+                client.close().await;
+                if let Some(mut child) = connected.child.take() {
+                    child.kill_tree().await;
+                }
+                return Err(AcpdError::NotFound(format!("session \"{session_id}\"")));
+            };
+            if !owner.matches(sess) {
+                drop(map);
+                client.close().await;
+                if let Some(mut child) = connected.child.take() {
+                    child.kill_tree().await;
+                }
+                return Err(AcpdError::Protocol(
+                    "connection attempt superseded".to_string(),
+                ));
+            }
+            sess.next_conn_id = sess.next_conn_id.wrapping_add(1);
+            let cid = sess.next_conn_id;
+            sess.active_conn_id = Some(cid);
+            sess.replaying_load = false;
+            cid
+        };
+
         // Spawn inbound event pump BEFORE initialize/load so notifications arrive in order.
-        self.spawn_peer_event_pump(session_id.to_string(), connected.events);
+        self.spawn_peer_event_pump(session_id.to_string(), Some(conn_id), connected.events);
 
         let client_meta = if manifest.capabilities.client_initialize_meta.is_null() {
             None
@@ -208,12 +266,51 @@ impl AcpdEngine {
         };
         let init_timeout = Duration::from_secs(manifest.launch.connect_timeout_secs)
             .max(self.inner.config.runtime.timeouts.min_connect_init);
-        let init_result = tokio::time::timeout(
+        let setup_timeout = self.inner.config.runtime.timeouts.session_setup;
+
+        let init_result = match tokio::time::timeout(
             init_timeout,
             client.initialize("polyglot-acpd", env!("CARGO_PKG_VERSION"), client_meta),
         )
         .await
-        .map_err(|_| AcpdError::Timeout(format!("{} initialize timed out", manifest.name)))??;
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(session_id) {
+                        if sess.active_conn_id == Some(conn_id) {
+                            sess.active_conn_id = None;
+                            sess.replaying_load = false;
+                        }
+                    }
+                }
+                client.close().await;
+                if let Some(mut child) = connected.child.take() {
+                    child.kill_tree().await;
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(session_id) {
+                        if sess.active_conn_id == Some(conn_id) {
+                            sess.active_conn_id = None;
+                            sess.replaying_load = false;
+                        }
+                    }
+                }
+                client.close().await;
+                if let Some(mut child) = connected.child.take() {
+                    child.kill_tree().await;
+                }
+                return Err(AcpdError::Timeout(format!(
+                    "{} initialize timed out",
+                    manifest.name
+                )));
+            }
+        };
 
         let allow_http_mcp =
             crate::providers::supports_http_mcp_for_provider(&init_result, &manifest);
@@ -234,22 +331,24 @@ impl AcpdEngine {
             None
         };
 
-        // 3-Tier Resume Ladder.
+        // 3-Tier Resume Ladder (each RPC bounded by `session_setup` timeout).
         let mut used_native_resume = false;
-        let session_result = 'resume: {
+        let session_result_res: Result<crate::acp::SessionNewResult> = 'resume: {
             if let Some(aff) = &affinity {
                 // Tier 1: session/resume
                 if init_result.supports_resume_session() {
-                    if let Ok(res) = client
-                        .resume_session(
+                    if let Ok(Ok(res)) = tokio::time::timeout(
+                        setup_timeout,
+                        client.resume_session(
                             &aff.acp_session_id,
                             &workspace_path,
                             filtered_mcp_servers.clone(),
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
                         used_native_resume = true;
-                        break 'resume res;
+                        break 'resume Ok(res);
                     }
                 }
                 // Tier 2: session/load with replay deduplication
@@ -257,36 +356,70 @@ impl AcpdEngine {
                     {
                         let mut map = self.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(session_id) {
-                            sess.replaying_load = true;
+                            if sess.active_conn_id == Some(conn_id) {
+                                sess.replaying_load = true;
+                            }
                         }
                     }
-                    let load_res = client
-                        .load_session(
+                    let load_res = tokio::time::timeout(
+                        setup_timeout,
+                        client.load_session(
                             &aff.acp_session_id,
                             &workspace_path,
                             filtered_mcp_servers.clone(),
-                        )
-                        .await;
+                        ),
+                    )
+                    .await;
                     {
                         let mut map = self.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(session_id) {
-                            sess.replaying_load = false;
+                            if sess.active_conn_id == Some(conn_id) {
+                                sess.replaying_load = false;
+                            }
                         }
                     }
-                    if let Ok(res) = load_res {
+                    if let Ok(Ok(res)) = load_res {
                         used_native_resume = true;
-                        break 'resume res;
+                        break 'resume Ok(res);
                     }
                 }
             }
             // Tier 3: fresh session/new + full handoff if prior entries exist
-            client
-                .new_session(
+            match tokio::time::timeout(
+                setup_timeout,
+                client.new_session(
                     &workspace_path,
                     filtered_mcp_servers,
                     effective_system_prompt,
-                )
-                .await?
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(AcpdError::Timeout(format!(
+                    "{} session/new timed out",
+                    manifest.name
+                ))),
+            }
+        };
+        let session_result = match session_result_res {
+            Ok(res) => res,
+            Err(err) => {
+                {
+                    let mut map = self.inner.sessions.lock().await;
+                    if let Some(sess) = map.get_mut(session_id) {
+                        if sess.active_conn_id == Some(conn_id) {
+                            sess.active_conn_id = None;
+                            sess.replaying_load = false;
+                        }
+                    }
+                }
+                client.close().await;
+                if let Some(mut child) = connected.child.take() {
+                    child.kill_tree().await;
+                }
+                return Err(err);
+            }
         };
 
         let acp_sid = session_result.session_id.clone();
@@ -294,86 +427,110 @@ impl AcpdEngine {
         let observed_tier = session_result.tier_name();
         let observed_native_steer = init_result.supports_native_steer();
         let manifest_bg_tools = manifest.extensions.background_tool_names.clone();
+        let mut was_superseded = false;
+        let mut superseded_child: Option<crate::process::ManagedChild> = None;
         let (pref_model, pref_thought, pref_mode) = {
             let mut map = self.inner.sessions.lock().await;
             let mut prefs = (None, None, None);
             if let Some(sess) = map.get_mut(session_id) {
-                sess.semantic.set_background_tool_names(manifest_bg_tools);
-                let mut ops = sess
-                    .state
-                    .apply_session_new(&session_result, &now_rfc3339());
-                if !acp_sid.is_empty() {
-                    let current_epoch = sess.state.mainline_epoch;
-                    let prev_aff = sess
-                        .provider_affinities
-                        .get(&agent_id)
-                        .filter(|a| {
-                            a.acp_session_id == acp_sid
-                                && !a.invalidated
-                                && a.mainline_epoch == current_epoch
-                        })
-                        .cloned();
-                    let synced = prev_aff.as_ref().map(|a| a.synced_entry_count).unwrap_or(0);
-                    let synced_id = prev_aff
-                        .as_ref()
-                        .and_then(|a| a.synced_up_to_entry_id.clone());
-                    sess.live_synced_up_to_entry_id = if used_native_resume {
-                        synced_id.clone()
-                    } else {
-                        None
-                    };
-                    sess.provider_affinities.insert(
-                        agent_id.clone(),
-                        ProviderAffinityRecord {
-                            acp_session_id: acp_sid.clone(),
-                            synced_entry_count: synced,
-                            branch_id: None,
-                            mainline_epoch: current_epoch,
-                            synced_up_to_entry_id: synced_id,
-                            invalidated: false,
-                        },
-                    );
-                    ops.push(sess.affinities_replace_op());
-                }
-                if sess.bypass_permissions {
-                    sess.state.header.current_mode_id = Some(
-                        self.inner
-                            .config
-                            .host_policy
-                            .bypass_permissions_mode_id
-                            .clone(),
-                    );
-                }
-                self.push_ops_and_maybe_flush(sess, ops);
-                if sess.pending_handoff_context.is_none() {
-                    if used_native_resume {
-                        // Returning provider natively resumed its own ACP session: inject ONLY
-                        // the delta turns added by other providers since its last synced turn.
-                        sess.pending_handoff_context = delta_handoff_summary;
-                    } else {
-                        // Fresh session/new (first visit or Tier-3 fallback): inject full history.
-                        sess.pending_handoff_context = full_handoff_summary;
+                if sess.active_conn_id != Some(conn_id) || !owner.matches(sess) {
+                    if sess.active_conn_id == Some(conn_id) {
+                        sess.active_conn_id = None;
+                        sess.replaying_load = false;
                     }
+                    was_superseded = true;
+                    superseded_child = connected.child.take();
+                } else {
+                    sess.replaying_load = false;
+                    sess.semantic.set_background_tool_names(manifest_bg_tools);
+                    let mut ops = sess
+                        .state
+                        .apply_session_new(&session_result, &now_rfc3339());
+                    if !acp_sid.is_empty() {
+                        let current_epoch = sess.state.mainline_epoch;
+                        let prev_aff = sess
+                            .provider_affinities
+                            .get(&agent_id)
+                            .filter(|a| {
+                                a.acp_session_id == acp_sid
+                                    && !a.invalidated
+                                    && a.mainline_epoch == current_epoch
+                            })
+                            .cloned();
+                        let synced = prev_aff.as_ref().map(|a| a.synced_entry_count).unwrap_or(0);
+                        let synced_id = prev_aff
+                            .as_ref()
+                            .and_then(|a| a.synced_up_to_entry_id.clone());
+                        sess.live_synced_up_to_entry_id = if used_native_resume {
+                            synced_id.clone()
+                        } else {
+                            None
+                        };
+                        sess.provider_affinities.insert(
+                            agent_id.clone(),
+                            ProviderAffinityRecord {
+                                acp_session_id: acp_sid.clone(),
+                                synced_entry_count: synced,
+                                branch_id: None,
+                                mainline_epoch: current_epoch,
+                                synced_up_to_entry_id: synced_id,
+                                invalidated: false,
+                            },
+                        );
+                        ops.push(sess.affinities_replace_op());
+                    }
+                    if sess.bypass_permissions {
+                        sess.state.header.current_mode_id = Some(
+                            self.inner
+                                .config
+                                .host_policy
+                                .bypass_permissions_mode_id
+                                .clone(),
+                        );
+                    }
+                    self.push_ops_and_maybe_flush(sess, ops);
+                    if sess.pending_handoff_context.is_none() {
+                        if used_native_resume {
+                            // Returning provider natively resumed its own ACP session: inject ONLY
+                            // the delta turns added by other providers since its last synced turn.
+                            sess.pending_handoff_context = delta_handoff_summary;
+                        } else {
+                            // Fresh session/new (first visit or Tier-3 fallback): inject full history.
+                            sess.pending_handoff_context = full_handoff_summary;
+                        }
+                    }
+                    sess.hydrated_fallback_summary = None;
+                    sess.unseen_mainline_entry_ids.clear();
+                    sess.native_auto_compact_env_injected = injected_native_auto_compact_env;
+                    sess.live = Some(LiveAgentHandle {
+                        client: client.clone(),
+                        init_result,
+                        child: connected.child.take(),
+                        fork_sinks: std::sync::Arc::new(std::sync::Mutex::new(
+                            std::collections::HashMap::new(),
+                        )),
+                    });
+                    prefs = (
+                        sess.preferred_model_id.take(),
+                        sess.preferred_thought_level.take(),
+                        sess.preferred_mode_id.take(),
+                    );
                 }
-                sess.hydrated_fallback_summary = None;
-                sess.unseen_mainline_entry_ids.clear();
-                sess.native_auto_compact_env_injected = injected_native_auto_compact_env;
-                sess.live = Some(LiveAgentHandle {
-                    client: client.clone(),
-                    init_result,
-                    child: connected.child,
-                    fork_sinks: std::sync::Arc::new(std::sync::Mutex::new(
-                        std::collections::HashMap::new(),
-                    )),
-                });
-                prefs = (
-                    sess.preferred_model_id.take(),
-                    sess.preferred_thought_level.take(),
-                    sess.preferred_mode_id.take(),
-                );
+            } else {
+                was_superseded = true;
+                superseded_child = connected.child.take();
             }
             prefs
         };
+        if was_superseded {
+            client.close().await;
+            if let Some(mut child) = superseded_child.or_else(|| connected.child.take()) {
+                child.kill_tree().await;
+            }
+            return Err(AcpdError::Protocol(
+                "session connection superseded during setup".to_string(),
+            ));
+        }
 
         // Lazily hydrate AgentDescriptor capabilities from live ACP sessions so headless
         // `acpd-daemon` nodes advertise real models/effort/modes/steer with zero startup spawn cost.
@@ -456,10 +613,23 @@ impl AcpdEngine {
             if !current_val.is_empty() && current_val == desired {
                 continue;
             }
-            match client
-                .set_config_option(acp_sid, &config_id, &desired)
-                .await
+            let rpc_timeout = self.inner.config.runtime.timeouts.control_rpc;
+            let set_res = match tokio::time::timeout(
+                rpc_timeout,
+                client.set_config_option(acp_sid, &config_id, &desired),
+            )
+            .await
             {
+                Ok(r) => r,
+                Err(_) => {
+                    debug!(
+                        session_id,
+                        slot, "Initial preference set_config_option timed out"
+                    );
+                    continue;
+                }
+            };
+            match set_res {
                 Ok(res) => {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(session_id) {
@@ -475,9 +645,23 @@ impl AcpdEngine {
                 }
                 Err(err) if err.is_method_not_found() => {
                     let legacy = if slot == "model" {
-                        client.set_model(acp_sid, &desired).await
+                        match tokio::time::timeout(rpc_timeout, client.set_model(acp_sid, &desired))
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(AcpdError::Timeout(
+                                "initial set_model timed out".to_string(),
+                            )),
+                        }
                     } else if slot == "mode" {
-                        client.set_mode(acp_sid, &desired).await
+                        match tokio::time::timeout(rpc_timeout, client.set_mode(acp_sid, &desired))
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => {
+                                Err(AcpdError::Timeout("initial set_mode timed out".to_string()))
+                            }
+                        }
                     } else {
                         Err(err)
                     };
@@ -495,6 +679,7 @@ impl AcpdEngine {
     pub(super) fn spawn_peer_event_pump(
         &self,
         session_id: String,
+        conn_id: Option<u64>,
         mut events: mpsc::Receiver<PeerEvent>,
     ) {
         let engine = self.clone();
@@ -510,12 +695,29 @@ impl AcpdEngine {
                                 continue;
                             };
                             let parsed = parse_session_update(&notif.update);
-                            let mut boundary_cancel: Option<(AcpClient, String)> = None;
+                            type BoundaryCancelTarget = (
+                                AcpClient,
+                                String,
+                                Option<tokio::sync::oneshot::Sender<TurnInterrupt>>,
+                                Vec<super::PendingApprovalEntry>,
+                            );
+                            let mut boundary_cancel: Option<(
+                                AcpClient,
+                                String,
+                                Option<tokio::sync::oneshot::Sender<TurnInterrupt>>,
+                            )> = None;
+                            let mut boundary_cancel_with_approvals: Option<BoundaryCancelTarget> =
+                                None;
                             let mut schedule_bg_yield: Option<(u64, u64)> = None;
                             let mut schedule_compact_grace: Option<u64> = None;
                             {
                                 let mut map = engine.inner.sessions.lock().await;
                                 if let Some(sess) = map.get_mut(&session_id) {
+                                    if let Some(expected_cid) = conn_id {
+                                        if sess.active_conn_id != Some(expected_cid) {
+                                            continue;
+                                        }
+                                    }
                                     // During Tier-2 `session/load`, suppress replayed chat entries that
                                     // are already hydrated while still accepting metadata/config.
                                     if sess.replaying_load
@@ -805,7 +1007,11 @@ impl AcpdEngine {
                                         if let (Some(live), Some(acp_sid)) =
                                             (sess.live.as_ref(), sess.state.acp_session_id.clone())
                                         {
-                                            boundary_cancel = Some((live.client.clone(), acp_sid));
+                                            boundary_cancel = Some((
+                                                live.client.clone(),
+                                                acp_sid,
+                                                sess.active_turn_cancel.take(),
+                                            ));
                                         }
                                     } else if reached_boundary {
                                         if let Some(pending) = sess.pending_compaction.as_mut() {
@@ -815,8 +1021,11 @@ impl AcpdEngine {
                                                     sess.state.acp_session_id.clone(),
                                                 ) {
                                                     pending.cancelling = true;
-                                                    boundary_cancel =
-                                                        Some((live.client.clone(), acp_sid));
+                                                    boundary_cancel = Some((
+                                                        live.client.clone(),
+                                                        acp_sid,
+                                                        sess.active_turn_cancel.take(),
+                                                    ));
                                                 }
                                             }
                                         }
@@ -834,7 +1043,22 @@ impl AcpdEngine {
                                         schedule_bg_yield =
                                             Some((sess.active_turn_gen, sess.last_update_tick));
                                     }
+                                    let drained_boundary_approvals = if boundary_cancel.is_some() {
+                                        engine
+                                            .drain_approvals_for_interrupt_under_sessions_lock(
+                                                &session_id,
+                                                sess,
+                                                &mut ops,
+                                            )
+                                            .await
+                                    } else {
+                                        Vec::new()
+                                    };
                                     engine.push_ops_and_maybe_flush(sess, ops);
+                                    if let Some((client, acp_sid, tx)) = boundary_cancel.take() {
+                                        boundary_cancel_with_approvals =
+                                            Some((client, acp_sid, tx, drained_boundary_approvals));
+                                    }
                                 }
                             }
                             if let Some((expected_gen, expected_tick)) = schedule_bg_yield {
@@ -879,7 +1103,7 @@ impl AcpdEngine {
                                     tokio::time::sleep(grace).await;
                                     let cancel_target = {
                                         let mut map = engine_compact.inner.sessions.lock().await;
-                                        map.get_mut(&sid_compact).and_then(|sess| {
+                                        if let Some(sess) = map.get_mut(&sid_compact) {
                                             if sess.active_turn_gen == expected_gen
                                                 && sess.state.header.status
                                                     == SessionStatus::Running
@@ -897,39 +1121,108 @@ impl AcpdEngine {
                                                     sess.state.acp_session_id.clone(),
                                                 ) {
                                                     let client = live.client.clone();
+                                                    let turn_cancel_tx =
+                                                        sess.active_turn_cancel.take();
                                                     if let Some(pending) =
                                                         sess.pending_compaction.as_mut()
                                                     {
                                                         pending.cancelling = true;
                                                     }
-                                                    return Some((client, acp_sid));
+                                                    let mut ops = Vec::new();
+                                                    let drained_approvals = engine_compact
+                                                        .drain_approvals_for_interrupt_under_sessions_lock(
+                                                            &sid_compact,
+                                                            sess,
+                                                            &mut ops,
+                                                        )
+                                                        .await;
+                                                    if !ops.is_empty() {
+                                                        engine_compact
+                                                            .push_ops_and_maybe_flush(sess, ops);
+                                                    }
+                                                    Some((
+                                                        client,
+                                                        acp_sid,
+                                                        turn_cancel_tx,
+                                                        drained_approvals,
+                                                    ))
+                                                } else {
+                                                    None
                                                 }
+                                            } else {
+                                                None
                                             }
+                                        } else {
                                             None
-                                        })
+                                        }
                                     };
-                                    if let Some((client, acp_sid)) = cancel_target {
-                                        engine_compact
-                                            .cancel_pending_approvals_for_session(&sid_compact)
-                                            .await;
-                                        let _ = client.cancel(&acp_sid).await;
+                                    if let Some((
+                                        client,
+                                        acp_sid,
+                                        turn_cancel_tx,
+                                        drained_approvals,
+                                    )) = cancel_target
+                                    {
+                                        if !drained_approvals.is_empty() {
+                                            engine_compact
+                                                .finish_cancelled_approvals(drained_approvals)
+                                                .await;
+                                        }
+                                        let cancel_grace = engine_compact
+                                            .inner
+                                            .config
+                                            .runtime
+                                            .timeouts
+                                            .cancel_grace;
+                                        let _ = tokio::time::timeout(
+                                            cancel_grace,
+                                            client.cancel(&acp_sid),
+                                        )
+                                        .await;
+                                        if let Some(tx) = turn_cancel_tx {
+                                            let _ = tx.send(TurnInterrupt::ForceSteer);
+                                        }
                                     }
                                 });
                             }
-                            if let Some((client, acp_sid)) = boundary_cancel {
-                                engine
-                                    .cancel_pending_approvals_for_session(&session_id)
+                            if let Some((
+                                client,
+                                acp_sid,
+                                turn_cancel_tx,
+                                drained_boundary_approvals,
+                            )) = boundary_cancel_with_approvals
+                            {
+                                if !drained_boundary_approvals.is_empty() {
+                                    engine
+                                        .finish_cancelled_approvals(drained_boundary_approvals)
+                                        .await;
+                                }
+                                let cancel_grace =
+                                    engine.inner.config.runtime.timeouts.cancel_grace;
+                                let _ = tokio::time::timeout(cancel_grace, client.cancel(&acp_sid))
                                     .await;
-                                let _ = client.cancel(&acp_sid).await;
+                                if let Some(tx) = turn_cancel_tx {
+                                    let _ = tx.send(TurnInterrupt::ForceSteer);
+                                }
                             }
                         }
                     }
                     PeerEvent::IncomingRequest(req) => {
+                        if let Some(expected_cid) = conn_id {
+                            let still_active = {
+                                let map = engine.inner.sessions.lock().await;
+                                map.get(&session_id)
+                                    .is_some_and(|s| s.active_conn_id == Some(expected_cid))
+                            };
+                            if !still_active {
+                                continue;
+                            }
+                        }
                         let engine_req = engine.clone();
                         let sid_req = session_id.clone();
                         tokio::spawn(async move {
                             engine_req
-                                .handle_agent_incoming_request(&sid_req, req)
+                                .handle_agent_incoming_request(&sid_req, conn_id, req)
                                 .await;
                         });
                     }
@@ -937,93 +1230,140 @@ impl AcpdEngine {
                         warn!(session_id = %session_id, error = %msg, "ACP protocol error");
                     }
                     PeerEvent::Closed => {
-                        engine
-                            .cancel_pending_approvals_for_session(&session_id)
-                            .await;
-                        engine.cancel_pending_hooks_for_session(&session_id).await;
-                        let mut map = engine.inner.sessions.lock().await;
-                        if let Some(sess) = map.get_mut(&session_id) {
-                            let was_live = sess.live.take().is_some();
-                            let engine_owns_compaction = sess.active_compaction_gen.is_some();
-                            let was_compacting = !engine_owns_compaction
-                                && (sess.compacting || sess.state.usage.compaction_in_progress);
-                            sess.telemetry.reset();
-                            sess.pending_compaction = None;
-                            sess.native_auto_compact_env_injected = false;
-                            sess.mid_turn_auto_compact_streak = 0;
-                            if !engine_owns_compaction {
+                        let mut settled_conn = false;
+                        let mut drained_approvals = Vec::new();
+                        {
+                            let mut map = engine.inner.sessions.lock().await;
+                            if let Some(sess) = map.get_mut(&session_id) {
+                                if let Some(expected_cid) = conn_id {
+                                    if sess.active_conn_id != Some(expected_cid) {
+                                        // Stale EOF from a previously detached/superseded transport:
+                                        // ignore completely so we never clobber a newer connection or
+                                        // wipe an active `steer_buffer`.
+                                        break;
+                                    }
+                                }
+                                settled_conn = true;
+                                let _ = sess.detach_live();
+                                sess.state.header.has_pending_permission = false;
+                                sess.state.header.has_pending_question = false;
+                                // Drain approvals atomically under the canonical `sessions -> approvals`
+                                // lock order so a newly started post-EOF turn cannot have its approval
+                                // cancelled by this stale EOF handler.
+                                drained_approvals = engine
+                                    .drain_pending_approvals_under_sessions_lock(&session_id)
+                                    .await;
+                                // Unconditionally interrupt & clear any in-flight compaction or
+                                // prompt turn on peer EOF/disconnect; never rely on an async
+                                // task that may itself be wedged on a half-open future to
+                                // release exclusive locks.
+                                if let Some(tx) = sess.active_compaction_cancel.take() {
+                                    let _ = tx.send(CompactionInterrupt::PeerClosed);
+                                }
+                                if let Some(tx) = sess.active_turn_cancel.take() {
+                                    let _ = tx.send(TurnInterrupt::PeerClosed);
+                                }
+                                let was_compacting = sess.compacting
+                                    || sess.active_compaction_gen.is_some()
+                                    || sess.state.usage.compaction_in_progress;
+                                sess.telemetry.reset();
+                                sess.pending_compaction = None;
+                                sess.native_auto_compact_env_injected = false;
+                                sess.mid_turn_auto_compact_streak = 0;
                                 sess.compacting = false;
+                                sess.compaction_started = false;
+                                sess.active_compaction_gen = None;
                                 sess.compaction_summary_buf.clear();
                                 sess.compaction_tokens_before = None;
                                 sess.state.usage.compaction_in_progress = false;
-                            }
-                            let had_live_tps = sess.state.usage.live_tps.take().is_some();
-                            sess.live_synced_up_to_entry_id = None;
-                            sess.foreground_yield_tx = None;
-                            sess.detached_bg_wait_gen = None;
-                            sess.state.header.is_connected = false;
-                            let _ = sess.semantic.on_agent_disconnected();
-                            let bg_dirty = sess.semantic.take_background_dirty();
-                            let steer_was_active = sess.steer_phase != SteerPhase::Idle;
-                            if steer_was_active {
-                                sess.steer_phase = SteerPhase::Idle;
-                            }
-                            if was_live
-                                && matches!(
+                                let had_live_tps = sess.state.usage.live_tps.take().is_some();
+                                let had_detached_bg_wait = sess.detached_bg_wait_gen.is_some();
+                                sess.foreground_yield_tx = None;
+                                sess.detached_bg_wait_gen = None;
+                                let _ = sess.semantic.on_agent_disconnected();
+                                let bg_dirty = sess.semantic.take_background_dirty();
+                                let steer_was_active = sess.steer_phase != SteerPhase::Idle
+                                    || !sess.steer_buffer.is_empty();
+                                if steer_was_active {
+                                    sess.steer_buffer.clear();
+                                    sess.steer_phase = SteerPhase::Idle;
+                                }
+                                let was_busy = matches!(
                                     sess.state.header.status,
                                     SessionStatus::Running
                                         | SessionStatus::Connecting
                                         | SessionStatus::NeedsPermission
-                                )
-                            {
-                                let now = now_rfc3339();
-                                let mut ops = sess.state.finalize_all_open_entries(
-                                    &now,
-                                    crate::acp::ToolCallStatus::Failed,
                                 );
-                                sess.state.header.status = SessionStatus::Error;
-                                sess.state.header.activity_state = AgentActivityState::Error;
-                                sess.state.header.updated_at = Some(now);
-                                ops.push(TranscriptDeltaOp::StatusUpdate {
-                                    status: SessionStatus::Error,
-                                    activity_state: AgentActivityState::Error,
-                                    detail: Some(
-                                        "Agent connection closed unexpectedly.".to_string(),
-                                    ),
-                                    last_stop_reason: None,
-                                });
-                                if was_compacting || had_live_tps {
-                                    ops.push(TranscriptDeltaOp::UsageUpdate {
-                                        usage: sess.state.usage.clone(),
-                                    });
+                                if was_busy || had_detached_bg_wait {
+                                    // Invalidate any in-flight foreground/detached turn generation
+                                    // so late task wakes (including a buffered `end_turn` racing
+                                    // EOF) can never clobber post-EOF state.
+                                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                                    sess.cancel_before_turn_start = false;
                                 }
-                                if bg_dirty {
-                                    ops.push(sess.background_tasks_replace_op());
-                                }
-                                if steer_was_active {
-                                    ops.push(sess.steer_state_update_op());
-                                }
-                                engine.push_ops_and_maybe_flush(sess, ops);
-                            } else if was_compacting || bg_dirty || steer_was_active {
-                                let mut ops = Vec::new();
-                                if was_compacting {
+                                if was_busy || was_compacting {
                                     let now = now_rfc3339();
-                                    ops.extend(sess.state.finalize_all_open_entries(
+                                    let mut ops = sess.state.finalize_all_open_entries(
                                         &now,
                                         crate::acp::ToolCallStatus::Failed,
-                                    ));
-                                    ops.push(TranscriptDeltaOp::UsageUpdate {
-                                        usage: sess.state.usage.clone(),
+                                    );
+                                    sess.state.header.status = SessionStatus::Error;
+                                    sess.state.header.activity_state = AgentActivityState::Error;
+                                    sess.state.header.updated_at = Some(now);
+                                    ops.push(TranscriptDeltaOp::StatusUpdate {
+                                        status: SessionStatus::Error,
+                                        activity_state: AgentActivityState::Error,
+                                        detail: Some(
+                                            "Agent connection closed unexpectedly.".to_string(),
+                                        ),
+                                        last_stop_reason: None,
                                     });
+                                    if was_compacting || had_live_tps {
+                                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                                            usage: sess.state.usage.clone(),
+                                        });
+                                    }
+                                    if bg_dirty {
+                                        ops.push(sess.background_tasks_replace_op());
+                                    }
+                                    if steer_was_active {
+                                        ops.push(sess.steer_state_update_op());
+                                    }
+                                    if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                                        sess.is_queue_paused = true;
+                                        sess.queue_pause_reason = Some("error".to_string());
+                                        ops.push(sess.queue_replace_op());
+                                    }
+                                    engine.push_ops_and_maybe_flush(sess, ops);
+                                    if let Some(batch) =
+                                        sess.coalescer.flush(&session_id, sess.state.next_seq())
+                                    {
+                                        sess.delta_ring.push(batch.clone());
+                                        engine.emit_delta(batch);
+                                    }
+                                } else if bg_dirty || steer_was_active {
+                                    let mut ops = Vec::new();
+                                    if bg_dirty {
+                                        ops.push(sess.background_tasks_replace_op());
+                                    }
+                                    if steer_was_active {
+                                        ops.push(sess.steer_state_update_op());
+                                    }
+                                    engine.push_ops_and_maybe_flush(sess, ops);
+                                    if let Some(batch) =
+                                        sess.coalescer.flush(&session_id, sess.state.next_seq())
+                                    {
+                                        sess.delta_ring.push(batch.clone());
+                                        engine.emit_delta(batch);
+                                    }
                                 }
-                                if bg_dirty {
-                                    ops.push(sess.background_tasks_replace_op());
-                                }
-                                if steer_was_active {
-                                    ops.push(sess.steer_state_update_op());
-                                }
-                                engine.push_ops_and_maybe_flush(sess, ops);
                             }
+                        }
+                        if !drained_approvals.is_empty() {
+                            engine.finish_cancelled_approvals(drained_approvals).await;
+                        }
+                        if settled_conn {
+                            engine.cancel_pending_hooks_for_session(&session_id).await;
                         }
                         break;
                     }
