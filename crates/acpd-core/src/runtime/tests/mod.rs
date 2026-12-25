@@ -1,4 +1,5 @@
 mod branch;
+mod child_async_completion;
 mod compaction_and_estop;
 mod hook;
 mod liveness_invariants;

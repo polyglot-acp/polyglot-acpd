@@ -3,21 +3,22 @@
 use serde_json::Value;
 
 use super::{
-    ApprovalDecideRequest, HostHookResultRequest, NodeFileTransferAbortRequest,
-    NodeFileTransferChunkRequest, NodeFileTransferCommitRequest, NodeFileTransferInitRequest,
-    ProjectAddRequest, ProjectRemoveRequest, ProjectUpdateRequest, PromptCancelRequest,
-    PromptQueueControlRequest, PromptSendRequest, ProviderAuthCancelRequest, ProviderAuthRequest,
-    ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest,
-    ProviderUpsertRequest, SendToSessionRequest, SessionBranchBroadcastRequest,
-    SessionBranchCancelRequest, SessionBranchDisposeRequest, SessionBranchForkRequest,
-    SessionBranchLandBatchRequest, SessionBranchLandRequest, SessionBranchPeekRequest,
-    SessionBranchPruneRequest, SessionBranchRestoreRequest, SessionBranchSendRequest,
-    SessionBranchUpdateRequest, SessionCompactRequest, SessionConfigSetRequest,
-    SessionCreateRequest, SessionDiffsReadRequest, SessionDisconnectRequest,
-    SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest,
-    SessionHydrateRequest, SessionIdRequest, SessionMainlineResetRequest,
-    SessionMainlineUndoResetRequest, SessionSearchRequest, SessionSubscribeRequest,
-    SessionSwitchProviderRequest, SessionUnsubscribeRequest, SessionUpdateRequest,
+    ApprovalDecideRequest, ChildCompletedEvent, HostHookResultRequest,
+    NodeFileTransferAbortRequest, NodeFileTransferChunkRequest, NodeFileTransferCommitRequest,
+    NodeFileTransferInitRequest, ProjectAddRequest, ProjectRemoveRequest, ProjectUpdateRequest,
+    PromptCancelRequest, PromptQueueControlRequest, PromptSendRequest, ProviderAuthCancelRequest,
+    ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest,
+    ProviderRemoveRequest, ProviderUpsertRequest, SendToSessionRequest,
+    SessionBackgroundTaskCancelRequest, SessionBranchBroadcastRequest, SessionBranchCancelRequest,
+    SessionBranchDisposeRequest, SessionBranchForkRequest, SessionBranchLandBatchRequest,
+    SessionBranchLandRequest, SessionBranchPeekRequest, SessionBranchPruneRequest,
+    SessionBranchRestoreRequest, SessionBranchSendRequest, SessionBranchUpdateRequest,
+    SessionCompactRequest, SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
+    SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
+    SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
+    SessionMainlineResetRequest, SessionMainlineUndoResetRequest, SessionSearchRequest,
+    SessionSubscribeRequest, SessionSwitchProviderRequest, SessionUnsubscribeRequest,
+    SessionUpdateRequest,
 };
 
 /// Failure modes when parsing an incoming [`Envelope`] into a strongly typed [`InboundCommand`].
@@ -71,10 +72,12 @@ pub enum InboundCommand {
     SessionSearch(SessionSearchRequest),
     PromptSend(PromptSendRequest),
     PromptCancel(PromptCancelRequest),
+    SessionBackgroundTaskCancel(SessionBackgroundTaskCancelRequest),
     PromptQueueControl(PromptQueueControlRequest),
     ApprovalDecide(ApprovalDecideRequest),
     HostHookResult(HostHookResultRequest),
     SendToSession(SendToSessionRequest),
+    ChildCompleted(ChildCompletedEvent),
     ProvidersUpsert(ProviderUpsertRequest),
     ProvidersRemove(ProviderRemoveRequest),
     ProviderProbe(ProviderProbeRequest),
@@ -146,8 +149,10 @@ impl InboundCommand {
             // - `SessionDisconnect` / `SessionDelete` explicitly tear down the session.
             Self::PromptSend(_)
             | Self::PromptCancel(_)
+            | Self::SessionBackgroundTaskCancel(_)
             | Self::ApprovalDecide(_)
             | Self::HostHookResult(_)
+            | Self::ChildCompleted(_)
             | Self::SessionDisconnect(_)
             | Self::SessionDelete(_) => CompactionLockPolicy::Allow,
 
@@ -366,6 +371,9 @@ impl InboundCommand {
             "prompt.cancel" => serde_json::from_value(payload)
                 .map(Self::PromptCancel)
                 .map_err(decode),
+            "session.background_task.cancel" => serde_json::from_value(payload)
+                .map(Self::SessionBackgroundTaskCancel)
+                .map_err(decode),
             "prompt.queue.control" => serde_json::from_value(payload)
                 .map(Self::PromptQueueControl)
                 .map_err(decode),
@@ -377,6 +385,9 @@ impl InboundCommand {
                 .map_err(decode),
             "orchestration.send_to_session" | "session.dispatch" => serde_json::from_value(payload)
                 .map(Self::SendToSession)
+                .map_err(decode),
+            "orchestration.child_completed" => serde_json::from_value(payload)
+                .map(Self::ChildCompleted)
                 .map_err(decode),
             "providers.upsert" => serde_json::from_value(payload)
                 .map(Self::ProvidersUpsert)

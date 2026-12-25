@@ -1081,7 +1081,7 @@ impl AcpdEngine {
                                                 SessionStatus::Running | SessionStatus::Connecting
                                             )
                                             && !sess.semantic.has_active_foreground_tools()
-                                            && sess.semantic.active_background_count() > 0
+                                            && sess.semantic.active_agent_background_count() > 0
                                         {
                                             if let Some(tx) = sess.foreground_yield_tx.take() {
                                                 let _ = tx.send(());
@@ -1232,6 +1232,7 @@ impl AcpdEngine {
                     PeerEvent::Closed => {
                         let mut settled_conn = false;
                         let mut drained_approvals = Vec::new();
+                        let mut child_completed = None;
                         {
                             let mut map = engine.inner.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {
@@ -1301,6 +1302,15 @@ impl AcpdEngine {
                                     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
                                     sess.cancel_before_turn_start = false;
                                 }
+                                if was_busy || was_compacting || had_detached_bg_wait {
+                                    let now = now_rfc3339();
+                                    child_completed = engine.take_child_completed_event(
+                                        sess,
+                                        crate::hub::ChildCompletionStatus::Failed,
+                                        Some("Agent connection closed unexpectedly."),
+                                        &now,
+                                    );
+                                }
                                 if was_busy || was_compacting {
                                     let now = now_rfc3339();
                                     let mut ops = sess.state.finalize_all_open_entries(
@@ -1364,6 +1374,9 @@ impl AcpdEngine {
                         }
                         if settled_conn {
                             engine.cancel_pending_hooks_for_session(&session_id).await;
+                        }
+                        if let Some(ev) = child_completed {
+                            engine.emit_and_deliver_child_completed(ev).await;
                         }
                         break;
                     }
