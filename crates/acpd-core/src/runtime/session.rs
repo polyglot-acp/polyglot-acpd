@@ -8,13 +8,14 @@ use uuid::Uuid;
 use crate::config::HostPolicy;
 use crate::error::AcpdError;
 use crate::hub::{
-    AgentActivityState, ApprovalRequestedEvent, Envelope, SessionConfigSetRequest,
-    SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult, SessionDisconnectRequest,
-    SessionEntryAppendRequest, SessionForkRequest, SessionGoalControlRequest, SessionHeader,
-    SessionHydrateRequest, SessionIdRequest, SessionListResult, SessionSearchHit,
-    SessionSearchRequest, SessionSearchResult, SessionSnapshotEvent, SessionStatus,
-    SessionSubscribeRequest, SessionSwitchProviderRequest, SessionUnsubscribeRequest,
-    SessionUpdateRequest, SteerPhase, TranscriptDeltaOp, TranscriptEntry,
+    AgentActivityState, ApprovalRequestedEvent, ChildCompletionStatus, Envelope,
+    SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult,
+    SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
+    SessionGoalControlRequest, SessionHeader, SessionHydrateRequest, SessionIdRequest,
+    SessionListResult, SessionSearchHit, SessionSearchRequest, SessionSearchResult,
+    SessionSnapshotEvent, SessionStatus, SessionSubscribeRequest, SessionSwitchProviderRequest,
+    SessionUnsubscribeRequest, SessionUpdateRequest, SteerPhase, TranscriptDeltaOp,
+    TranscriptEntry,
 };
 use crate::now_rfc3339;
 use crate::reducer::{
@@ -117,6 +118,12 @@ impl AcpdEngine {
         if let Some(custom) = explicit_title.filter(|t| !crate::reducer::is_placeholder_title(t)) {
             state.header.custom_title = Some(custom);
         }
+        state.header.parent_session_id = req
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if !req.config_options.is_empty() {
             state.config_options = req.config_options;
         } else {
@@ -178,6 +185,13 @@ impl AcpdEngine {
                     .resolve_effective_limit(managed.state.usage.context_size);
             }
             managed.hook_subscriptions = req.hook_subscriptions;
+            managed.parent_node_id = req
+                .parent_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            managed.notify_parent_on_complete = req.notify_parent_on_complete;
             let mut map = self.inner.sessions.lock().await;
             map.insert(session_id, managed);
         }
@@ -264,6 +278,13 @@ impl AcpdEngine {
                 .resolve_effective_limit(managed.state.usage.context_size);
         }
         managed.hook_subscriptions = req.hook_subscriptions;
+        managed.parent_node_id = req
+            .parent_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        managed.notify_parent_on_complete = req.notify_parent_on_complete;
         managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
         if let Some(manifest) = self.find_manifest(&req.agent_id).await {
             managed
@@ -451,7 +472,24 @@ impl AcpdEngine {
             self.finish_cancelled_approvals(drained_approvals).await;
         }
         self.cancel_pending_hooks_for_session(&req.session_id).await;
+        let mut child_completed = None;
         if let Some(mut sess) = removed {
+            if let Some(target) = sess.active_turn_parent_target.take() {
+                let now = now_rfc3339();
+                child_completed = Some(super::prompt::build_child_completed_event(
+                    &sess,
+                    target,
+                    ChildCompletionStatus::Cancelled,
+                    Some("Session deleted."),
+                    &now,
+                    self.inner
+                        .config
+                        .runtime
+                        .limits
+                        .max_child_completion_summary_chars,
+                    self.node_id(),
+                ));
+            }
             if let Some(tx) = sess.active_compaction_cancel.take() {
                 let _ = tx.send(CompactionInterrupt::Disconnected);
             }
@@ -471,6 +509,9 @@ impl AcpdEngine {
                 }
             }
         }
+        if let Some(ev) = child_completed {
+            self.emit_and_deliver_child_completed(ev).await;
+        }
         self.inner.transfers.cleanup_session(&req.session_id);
         self.emit_ack(corr_id, Some("session_deleted".to_string()), None);
         self.emit(self.build_incremental_inventory_envelope().await);
@@ -484,13 +525,30 @@ impl AcpdEngine {
         // Mutate session state, detach live handles (`active_conn_id = None`), AND drain pending
         // approvals atomically under `sessions -> approvals` so a follow-up turn starting after
         // disconnect can never have its newly registered approval cancelled by this teardown.
-        let (to_close, drained_approvals) = {
+        let (to_close, drained_approvals, child_completed) = {
             let mut map = self.inner.sessions.lock().await;
             let mut handles = Vec::new();
             let mut should_drain = false;
+            let mut child_completed = None;
             if req.evict {
                 if let Some(mut s) = map.remove(&req.session_id) {
                     should_drain = true;
+                    if let Some(target) = s.active_turn_parent_target.take() {
+                        let now = now_rfc3339();
+                        child_completed = Some(super::prompt::build_child_completed_event(
+                            &s,
+                            target,
+                            ChildCompletionStatus::Cancelled,
+                            Some("Session disconnected."),
+                            &now,
+                            self.inner
+                                .config
+                                .runtime
+                                .limits
+                                .max_child_completion_summary_chars,
+                            self.node_id(),
+                        ));
+                    }
                     if let Some(tx) = s.active_compaction_cancel.take() {
                         let _ = tx.send(CompactionInterrupt::Disconnected);
                     }
@@ -550,6 +608,21 @@ impl AcpdEngine {
                     sess.steer_phase = SteerPhase::Idle;
                 }
                 let now = now_rfc3339();
+                if let Some(target) = sess.active_turn_parent_target.take() {
+                    child_completed = Some(super::prompt::build_child_completed_event(
+                        sess,
+                        target,
+                        ChildCompletionStatus::Cancelled,
+                        Some("Session disconnected."),
+                        &now,
+                        self.inner
+                            .config
+                            .runtime
+                            .limits
+                            .max_child_completion_summary_chars,
+                        self.node_id(),
+                    ));
+                }
                 let mut ops = sess
                     .state
                     .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
@@ -604,7 +677,7 @@ impl AcpdEngine {
             } else {
                 Vec::new()
             };
-            (handles, drained)
+            (handles, drained, child_completed)
         };
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
@@ -615,6 +688,9 @@ impl AcpdEngine {
             if let Some(mut child) = live.child.take() {
                 child.kill_tree().await;
             }
+        }
+        if let Some(ev) = child_completed {
+            self.emit_and_deliver_child_completed(ev).await;
         }
         self.emit_ack(corr_id, Some("session_disconnected".to_string()), None);
     }

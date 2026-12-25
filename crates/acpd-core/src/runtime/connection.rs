@@ -1232,6 +1232,7 @@ impl AcpdEngine {
                     PeerEvent::Closed => {
                         let mut settled_conn = false;
                         let mut drained_approvals = Vec::new();
+                        let mut child_completed = None;
                         {
                             let mut map = engine.inner.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {
@@ -1303,6 +1304,23 @@ impl AcpdEngine {
                                 }
                                 if was_busy || was_compacting {
                                     let now = now_rfc3339();
+                                    if let Some(target) = sess.active_turn_parent_target.take() {
+                                        child_completed =
+                                            Some(super::prompt::build_child_completed_event(
+                                                sess,
+                                                target,
+                                                crate::hub::ChildCompletionStatus::Failed,
+                                                Some("Agent connection closed unexpectedly."),
+                                                &now,
+                                                engine
+                                                    .inner
+                                                    .config
+                                                    .runtime
+                                                    .limits
+                                                    .max_child_completion_summary_chars,
+                                                engine.node_id(),
+                                            ));
+                                    }
                                     let mut ops = sess.state.finalize_all_open_entries(
                                         &now,
                                         crate::acp::ToolCallStatus::Failed,
@@ -1364,6 +1382,9 @@ impl AcpdEngine {
                         }
                         if settled_conn {
                             engine.cancel_pending_hooks_for_session(&session_id).await;
+                        }
+                        if let Some(ev) = child_completed {
+                            engine.emit_and_deliver_child_completed(ev).await;
                         }
                         break;
                     }

@@ -186,10 +186,15 @@ pub(super) struct QueuedPrompt {
     pub(super) compat_notice: Option<String>,
     pub(super) workflow_mode_name: Option<String>,
     pub(super) sender_device_name: Option<String>,
+    pub(super) source_node_id: Option<String>,
     pub(super) source_session_id: Option<String>,
     pub(super) source_session_title: Option<String>,
     pub(super) delegation_depth: Option<u32>,
     pub(super) delegation_chain: Vec<String>,
+    /// Optional per-turn override for `orchestration.child_completed` parent LLM auto-wakeup (`TD-002a`).
+    pub(super) notify_parent_on_complete: Option<bool>,
+    /// Anti-loop marker set on synthetic parent wakeup turns generated from `orchestration.child_completed`.
+    pub(super) is_child_completion_notification: bool,
     pub(super) config_overrides: BTreeMap<String, String>,
     pub(super) restore_config_after_turn: BTreeMap<String, String>,
     pub(super) created_at: String,
@@ -246,10 +251,13 @@ impl QueuedPrompt {
             compat_notice: None,
             workflow_mode_name: rec.workflow_mode_name,
             sender_device_name: rec.sender_device_name,
+            source_node_id: None,
             source_session_id: rec.source_session_id,
             source_session_title: rec.source_session_title,
             delegation_depth: rec.delegation_depth,
             delegation_chain: rec.delegation_chain,
+            notify_parent_on_complete: None,
+            is_child_completion_notification: false,
             config_overrides: rec.config_overrides,
             restore_config_after_turn: rec.restore_config_after_turn,
             created_at,
@@ -270,10 +278,13 @@ impl QueuedPrompt {
             compat_notice: None,
             workflow_mode_name: None,
             sender_device_name: None,
+            source_node_id: None,
             source_session_id: None,
             source_session_title: None,
             delegation_depth: None,
             delegation_chain: Vec::new(),
+            notify_parent_on_complete: None,
+            is_child_completion_notification: false,
             config_overrides: BTreeMap::new(),
             restore_config_after_turn: BTreeMap::new(),
             created_at: now_rfc3339(),
@@ -294,6 +305,18 @@ pub(super) enum CompactionInterrupt {
     ForceSteer,
     PeerClosed,
     Disconnected,
+}
+
+/// Resolved parent routing target for an active child session turn (`TD-002a`).
+///
+/// Origin: `acpd-core::runtime` (`TD-002a` async child completion delivery).
+/// Invariant: Atomically `.take()`n on terminal turn settlement so each child turn emits
+/// at most one `orchestration.child_completed` push event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActiveChildParentTarget {
+    pub(super) parent_node_id: Option<String>,
+    pub(super) parent_session_id: String,
+    pub(super) notify_parent_on_complete: bool,
 }
 
 /// Out-of-band interrupt signal delivered to an active `run_prompt_turn` task.
@@ -462,6 +485,13 @@ pub(super) struct ManagedSession {
     pub(super) mid_turn_auto_compact_streak: u8,
     /// Opt-in protocol-boundary blocking hook subscriptions for this session (`ADR 0008`).
     pub(super) hook_subscriptions: Vec<HookSubscription>,
+    /// Owning node ID of `state.header.parent_session_id` for cross-node completion routing (`TD-002a`).
+    pub(super) parent_node_id: Option<String>,
+    /// Session-level opt-in authorizing parent LLM auto-wakeup on `orchestration.child_completed` (`TD-002a`).
+    /// Defaults to `false`.
+    pub(super) notify_parent_on_complete: bool,
+    /// Resolved parent target for the currently executing child turn, atomically taken on settlement.
+    pub(super) active_turn_parent_target: Option<ActiveChildParentTarget>,
 }
 
 impl ManagedSession {
@@ -529,6 +559,9 @@ impl ManagedSession {
             native_auto_compact_env_injected: false,
             mid_turn_auto_compact_streak: 0,
             hook_subscriptions: Vec::new(),
+            parent_node_id: None,
+            notify_parent_on_complete: false,
+            active_turn_parent_target: None,
         }
     }
 
@@ -871,12 +904,17 @@ impl AcpdEngine {
             }
             InboundCommand::PromptSend(req) => self.handle_prompt_send(corr_id, req).await,
             InboundCommand::PromptCancel(req) => self.handle_prompt_cancel(corr_id, req).await,
+            InboundCommand::SessionBackgroundTaskCancel(req) => {
+                self.handle_session_background_task_cancel(corr_id, req)
+                    .await
+            }
             InboundCommand::PromptQueueControl(req) => {
                 self.handle_prompt_queue_control(corr_id, req).await
             }
             InboundCommand::ApprovalDecide(req) => self.handle_approval_decide(corr_id, req).await,
             InboundCommand::HostHookResult(req) => self.handle_host_hook_result(corr_id, req).await,
             InboundCommand::SendToSession(req) => self.handle_send_to_session(corr_id, req).await,
+            InboundCommand::ChildCompleted(ev) => self.handle_child_completed(ev).await,
             InboundCommand::ProvidersUpsert(req) => self.handle_provider_upsert(corr_id, req).await,
             InboundCommand::ProvidersRemove(req) => self.handle_provider_remove(corr_id, req).await,
             InboundCommand::ProviderProbe(req) => {

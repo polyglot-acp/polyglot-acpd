@@ -49,6 +49,8 @@ pub struct PromptSendRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_device_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_title: Option<String>,
@@ -56,6 +58,10 @@ pub struct PromptSendRequest {
     pub delegation_depth: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
+    /// Explicit per-turn opt-in authorizing parent LLM auto-wakeup on `orchestration.child_completed`
+    /// (`TD-002a`). When `None`, inherits the session default (`false` unless explicitly opted in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_parent_on_complete: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,6 +129,11 @@ pub struct SendToSessionRequest {
     pub select: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
+    /// Explicit opt-in authorizing parent LLM auto-wakeup when the dispatched child turn settles
+    /// (`TD-002a`). Defaults to `false` so child completion emits `orchestration.child_completed`
+    /// for real-time UI/fleet updates without waking the parent LLM.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notify_parent_on_complete: bool,
 }
 
 /// `session.create` request payload.
@@ -169,6 +180,16 @@ pub struct SessionCreateRequest {
     /// Optional opt-in protocol-boundary blocking hook subscriptions (`ADR 0008`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_subscriptions: Vec<HookSubscription>,
+    /// Optional parent session ID linking this session as a child in orchestration trees (`TD-002a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Optional owning node ID of the parent session for deterministic cross-node routing (`TD-002a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<String>,
+    /// Explicit opt-in authorizing parent LLM auto-wakeup on child turn settlement (`TD-002a`).
+    /// Defaults to `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notify_parent_on_complete: bool,
 }
 
 /// `session.hydrate` stateless cold-resume hydration payload supplied by the Control Plane / Host.
@@ -223,6 +244,13 @@ pub struct SessionHydrateRequest {
     pub queue_pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Optional owning node ID of the parent session restored across cold hydration (`TD-002a`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<String>,
+    /// Explicit session-level opt-in authorizing parent LLM auto-wakeup on child completion (`TD-002a`).
+    /// Defaults to `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notify_parent_on_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participating_agent_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,6 +538,65 @@ pub struct PromptCancelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub session_id: String,
+}
+
+/// `session.background_task.cancel` request payload (`TD-002a`).
+///
+/// Origin: Hub Protocol v1 (`spec/hub-protocol-v1.schema.json`, `TD-002a`).
+/// Invariant: Stops a single detached background task (or tracked local child session)
+/// without cancelling or tearing down the parent session's foreground turn or connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBackgroundTaskCancelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub session_id: String,
+    pub task_id: String,
+}
+
+/// Terminal execution outcome carried by an asynchronous `orchestration.child_completed`
+/// push event (`TD-002a`).
+///
+/// Origin: Hub Protocol v1 (`spec/hub-protocol-v1.schema.json`, `TD-002a`).
+/// Invariant: Strictly separate from synchronous blocking `ADR 0008` `host.hook.invoke` gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildCompletionStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Asynchronous push event emitted when a child session turn settles (`TD-002a`).
+///
+/// Origin: Hub Protocol v1 (`spec/hub-protocol-v1.schema.json`, `TD-002a`).
+/// Invariant: Strictly separate from synchronous `ADR 0008` `host.hook.invoke` gates.
+/// Always emitted/forwarded over the Hub so clients update child status / fleet drawers
+/// in real time; parent LLM auto-wakeup is strictly opt-in (`notify_parent_on_complete == true`,
+/// defaulting to `false`) and never interrupts an active parent turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildCompletedEvent {
+    /// Optional owning node ID of the parent session for deterministic cross-node Hub routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_node_id: Option<String>,
+    /// Parent session ID that spawned or dispatched this child turn.
+    pub parent_session_id: String,
+    /// Child session ID whose turn settled.
+    pub child_session_id: String,
+    /// Originating node ID where the child session executed.
+    pub source_node_id: String,
+    /// Explicit child session ID for cross-node routing parity with `childSessionId`.
+    pub source_session_id: String,
+    /// Terminal turn settlement status (`completed`, `failed`, or `cancelled`).
+    pub status: ChildCompletionStatus,
+    /// Bounded compact summary of the child turn output or error detail.
+    pub summary: String,
+    /// UTC ISO-8601 / RFC 3339 timestamp when the child turn settled.
+    pub completed_at: String,
+    /// Explicit opt-in authorizing parent LLM auto-wakeup. Defaults to `false`.
+    #[serde(default)]
+    pub notify_parent_on_complete: bool,
 }
 
 /// Transcript scope filter for `session.search` (ADR 0007 §5.2).

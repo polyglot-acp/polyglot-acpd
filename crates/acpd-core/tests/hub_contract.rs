@@ -283,6 +283,11 @@ fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
                 serde_json::from_value(payload).expect("decode HostHookInvokeEvent");
             serde_json::to_value(&typed).expect("encode HostHookInvokeEvent")
         }
+        "orchestration.child_completed" => {
+            let typed: ChildCompletedEvent =
+                serde_json::from_value(payload).expect("decode ChildCompletedEvent");
+            serde_json::to_value(&typed).expect("encode ChildCompletedEvent")
+        }
         "session.mainline.reset.result" => {
             let typed: SessionMainlineResetResult =
                 serde_json::from_value(payload).expect("decode SessionMainlineResetResult");
@@ -341,6 +346,7 @@ fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
                 InboundCommand::SessionBranchRestore(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::SessionSearch(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::SessionCompact(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionBackgroundTaskCancel(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::HostHookResult(r) => serde_json::to_value(&r).unwrap(),
                 other => panic!("unhandled golden InboundCommand variant: {other:?}"),
             }
@@ -360,6 +366,8 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
     let mut saw_mcp_servers = false;
     let mut saw_hook_subscriptions = false;
     let mut saw_host_hook_invoke = false;
+    let mut saw_child_completed = false;
+    let mut saw_bg_task_cancel = false;
 
     let mut mismatches = Vec::new();
     for (name, env_val) in &cases {
@@ -381,6 +389,12 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
         }
         if env.message_type == "host.hook.invoke" {
             saw_host_hook_invoke = true;
+        }
+        if env.message_type == "orchestration.child_completed" {
+            saw_child_completed = true;
+        }
+        if env.message_type == "session.background_task.cancel" {
+            saw_bg_task_cancel = true;
         }
         if reencoded_payload
             .get("mcpServers")
@@ -437,6 +451,27 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
         saw_hook_subscriptions,
         "golden suite must cover hookSubscriptions wire payloads"
     );
+    assert!(
+        saw_child_completed,
+        "golden suite must cover orchestration.child_completed"
+    );
+    assert!(
+        saw_bg_task_cancel,
+        "golden suite must cover session.background_task.cancel"
+    );
+
+    // Explicit wire default check: omitting `notifyParentOnComplete` must decode as `false`.
+    let omitted_default: acpd_core::hub::ChildCompletedEvent = serde_json::from_value(json!({
+        "parentSessionId": "sess-parent-1",
+        "childSessionId": "sess-child-1",
+        "sourceNodeId": "node-worker-1",
+        "sourceSessionId": "sess-child-1",
+        "status": "completed",
+        "summary": "Done.",
+        "completedAt": "2026-12-26T01:10:00Z"
+    }))
+    .expect("decode ChildCompletedEvent with omitted notifyParentOnComplete");
+    assert!(!omitted_default.notify_parent_on_complete);
 }
 
 struct RecordingMockTransportFactory {

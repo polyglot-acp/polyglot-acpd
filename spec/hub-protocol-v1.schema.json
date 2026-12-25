@@ -149,6 +149,10 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionCompactRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "session.background_task.cancel" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionBackgroundTaskCancelRequest" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "session.subscribe" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionSubscribeRequest" } } }
     },
@@ -297,6 +301,10 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SendToSessionResult" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "orchestration.child_completed" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ChildCompletedEvent" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "session.shell" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionShellRequest" } } }
     },
@@ -396,6 +404,7 @@
         "session.fork",
         "session.switch_provider",
         "session.compact",
+        "session.background_task.cancel",
         "session.entry.append",
         "session.subscribe",
         "session.unsubscribe",
@@ -444,6 +453,7 @@
         "provider.logout",
         "orchestration.send_to_session",
         "orchestration.send_to_session.result",
+        "orchestration.child_completed",
         "engine.lagged"
       ]
     },
@@ -1923,7 +1933,10 @@
         "hookSubscriptions": {
           "type": "array",
           "items": { "$ref": "#/$defs/HookSubscription" }
-        }
+        },
+        "parentSessionId": { "type": ["string", "null"] },
+        "parentNodeId": { "type": ["string", "null"] },
+        "notifyParentOnComplete": { "type": "boolean", "default": false }
       }
     },
     "SessionUpdateRequest": {
@@ -1970,6 +1983,17 @@
         "trigger": {
           "oneOf": [{ "$ref": "#/$defs/CompactionTrigger" }, { "type": "null" }]
         }
+      }
+    },
+    "SessionBackgroundTaskCancelRequest": {
+      "description": "Cancels a single detached background task (or tracked local child session) without interrupting or cancelling the parent session's foreground turn.",
+      "type": "object",
+      "required": ["sessionId", "taskId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": ["string", "null"] },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "taskId": { "type": "string", "minLength": 1 }
       }
     },
     "SessionMainlineResetRequest": {
@@ -2491,7 +2515,10 @@
           "type": "object",
           "additionalProperties": { "type": "string" }
         },
-        "forceInterrupt": { "type": "boolean", "default": false }
+        "forceInterrupt": { "type": "boolean", "default": false },
+        "sourceNodeId": { "type": ["string", "null"] },
+        "sourceSessionId": { "type": ["string", "null"] },
+        "notifyParentOnComplete": { "type": ["boolean", "null"] }
       }
     },
     "PromptCancelRequest": {
@@ -2768,7 +2795,38 @@
         "delegationChain": {
           "type": "array",
           "items": { "type": "string" }
-        }
+        },
+        "notifyParentOnComplete": { "type": "boolean", "default": false }
+      }
+    },
+    "ChildCompletionStatus": {
+      "type": "string",
+      "enum": ["completed", "failed", "cancelled"]
+    },
+    "ChildCompletedEvent": {
+      "description": "Asynchronous child completion push event broadcast over the Relay Hub for real-time fleet/UI updates and optional parent LLM wakeup when notifyParentOnComplete is explicitly true. Strictly separate from synchronous host.hook.invoke gates.",
+      "type": "object",
+      "required": [
+        "parentSessionId",
+        "childSessionId",
+        "sourceNodeId",
+        "sourceSessionId",
+        "status",
+        "summary",
+        "completedAt",
+        "notifyParentOnComplete"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "parentNodeId": { "type": ["string", "null"] },
+        "parentSessionId": { "type": "string", "minLength": 1 },
+        "childSessionId": { "type": "string", "minLength": 1 },
+        "sourceNodeId": { "type": "string", "minLength": 1 },
+        "sourceSessionId": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/ChildCompletionStatus" },
+        "summary": { "type": "string" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "notifyParentOnComplete": { "type": "boolean", "default": false }
       }
     },
     "SendToSessionResult": {
@@ -2889,7 +2947,38 @@
         "delegationChain": {
           "type": "array",
           "items": { "type": "string" }
-        }
+        },
+        "notifyParentOnComplete": { "type": "boolean", "default": false }
+      }
+    },
+    "ChildCompletionStatus": {
+      "type": "string",
+      "enum": ["completed", "failed", "cancelled"]
+    },
+    "ChildCompletedEvent": {
+      "description": "Asynchronous child completion push event broadcast over the Relay Hub for real-time fleet/UI updates and optional parent LLM wakeup when notifyParentOnComplete is explicitly true. Strictly separate from synchronous host.hook.invoke gates.",
+      "type": "object",
+      "required": [
+        "parentSessionId",
+        "childSessionId",
+        "sourceNodeId",
+        "sourceSessionId",
+        "status",
+        "summary",
+        "completedAt",
+        "notifyParentOnComplete"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "parentNodeId": { "type": ["string", "null"] },
+        "parentSessionId": { "type": "string", "minLength": 1 },
+        "childSessionId": { "type": "string", "minLength": 1 },
+        "sourceNodeId": { "type": "string", "minLength": 1 },
+        "sourceSessionId": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/ChildCompletionStatus" },
+        "summary": { "type": "string" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "notifyParentOnComplete": { "type": "boolean", "default": false }
       }
     },
     "EngineLaggedEvent": {

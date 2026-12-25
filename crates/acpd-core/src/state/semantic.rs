@@ -315,6 +315,47 @@ impl SemanticEventAggregator {
         std::mem::take(&mut self.background_dirty)
     }
 
+    /// Inserts or updates a detached background task (such as a tracked child session)
+    /// without affecting active foreground blocking tool tracking (`TD-002a`).
+    pub fn upsert_background_task(&mut self, task: BackgroundTaskRecord) -> bool {
+        if self.background_tasks.get(&task.id) != Some(&task) {
+            self.background_tasks.insert(task.id.clone(), task);
+            self.background_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions a tracked background task to a terminal status (`completed`, `failed`,
+    /// or `stopped`) without touching foreground tools or sibling background tasks (`TD-002a`).
+    pub fn settle_background_task(&mut self, task_id: &str, status: BackgroundTaskStatus) -> bool {
+        self.spoke_after_detach.remove(task_id);
+        let Some(existing) = self.background_tasks.get_mut(task_id) else {
+            return false;
+        };
+        if existing.status != status {
+            existing.status = status;
+            self.background_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Explicitly stops a single currently running detached background task (`TD-002a`).
+    /// Returns the stopped record if `task_id` was actively running, or `None` otherwise.
+    pub fn cancel_background_task(&mut self, task_id: &str) -> Option<BackgroundTaskRecord> {
+        self.spoke_after_detach.remove(task_id);
+        let existing = self.background_tasks.get_mut(task_id)?;
+        if existing.status != BackgroundTaskStatus::Running {
+            return None;
+        }
+        existing.status = BackgroundTaskStatus::Stopped;
+        self.background_dirty = true;
+        Some(existing.clone())
+    }
+
     /// Observes one atomic L1 ACP `ParsedSessionUpdate` synchronously and returns
     /// any aggregated L2 [`SemanticEvent`]s produced by this transition.
     pub fn observe_update(
@@ -365,10 +406,36 @@ impl SemanticEventAggregator {
                 *is_background_meta,
                 now,
             ),
-            ParsedSessionUpdate::StateUpdate {
-                background: Some(items),
-                ..
-            } => self.reconcile_v2_background(items, now),
+            ParsedSessionUpdate::StateUpdate { state, background } => {
+                let mut events = if let Some(items) = background {
+                    self.reconcile_v2_background(items, now)
+                } else {
+                    Vec::new()
+                };
+                if state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("idle"))
+                    && self.active_foreground.is_empty()
+                {
+                    let active_bg = self.active_background_count();
+                    if active_bg > 0 {
+                        events.push(SemanticEvent::BackgroundWaitCandidate {
+                            active_background_count: active_bg,
+                        });
+                    }
+                }
+                events
+            }
+            ParsedSessionUpdate::TurnCompleted { .. } => {
+                let active_bg = self.active_background_count();
+                if self.active_foreground.is_empty() && active_bg > 0 {
+                    vec![SemanticEvent::BackgroundWaitCandidate {
+                        active_background_count: active_bg,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             ParsedSessionUpdate::SubagentActivity {
                 subagent_id,
                 description,
@@ -1110,5 +1177,52 @@ mod tests {
                 ..
             }
         )));
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            SemanticEvent::BackgroundWaitCandidate {
+                active_background_count: 1,
+            }
+        )));
+    }
+
+    #[test]
+    fn per_task_cancel_stops_only_target_background_task() {
+        let now = "2026-12-26T00:00:00Z";
+        let mut agg = SemanticEventAggregator::default();
+
+        assert!(agg.upsert_background_task(BackgroundTaskRecord {
+            id: "bg_a".into(),
+            tool_call_id: Some("bg_a".into()),
+            title: "timer A".into(),
+            kind: BackgroundTaskKind::Timer,
+            status: BackgroundTaskStatus::Running,
+            started_at: Some(now.into()),
+            detail: None,
+        }));
+        assert!(agg.upsert_background_task(BackgroundTaskRecord {
+            id: "bg_b".into(),
+            tool_call_id: None,
+            title: "child B".into(),
+            kind: BackgroundTaskKind::Subagent,
+            status: BackgroundTaskStatus::Running,
+            started_at: Some(now.into()),
+            detail: None,
+        }));
+        assert!(agg.take_background_dirty());
+        assert_eq!(agg.active_background_count(), 2);
+
+        let stopped = agg
+            .cancel_background_task("bg_a")
+            .expect("bg_a should stop cleanly");
+        assert_eq!(stopped.status, BackgroundTaskStatus::Stopped);
+        assert!(agg.take_background_dirty());
+        assert_eq!(agg.active_background_count(), 1);
+        let remaining = agg.background_tasks_snapshot();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "bg_b");
+
+        // Cancelling an already-stopped task is a safe no-op returning None.
+        assert!(agg.cancel_background_task("bg_a").is_none());
+        assert!(!agg.take_background_dirty());
     }
 }

@@ -1091,7 +1091,56 @@
         ],
         "prompt": "Verify workspace status",
         "waitForTurn": false,
-        "queueIfBusy": true
+        "queueIfBusy": true,
+        "notifyParentOnComplete": true
+      }
+    },
+    "session_background_task_cancel": {
+      "version": 1,
+      "id": "msg-golden-bg-task-cancel-1",
+      "type": "session.background_task.cancel",
+      "timestamp": "2026-12-26T01:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "taskId": "bg-task-timer-1"
+      }
+    },
+    "orchestration_child_completed_default": {
+      "version": 1,
+      "id": "msg-golden-child-completed-default-1",
+      "type": "orchestration.child_completed",
+      "timestamp": "2026-12-26T01:05:00Z",
+      "nodeId": "node-worker-2",
+      "payload": {
+        "parentNodeId": "node-desktop-1",
+        "parentSessionId": "sess-golden-1",
+        "childSessionId": "sess-child-99",
+        "sourceNodeId": "node-worker-2",
+        "sourceSessionId": "sess-child-99",
+        "status": "completed",
+        "summary": "All 14 integration checks passed with zero regressions.",
+        "completedAt": "2026-12-26T01:05:00Z",
+        "notifyParentOnComplete": false
+      }
+    },
+    "orchestration_child_completed_notify": {
+      "version": 1,
+      "id": "msg-golden-child-completed-notify-1",
+      "type": "orchestration.child_completed",
+      "timestamp": "2026-12-26T01:06:00Z",
+      "nodeId": "node-worker-2",
+      "payload": {
+        "parentNodeId": "node-desktop-1",
+        "parentSessionId": "sess-golden-1",
+        "childSessionId": "sess-child-100",
+        "sourceNodeId": "node-worker-2",
+        "sourceSessionId": "sess-child-100",
+        "status": "failed",
+        "summary": "Build failed: missing lockfile entry for acme-utils.",
+        "completedAt": "2026-12-26T01:06:00Z",
+        "notifyParentOnComplete": true
       }
     }
   }

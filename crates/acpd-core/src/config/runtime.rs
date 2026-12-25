@@ -119,6 +119,9 @@ pub struct RuntimeLimits {
     pub max_inline_image_bytes: u64,
     /// Broadcast ring capacity for outbound Hub Protocol envelopes before slow receivers lag.
     pub outbound_channel_capacity: usize,
+    /// Maximum character length of the compact `summary` carried in `orchestration.child_completed`
+    /// push events (`TD-002a`).
+    pub max_child_completion_summary_chars: usize,
 }
 
 impl Default for RuntimeLimits {
@@ -127,6 +130,7 @@ impl Default for RuntimeLimits {
             max_delegation_depth: 5,
             max_inline_image_bytes: 8 * 1024 * 1024,
             outbound_channel_capacity: 4096,
+            max_child_completion_summary_chars: 500,
         }
     }
 }
