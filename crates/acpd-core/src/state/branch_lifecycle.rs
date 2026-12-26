@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::acp::{TokenUsage, ToolCallContent, ToolCallLocation, ToolCallStatus};
 use crate::hub::{
-    BranchReturnPolicy, BranchTurnStatus, SideBranchRecord, SideBranchStatus,
+    bound_tool_raw_input, BranchReturnPolicy, BranchTurnStatus, SideBranchRecord, SideBranchStatus,
     SideBranchSummaryIndex, TranscriptDeltaOp, TranscriptEntry,
 };
 
@@ -438,6 +438,7 @@ impl SessionState {
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
         self.header.updated_at = Some(now.to_string());
+        let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
         if let Some(TranscriptEntry::ToolCall {
             id,
             title: cur_title,
@@ -461,8 +462,8 @@ impl SessionState {
             if !content.is_empty() {
                 *cur_content = content.to_vec();
             }
-            if raw_input.is_some() {
-                *cur_in = raw_input.clone();
+            if bounded_raw_input.is_some() {
+                *cur_in = bounded_raw_input.clone();
             }
             if raw_output.is_some() {
                 *cur_out = raw_output.clone();
@@ -476,7 +477,7 @@ impl SessionState {
                 status: Some(status),
                 locations: (!locations.is_empty()).then(|| locations.to_vec()),
                 content: (!content.is_empty()).then(|| content.to_vec()),
-                raw_input: raw_input.clone(),
+                raw_input: bounded_raw_input,
                 raw_output: raw_output.clone(),
                 terminal_output_delta: None,
                 terminal_meta_id: None,
@@ -494,7 +495,7 @@ impl SessionState {
             status,
             locations: locations.to_vec(),
             content: content.to_vec(),
-            raw_input: raw_input.clone(),
+            raw_input: bounded_raw_input,
             raw_output: raw_output.clone(),
             agent_id: Some(agent_id.to_string()),
             branch_id: Some(branch_id.to_string()),
@@ -525,6 +526,7 @@ impl SessionState {
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
         self.header.updated_at = Some(now.to_string());
+        let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
         if let Some(TranscriptEntry::ToolCall {
             id,
             title: cur_title,
@@ -552,7 +554,7 @@ impl SessionState {
             if let Some(cnt) = content {
                 *cur_content = cnt.clone();
             }
-            if let Some(ri) = raw_input {
+            if let Some(ri) = bounded_raw_input.as_ref() {
                 *cur_in = Some(ri.clone());
             }
             if let Some(ro) = raw_output {
@@ -575,7 +577,7 @@ impl SessionState {
                 status,
                 locations: locations.clone(),
                 content: content.clone(),
-                raw_input: raw_input.clone(),
+                raw_input: bounded_raw_input,
                 raw_output: raw_output.clone(),
                 terminal_output_delta: terminal_output_delta.clone(),
                 terminal_meta_id: terminal_meta_id.clone(),
@@ -602,7 +604,7 @@ impl SessionState {
             status: status.unwrap_or(ToolCallStatus::InProgress),
             locations: locations.clone().unwrap_or_default(),
             content: initial_content,
-            raw_input: raw_input.clone(),
+            raw_input: bounded_raw_input,
             raw_output: raw_output.clone(),
             agent_id: Some(agent_id.to_string()),
             branch_id: Some(branch_id.to_string()),
