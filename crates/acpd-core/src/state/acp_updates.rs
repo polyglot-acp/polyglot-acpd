@@ -4,7 +4,9 @@ use crate::acp::{
     CompactionStatus, CompactionTrigger, ConfigOption, ParsedSessionUpdate, SessionNewResult,
     SessionPromptResult, StopReason, TokenUsage, ToolCallContent, ToolCallStatus,
 };
-use crate::hub::{AgentActivityState, SessionStatus, TranscriptDeltaOp, TranscriptEntry};
+use crate::hub::{
+    bound_tool_raw_input, AgentActivityState, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
+};
 
 use super::telemetry::{compute_cache_breakdown, SettledTurnTelemetry};
 use super::{
@@ -312,6 +314,7 @@ impl SessionState {
                 ..
             } => {
                 let mut ops = self.finalize_streaming_tail(now);
+                let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
                 // If a tool call with the same ID already exists, patch it instead of duplicating.
                 if let Some(TranscriptEntry::ToolCall {
                     id,
@@ -336,8 +339,8 @@ impl SessionState {
                     if !content.is_empty() {
                         *cur_content = content.clone();
                     }
-                    if raw_input.is_some() {
-                        *cur_in = raw_input.clone();
+                    if bounded_raw_input.is_some() {
+                        *cur_in = bounded_raw_input.clone();
                     }
                     if raw_output.is_some() {
                         *cur_out = raw_output.clone();
@@ -351,7 +354,7 @@ impl SessionState {
                         status: Some(*status),
                         locations: (!locations.is_empty()).then(|| locations.clone()),
                         content: (!content.is_empty()).then(|| content.clone()),
-                        raw_input: raw_input.clone(),
+                        raw_input: bounded_raw_input,
                         raw_output: raw_output.clone(),
                         terminal_output_delta: None,
                         terminal_meta_id: None,
@@ -370,7 +373,7 @@ impl SessionState {
                     status: *status,
                     locations: locations.clone(),
                     content: content.clone(),
-                    raw_input: raw_input.clone(),
+                    raw_input: bounded_raw_input,
                     raw_output: raw_output.clone(),
                     agent_id: Some(self.header.agent_id.clone()),
                     branch_id: None,
@@ -397,6 +400,7 @@ impl SessionState {
                 terminal_exit_code,
                 ..
             } => {
+                let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
                 if let Some(TranscriptEntry::ToolCall {
                     id,
                     title: cur_title,
@@ -424,7 +428,7 @@ impl SessionState {
                     if let Some(cnt) = content {
                         *cur_content = cnt.clone();
                     }
-                    if let Some(ri) = raw_input {
+                    if let Some(ri) = bounded_raw_input.as_ref() {
                         *cur_in = Some(ri.clone());
                     }
                     if let Some(ro) = raw_output {
@@ -447,7 +451,7 @@ impl SessionState {
                         status: *status,
                         locations: locations.clone(),
                         content: content.clone(),
-                        raw_input: raw_input.clone(),
+                        raw_input: bounded_raw_input,
                         raw_output: raw_output.clone(),
                         terminal_output_delta: terminal_output_delta.clone(),
                         terminal_meta_id: terminal_meta_id.clone(),
@@ -476,7 +480,7 @@ impl SessionState {
                     status: status.unwrap_or(ToolCallStatus::InProgress),
                     locations: locations.clone().unwrap_or_default(),
                     content: initial_content,
-                    raw_input: raw_input.clone(),
+                    raw_input: bounded_raw_input,
                     raw_output: raw_output.clone(),
                     agent_id: Some(self.header.agent_id.clone()),
                     branch_id: None,

@@ -831,3 +831,158 @@ async fn cross_turn_bound_quote_prompt_and_summary_conform_to_schema() {
 
     engine.shutdown().await;
 }
+
+#[test]
+fn tool_call_raw_input_satisfies_schema_and_enforces_4kib_memory_bound() {
+    use acpd_core::acp::{ParsedSessionUpdate, ToolCallStatus};
+    use acpd_core::hub::{
+        bound_tool_raw_input, TranscriptDeltaOp, TranscriptEntry, MAX_TOOL_RAW_INPUT_BYTES,
+    };
+    use acpd_core::reducer::SessionState;
+
+    let (schema, _) = load_schema_and_golden();
+    let mut state = SessionState::new(
+        "sess-raw-bound",
+        Some("dev_desktop_1".to_string()),
+        None,
+        "/repo",
+        "agy",
+        "Bounded RawInput Test",
+        "2026-12-26T00:00:00Z",
+    );
+
+    // 1. Compact AGY call_mcp_tool wrapper passes verbatim & satisfies hub-protocol-v1.schema.json.
+    let mcp_input = json!({
+        "ServerName": "polyglot_app",
+        "ToolName": "polyglot_read_session",
+        "Arguments": { "id": "session-abc123456789", "nodeId": "dev_desktop_1", "tailTurns": 8 }
+    });
+    let ops = state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "tc_mcp_read".to_string(),
+            title: "call_mcp_tool".to_string(),
+            kind: Some("execute".to_string()),
+            status: ToolCallStatus::Completed,
+            locations: vec![],
+            content: vec![],
+            raw_input: Some(mcp_input.clone()),
+            raw_output: Some(json!(
+                "The output was large and was saved to: file:///tmp/out.txt"
+            )),
+            is_background_meta: false,
+        },
+        "2026-12-26T00:00:01Z",
+    );
+    let TranscriptDeltaOp::EntryAppend { entry } = &ops[0] else {
+        panic!("expected EntryAppend");
+    };
+    let encoded = serde_json::to_value(entry).expect("serialize ToolCallEntry");
+    validate_against_schema(
+        &schema,
+        &schema["$defs"]["ToolCallEntry"],
+        &encoded,
+        "tc.mcp",
+    )
+    .expect("ToolCallEntry with rawInput must satisfy schema");
+    assert_eq!(encoded["rawInput"], mcp_input);
+
+    // 2. Oversized write_file (UTF-8) & polyglot_send_to_session stay <= 4 KiB while keeping keys.
+    let huge_write =
+        json!({ "Path": "/repo/lib/big.dart", "Overwrite": true, "Content": "哈".repeat(40_000) });
+    let huge_send = json!({
+        "ServerName": "polyglot_app",
+        "ToolName": "polyglot_send_to_session",
+        "Arguments": { "id": "session-target-99", "nodeId": "dev_desktop_1", "title": "Worker", "prompt": "x".repeat(20_000) }
+    });
+    for (id, title, payload) in [
+        ("tc_write", "write_file", huge_write.clone()),
+        ("tc_send", "call_mcp_tool", huge_send),
+    ] {
+        let emit = state.apply_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: id.to_string(),
+                title: title.to_string(),
+                kind: Some("execute".to_string()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: Some(payload),
+                raw_output: None,
+                is_background_meta: false,
+            },
+            "2026-12-26T00:00:02Z",
+        );
+        let TranscriptDeltaOp::EntryAppend {
+            entry: TranscriptEntry::ToolCall { raw_input, .. },
+        } = &emit[0]
+        else {
+            panic!("expected ToolCall EntryAppend");
+        };
+        let bounded = raw_input.as_ref().expect("bounded rawInput retained");
+        assert!(serde_json::to_vec(bounded).unwrap().len() <= MAX_TOOL_RAW_INPUT_BYTES);
+        if id == "tc_write" {
+            assert_eq!(bounded["Path"], "/repo/lib/big.dart");
+            assert_eq!(bounded["Overwrite"], true);
+            assert!(bounded["Content"].as_str().unwrap().ends_with('…'));
+        } else {
+            assert_eq!(bounded["ServerName"], "polyglot_app");
+            assert_eq!(bounded["ToolName"], "polyglot_send_to_session");
+            assert_eq!(bounded["Arguments"]["id"], "session-target-99");
+            assert_eq!(bounded["Arguments"]["nodeId"], "dev_desktop_1");
+            assert_eq!(bounded["Arguments"]["title"], "Worker");
+            assert!(bounded["Arguments"]["prompt"]
+                .as_str()
+                .unwrap()
+                .ends_with('…'));
+        }
+    }
+
+    let check_cap = |v: &Value| {
+        assert!(serde_json::to_vec(v).unwrap().len() <= MAX_TOOL_RAW_INPUT_BYTES);
+    };
+
+    // 3. ToolCallPatch, adversarial wide object, and legacy hydrate all stay <= 4 KiB.
+    let patch_ops = state.apply_update(
+        &ParsedSessionUpdate::ToolCallUpdate {
+            tool_call_id: "tc_write".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolCallStatus::Completed),
+            locations: None,
+            content: None,
+            raw_input: Some(huge_write.clone()),
+            raw_output: None,
+            terminal_meta_id: None,
+            terminal_output_delta: None,
+            terminal_exit_code: None,
+            is_background_meta: false,
+        },
+        "2026-12-26T00:00:03Z",
+    );
+    let patch_json = serde_json::to_value(&patch_ops[0]).expect("serialize ToolCallPatch");
+    validate_against_schema(
+        &schema,
+        &schema["$defs"]["TranscriptDeltaOp"],
+        &patch_json,
+        "delta",
+    )
+    .expect("ToolCallPatch with bounded rawInput must satisfy schema");
+    check_cap(&patch_json["rawInput"]);
+
+    let wide = (0..80)
+        .map(|i| (format!("f_{i:03}"), json!("z".repeat(400))))
+        .collect();
+    if let Some(bounded_wide) = bound_tool_raw_input(Some(&Value::Object(wide))) {
+        check_cap(&bounded_wide);
+    }
+
+    let mut legacy = entry.clone();
+    if let TranscriptEntry::ToolCall { raw_input, .. } = &mut legacy {
+        *raw_input = Some(huge_write);
+    }
+    state.entries.push(legacy);
+    state.sync_entry_counter_from_hydrated();
+    if let Some(TranscriptEntry::ToolCall { raw_input, .. }) = state.entries.last() {
+        check_cap(raw_input.as_ref().expect("sanitized"));
+    }
+}

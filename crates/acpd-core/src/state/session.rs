@@ -8,8 +8,8 @@
 
 use crate::acp::ToolCallContent;
 use crate::hub::{
-    AgentActivityState, PromptAttachmentSummary, SessionDiffRecord, SessionHeader, SessionStatus,
-    SessionUsage, TranscriptDeltaOp, TranscriptEntry,
+    sanitize_entry_raw_input, AgentActivityState, PromptAttachmentSummary, SessionDiffRecord,
+    SessionHeader, SessionStatus, SessionUsage, TranscriptDeltaOp, TranscriptEntry,
 };
 
 use super::{entry_branch_id, entry_id_of, entry_is_detached, SessionState};
@@ -175,10 +175,11 @@ impl SessionState {
     /// Appends or upserts an external host-ledger entry (e.g. `LocalShell`, `ProviderHandoff`).
     pub fn append_or_upsert_entry(
         &mut self,
-        entry: TranscriptEntry,
+        mut entry: TranscriptEntry,
         upsert: bool,
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
+        sanitize_entry_raw_input(&mut entry);
         self.header.updated_at = Some(now.to_string());
         if upsert {
             let incoming_id = entry_id_of(&entry).to_string();
@@ -241,6 +242,9 @@ impl SessionState {
 
     /// Synchronizes internal entry ID counter after hydrating historical entries from external storage.
     pub fn sync_entry_counter_from_hydrated(&mut self) {
+        for entry in &mut self.entries {
+            sanitize_entry_raw_input(entry);
+        }
         self.entry_counter = self.entries.len() as u64;
         self.refresh_branch_header_fields();
     }

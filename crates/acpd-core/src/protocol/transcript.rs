@@ -781,3 +781,158 @@ pub struct QueuedPromptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
+
+/// Hard ceiling (4 KiB serialized UTF-8 JSON) on `TranscriptEntry::ToolCall.raw_input` and
+/// `TranscriptDeltaOp::ToolCallPatch.raw_input` so giant file-write or shell payloads never
+/// bloat in-memory session state, delta ring buffers, SQLite, or mobile relay frames (ADR 0006).
+pub const MAX_TOOL_RAW_INPUT_BYTES: usize = 4 * 1024;
+
+const RAW_INPUT_COMPACT_DEPTH: usize = 6;
+const RAW_INPUT_COMPACT_STR_BYTES: usize = 256;
+const RAW_INPUT_COMPACT_ITEMS: usize = 16;
+const RAW_INPUT_COMPACT_KEYS: usize = 32;
+const RAW_INPUT_TIGHT_DEPTH: usize = 4;
+const RAW_INPUT_TIGHT_STR_BYTES: usize = 64;
+const RAW_INPUT_TIGHT_ITEMS: usize = 8;
+const RAW_INPUT_TIGHT_KEYS: usize = 24;
+const RAW_INPUT_MAX_KEY_BYTES: usize = 128;
+
+fn json_byte_len(value: &Value) -> Option<usize> {
+    serde_json::to_vec(value).ok().map(|bytes| bytes.len())
+}
+
+fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    let mut end = max_bytes.saturating_sub(ELLIPSIS.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&s[..end]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
+fn compact_json_value(
+    value: &Value,
+    depth: usize,
+    max_depth: usize,
+    max_str_bytes: usize,
+    max_items: usize,
+    max_keys: usize,
+) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(s) => Value::String(truncate_utf8_with_ellipsis(s, max_str_bytes)),
+        Value::Array(items) => {
+            if depth >= max_depth {
+                return Value::String("…".to_string());
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .take(max_items)
+                    .map(|item| {
+                        compact_json_value(
+                            item,
+                            depth + 1,
+                            max_depth,
+                            max_str_bytes,
+                            max_items,
+                            max_keys,
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= max_depth {
+                return Value::String("…".to_string());
+            }
+            let mut out = serde_json::Map::with_capacity(map.len().min(max_keys));
+            for (k, v) in map.iter().take(max_keys) {
+                let key = truncate_utf8_with_ellipsis(k, RAW_INPUT_MAX_KEY_BYTES);
+                out.insert(
+                    key,
+                    compact_json_value(v, depth + 1, max_depth, max_str_bytes, max_items, max_keys),
+                );
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+/// Bounds a tool call `rawInput` payload to `<= MAX_TOOL_RAW_INPUT_BYTES` serialized JSON.
+///
+/// Small payloads (including Polyglot MCP calls and AGY `call_mcp_tool` wrappers) pass through
+/// untouched; oversized payloads truncate giant string blobs (`Content`, `Replacement`, `prompt`,
+/// etc.) at clean UTF-8 boundaries while keeping metadata keys (`ServerName`, `ToolName`,
+/// `Arguments.{id,sessionId,nodeId,title,effort,mode}`, `Path`, etc.) intact.
+pub fn bound_tool_raw_input(raw_input: Option<&Value>) -> Option<Value> {
+    let value = raw_input?;
+    if value.is_null() {
+        return None;
+    }
+    if json_byte_len(value).is_some_and(|len| len <= MAX_TOOL_RAW_INPUT_BYTES) {
+        return Some(value.clone());
+    }
+
+    let compacted = compact_json_value(
+        value,
+        0,
+        RAW_INPUT_COMPACT_DEPTH,
+        RAW_INPUT_COMPACT_STR_BYTES,
+        RAW_INPUT_COMPACT_ITEMS,
+        RAW_INPUT_COMPACT_KEYS,
+    );
+    if json_byte_len(&compacted).is_some_and(|len| len <= MAX_TOOL_RAW_INPUT_BYTES) {
+        return Some(compacted);
+    }
+
+    let tight = compact_json_value(
+        value,
+        0,
+        RAW_INPUT_TIGHT_DEPTH,
+        RAW_INPUT_TIGHT_STR_BYTES,
+        RAW_INPUT_TIGHT_ITEMS,
+        RAW_INPUT_TIGHT_KEYS,
+    );
+    if json_byte_len(&tight).is_some_and(|len| len <= MAX_TOOL_RAW_INPUT_BYTES) {
+        return Some(tight);
+    }
+
+    if let Value::Object(map) = tight {
+        let mut kept = serde_json::Map::new();
+        for (k, v) in map {
+            kept.insert(k.clone(), v);
+            let probe = Value::Object(kept.clone());
+            if !json_byte_len(&probe).is_some_and(|len| len <= MAX_TOOL_RAW_INPUT_BYTES) {
+                kept.remove(&k);
+            }
+        }
+        if !kept.is_empty() {
+            return Some(Value::Object(kept));
+        }
+    }
+
+    None
+}
+
+/// Enforces [`bound_tool_raw_input`] recursively on a [`TranscriptEntry`] (including frozen
+/// `landed_trace` tool calls).
+pub fn sanitize_entry_raw_input(entry: &mut TranscriptEntry) {
+    match entry {
+        TranscriptEntry::ToolCall { raw_input, .. } => {
+            *raw_input = bound_tool_raw_input(raw_input.as_ref());
+        }
+        TranscriptEntry::AssistantMessage { landed_trace, .. } => {
+            for item in landed_trace {
+                sanitize_entry_raw_input(item);
+            }
+        }
+        _ => {}
+    }
+}
