@@ -174,42 +174,6 @@
         "updatedAtMs": { "type": "integer", "minimum": 0 }
       }
     },
-    "KnowledgeCard": {
-      "type": "object",
-      "description": "Stage 2 Wave 4B Atomic Knowledge Card sharing Stage 1 anchors, folders, and tags.",
-      "required": ["id", "title", "summary", "entities", "topicTags", "anchors", "userPinned", "createdAtMs", "updatedAtMs"],
-      "additionalProperties": false,
-      "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "folderId": { "type": ["string", "null"] },
-        "title": { "type": "string", "minLength": 1 },
-        "summary": { "type": "string", "minLength": 1 },
-        "entities": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-        "topicTags": { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 5 },
-        "anchors": { "type": "array", "items": { "$ref": "#/$defs/SourceAnchor" }, "minItems": 1 },
-        "scope": { "type": ["string", "null"] },
-        "userPinned": { "type": "boolean" },
-        "createdAtMs": { "type": "integer", "minimum": 0 },
-        "updatedAtMs": { "type": "integer", "minimum": 0 },
-        "deletedAtMs": { "type": ["integer", "null"], "minimum": 0 }
-      }
-    },
-    "KnowledgeEdge": {
-      "type": "object",
-      "description": "Stage 2 typed reversible graph edge between cards/MOCs.",
-      "required": ["id", "fromId", "toId", "kind", "createdBy", "createdAtMs"],
-      "additionalProperties": false,
-      "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "fromId": { "type": "string", "minLength": 1 },
-        "toId": { "type": "string", "minLength": 1 },
-        "kind": { "type": "string", "enum": ["belongs_to_moc", "related_to", "supersedes", "contradicts"] },
-        "scope": { "type": ["string", "null"] },
-        "createdBy": { "$ref": "#/$defs/CurationActor" },
-        "createdAtMs": { "type": "integer", "minimum": 0 },
-        "deletedAtMs": { "type": ["integer", "null"], "minimum": 0 }
-      }
-    },
     "CurationOp": {
       "type": "object",
       "required": ["op"],
@@ -224,11 +188,7 @@
             "remove_session_tags",
             "upsert_tag",
             "merge_tag_alias",
-            "prune_tag",
-            "upsert_card",
-            "delete_card",
-            "upsert_edge",
-            "delete_edge"
+            "prune_tag"
           ]
         }
       }
@@ -263,8 +223,6 @@
         "tags": { "type": "array", "items": { "$ref": "#/$defs/TagEntry" } },
         "aliases": { "type": "array", "items": { "$ref": "#/$defs/TagAlias" } },
         "overlays": { "type": "array", "items": { "$ref": "#/$defs/SessionOverlay" } },
-        "cards": { "type": "array", "items": { "$ref": "#/$defs/KnowledgeCard" } },
-        "edges": { "type": "array", "items": { "$ref": "#/$defs/KnowledgeEdge" } },
         "generatedAtMs": { "type": "integer", "minimum": 0 }
       }
     },

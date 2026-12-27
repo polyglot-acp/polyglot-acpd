@@ -375,7 +375,7 @@ impl std::fmt::Display for ArgumentValidationError {
 /// - `additionalProperties: false` before optional `null` skipping so undeclared keys cannot sneak past with `null`,
 /// - JSON primitive & container types (`string`, `boolean`, `integer`, `number`, `array`, `object`),
 /// - `enum` membership, `oneOf` / `anyOf` branches, nested `object` properties, and array `items`,
-/// - `minLength`, numeric `minimum` / `maximum` (across `i64`, `u64`, and floating-point JSON numbers),
+/// - `minLength` / `maxLength`, numeric `minimum` / `maximum` (across `i64`, `u64`, and floating-point JSON numbers),
 ///   and `minItems` / `maxItems`.
 pub fn validate_tool_arguments(
     schema: &Value,
@@ -521,6 +521,14 @@ fn validate_property_value(
                 return Err(ArgumentValidationError {
                     field: field.to_string(),
                     message: format!("must be a non-empty string (minLength {min_len})"),
+                });
+            }
+        }
+        if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64) {
+            if (s.chars().count() as u64) > max_len {
+                return Err(ArgumentValidationError {
+                    field: field.to_string(),
+                    message: format!("exceeds maximum length of {max_len} characters"),
                 });
             }
         }

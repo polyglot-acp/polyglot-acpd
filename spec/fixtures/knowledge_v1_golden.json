@@ -1,14 +1,14 @@
 {
-  "description": "Golden wire and domain fixtures for ADR 0016 Unified Knowledge & Session Taxonomy Protocol v1.",
+  "description": "Golden wire and domain fixtures for ADR 0016 Stage 1 Unified Knowledge & Session Taxonomy Protocol v1.",
   "envelopes": [
     {
       "version": 1,
       "id": "kb-req-snap-1",
       "type": "knowledge.snapshot.req",
       "timestamp": "2026-12-27T04:40:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "payload": {
-        "nodeId": "dev_desktop_home",
+        "nodeId": "node_desktop_example0001",
         "includePruned": false,
         "includeArchived": false
       }
@@ -18,19 +18,19 @@
       "id": "kb-res-snap-1",
       "type": "knowledge.snapshot.res",
       "timestamp": "2026-12-27T04:40:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "correlationId": "kb-req-snap-1",
       "payload": {
         "ok": true,
         "snapshot": {
           "schemaVersion": 1,
           "rev": 7,
-          "authorityNodeId": "dev_desktop_home",
+          "authorityNodeId": "node_desktop_example0001",
           "folders": [
             {
-              "id": "fld-sports-tt",
-              "name": "Sports & Table Tennis",
-              "icon": "sports_tennis",
+              "id": "fld-docs-example",
+              "name": "Documentation & Specs",
+              "icon": "book",
               "colorToken": "amber",
               "policy": {
                 "scope": "personalMesh",
@@ -38,7 +38,7 @@
                 "autoFile": true,
                 "radarEligible": true
               },
-              "anchorTags": ["tag-table-tennis", "tag-eatt"],
+              "anchorTags": ["tag-docs", "tag-api"],
               "userPinned": true,
               "sortOrder": 1,
               "createdAtMs": 1798300000000,
@@ -46,8 +46,8 @@
               "archivedAtMs": null
             },
             {
-              "id": "fld-polyglot-dev",
-              "name": "Polyglot Architecture",
+              "id": "fld-workspace-example",
+              "name": "Demo Workspace",
               "icon": "code",
               "colorToken": "cyan",
               "policy": {
@@ -56,7 +56,7 @@
                 "autoFile": true,
                 "radarEligible": false
               },
-              "anchorTags": ["tag-polyglot"],
+              "anchorTags": ["tag-demo-app"],
               "userPinned": true,
               "sortOrder": 2,
               "createdAtMs": 1798300000000,
@@ -66,15 +66,22 @@
           ],
           "tags": [
             {
-              "id": "tag-table-tennis",
-              "canonicalName": "table-tennis",
+              "id": "tag-docs",
+              "canonicalName": "docs",
               "usageCount": 4,
               "lastUsedAtMs": 1798344000000,
               "status": "active"
             },
             {
-              "id": "tag-polyglot",
-              "canonicalName": "polyglot",
+              "id": "tag-api",
+              "canonicalName": "api",
+              "usageCount": 3,
+              "lastUsedAtMs": 1798344200000,
+              "status": "active"
+            },
+            {
+              "id": "tag-demo-app",
+              "canonicalName": "demo-app",
               "usageCount": 12,
               "lastUsedAtMs": 1798344500000,
               "status": "active"
@@ -82,8 +89,8 @@
           ],
           "aliases": [
             {
-              "aliasNormalized": "pingpong",
-              "canonicalTagId": "tag-table-tennis",
+              "aliasNormalized": "documentation",
+              "canonicalTagId": "tag-docs",
               "createdAtMs": 1798340000000,
               "reason": "synonym_compaction"
             }
@@ -91,41 +98,18 @@
           "overlays": [
             {
               "anchor": {
-                "nodeId": "dev_pda_android",
-                "sessionId": "sess_bca13bde1ae0e133",
+                "nodeId": "node_mobile_example0002",
+                "sessionId": "sess_example0001",
                 "entryId": null
               },
-              "folderId": "fld-sports-tt",
-              "topicTags": ["tag-table-tennis"],
-              "digestSummary": "Picked 87.7g Fan A blade (D09C + Rozena) and booked EATT 1v1 trial.",
+              "folderId": "fld-docs-example",
+              "topicTags": ["tag-docs", "tag-api"],
+              "digestSummary": "Reviewed acme/demo-app API schema guidelines and drafted v1 endpoint examples.",
               "userPinned": false,
               "updatedBy": "agent",
               "updatedAtMs": 1798344000000
             }
           ],
-          "cards": [
-            {
-              "id": "card-tt-setup-1",
-              "folderId": "fld-sports-tt",
-              "title": "Butterfly Fan A Racket Setup & Care",
-              "summary": "87.7g Fan A with D09C forehand and Rozena backhand; clean only after sessions with 75810 foam.",
-              "entities": ["Fan A", "87.7g", "D09C", "Rozena", "75810"],
-              "topicTags": ["tag-table-tennis"],
-              "anchors": [
-                {
-                  "nodeId": "dev_pda_android",
-                  "sessionId": "sess_bca13bde1ae0e133",
-                  "entryId": "msg_308"
-                }
-              ],
-              "scope": "personal",
-              "userPinned": false,
-              "createdAtMs": 1798344100000,
-              "updatedAtMs": 1798344100000,
-              "deletedAtMs": null
-            }
-          ],
-          "edges": [],
           "generatedAtMs": 1798344600000
         }
       }
@@ -135,9 +119,9 @@
       "id": "kb-req-patches-1",
       "type": "knowledge.patches.req",
       "timestamp": "2026-12-27T04:41:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "payload": {
-        "nodeId": "dev_desktop_home",
+        "nodeId": "node_desktop_example0001",
         "afterRev": 6,
         "limit": 100
       }
@@ -147,7 +131,7 @@
       "id": "kb-res-patches-1",
       "type": "knowledge.patches.res",
       "timestamp": "2026-12-27T04:41:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "correlationId": "kb-req-patches-1",
       "payload": {
         "ok": true,
@@ -156,23 +140,23 @@
         "patches": [
           {
             "patchId": "patch-7",
-            "clientOpId": "op-pda-9f1a",
+            "clientOpId": "op-mobile-example0007",
             "rev": 7,
             "baseRev": 6,
             "expectedRev": null,
             "actor": "agent",
-            "deviceId": "dev_pda_android",
+            "deviceId": "node_mobile_example0002",
             "ops": [
               {
                 "op": "file_session",
                 "anchor": {
-                  "nodeId": "dev_pda_android",
-                  "sessionId": "sess_bca13bde1ae0e133",
+                  "nodeId": "node_mobile_example0002",
+                  "sessionId": "sess_example0001",
                   "entryId": null
                 },
-                "folderId": "fld-sports-tt",
-                "tags": ["table-tennis"],
-                "digestSummary": "Picked 87.7g Fan A blade (D09C + Rozena) and booked EATT 1v1 trial."
+                "folderId": "fld-docs-example",
+                "tags": ["docs", "api"],
+                "digestSummary": "Reviewed acme/demo-app API schema guidelines and drafted v1 endpoint examples."
               }
             ],
             "reason": "auto_file_on_topic_settle",
@@ -187,22 +171,22 @@
       "id": "kb-req-commit-1",
       "type": "knowledge.patch.commit.req",
       "timestamp": "2026-12-27T04:42:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "payload": {
-        "nodeId": "dev_desktop_home",
+        "nodeId": "node_desktop_example0001",
         "patch": {
           "patchId": "patch-compact-8",
-          "clientOpId": "op-compact-008",
+          "clientOpId": "op-compact-example0008",
           "rev": null,
           "baseRev": 7,
           "expectedRev": 7,
           "actor": "agent",
-          "deviceId": "dev_desktop_home",
+          "deviceId": "node_desktop_example0001",
           "ops": [
             {
               "op": "merge_tag_alias",
-              "aliasNormalized": "tt",
-              "canonicalTagId": "tag-table-tennis",
+              "aliasNormalized": "specs",
+              "canonicalTagId": "tag-docs",
               "reason": "compaction_synonym_fold"
             }
           ],
@@ -217,7 +201,7 @@
       "id": "kb-res-commit-1",
       "type": "knowledge.patch.commit.res",
       "timestamp": "2026-12-27T04:42:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "correlationId": "kb-req-commit-1",
       "payload": {
         "ok": true,
@@ -234,9 +218,9 @@
       "id": "kb-evt-changed-1",
       "type": "knowledge.changed",
       "timestamp": "2026-12-27T04:42:00Z",
-      "nodeId": "dev_desktop_home",
+      "nodeId": "node_desktop_example0001",
       "payload": {
-        "authorityNodeId": "dev_desktop_home",
+        "authorityNodeId": "node_desktop_example0001",
         "rev": 8
       }
     }

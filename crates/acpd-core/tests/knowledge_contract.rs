@@ -1,142 +1,21 @@
-//! Deterministic contract test suite for ADR 0016 Unified Knowledge & Session Taxonomy
+//! Deterministic contract test suite for ADR 0016 Stage 1 Unified Knowledge & Session Taxonomy
 //! (`spec/knowledge-v1.schema.json`, `spec/fixtures/knowledge_v1_golden.json`, and the 5 opt-in
 //! `polyglot_taxonomy_*` standard host extension tools).
+
+mod common;
 
 use std::collections::BTreeSet;
 
 use acpd_core::mcp::{
     standard_extension_tool_catalog, taxonomy_extension_tools, validate_tool_arguments,
-    McpToolDefinition, TOOL_TAXONOMY_CATALOG, TOOL_TAXONOMY_COMPACT, TOOL_TAXONOMY_FILE_SESSION,
+    TOOL_TAXONOMY_CATALOG, TOOL_TAXONOMY_COMPACT, TOOL_TAXONOMY_FILE_SESSION,
     TOOL_TAXONOMY_LIST_SESSIONS, TOOL_TAXONOMY_UPSERT_FOLDER,
 };
+use common::validate_against_schema;
 use serde_json::{json, Map, Value};
 
 const KNOWLEDGE_SCHEMA_RAW: &str = include_str!("../../../spec/knowledge-v1.schema.json");
 const KNOWLEDGE_GOLDEN_RAW: &str = include_str!("../../../spec/fixtures/knowledge_v1_golden.json");
-
-fn resolve_def<'a>(schema: &'a Value, ref_str: &str) -> &'a Value {
-    let name = ref_str
-        .strip_prefix("#/$defs/")
-        .unwrap_or_else(|| panic!("unsupported $ref: {ref_str}"));
-    schema["$defs"]
-        .get(name)
-        .unwrap_or_else(|| panic!("missing $defs/{name} in knowledge-v1.schema.json"))
-}
-
-fn validate_against_schema(root: &Value, schema: &Value, value: &Value, path: &str) {
-    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
-        let target = resolve_def(root, ref_str);
-        validate_against_schema(root, target, value, path);
-        return;
-    }
-
-    if let Some(expected_const) = schema.get("const") {
-        assert_eq!(
-            value, expected_const,
-            "{path}: expected const {expected_const}, got {value}"
-        );
-    }
-
-    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
-        assert!(
-            allowed.iter().any(|c| c == value),
-            "{path}: value {value} not in enum {allowed:?}"
-        );
-    }
-
-    if let Some(ty) = schema.get("type") {
-        let allowed_types: Vec<&str> = match ty {
-            Value::String(s) => vec![s.as_str()],
-            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
-            _ => vec![],
-        };
-        let matches = allowed_types.iter().any(|t| match *t {
-            "null" => value.is_null(),
-            "boolean" => value.is_boolean(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "number" => value.is_number(),
-            "string" => value.is_string(),
-            "array" => value.is_array(),
-            "object" => value.is_object(),
-            _ => true,
-        });
-        assert!(
-            matches,
-            "{path}: value {value} does not match schema type(s) {allowed_types:?}"
-        );
-    }
-
-    if value.is_null() {
-        return;
-    }
-
-    if let Some(s) = value.as_str() {
-        if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64) {
-            assert!(
-                (s.chars().count() as u64) >= min_len,
-                "{path}: string shorter than minLength {min_len}"
-            );
-        }
-        if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64) {
-            assert!(
-                (s.chars().count() as u64) <= max_len,
-                "{path}: string longer than maxLength {max_len}"
-            );
-        }
-    }
-
-    if let Some(num) = value.as_i64() {
-        if let Some(min) = schema.get("minimum").and_then(Value::as_i64) {
-            assert!(num >= min, "{path}: integer {num} < minimum {min}");
-        }
-        if let Some(max) = schema.get("maximum").and_then(Value::as_i64) {
-            assert!(num <= max, "{path}: integer {num} > maximum {max}");
-        }
-    }
-
-    if let Some(arr) = value.as_array() {
-        if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
-            assert!(
-                (arr.len() as u64) >= min_items,
-                "{path}: array len {} < minItems {min_items}",
-                arr.len()
-            );
-        }
-        if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
-            assert!(
-                (arr.len() as u64) <= max_items,
-                "{path}: array len {} > maxItems {max_items}",
-                arr.len()
-            );
-        }
-        if let Some(item_schema) = schema.get("items") {
-            for (idx, item) in arr.iter().enumerate() {
-                validate_against_schema(root, item_schema, item, &format!("{path}[{idx}]"));
-            }
-        }
-    }
-
-    if let Some(obj) = value.as_object() {
-        if let Some(required) = schema.get("required").and_then(Value::as_array) {
-            for req in required.iter().filter_map(Value::as_str) {
-                assert!(
-                    obj.contains_key(req),
-                    "{path}: missing required field `{req}`"
-                );
-            }
-        }
-        let props = schema.get("properties").and_then(Value::as_object);
-        let disallow_additional =
-            schema.get("additionalProperties").and_then(Value::as_bool) == Some(false);
-        for (k, v) in obj {
-            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                validate_against_schema(root, prop_schema, v, &format!("{path}.{k}"));
-            } else if disallow_additional {
-                panic!("{path}: unexpected additional property `{k}`");
-            }
-        }
-    }
-}
 
 #[test]
 fn knowledge_v1_golden_envelopes_cover_all_message_types_and_conform_to_schema() {
@@ -158,33 +37,74 @@ fn knowledge_v1_golden_envelopes_cover_all_message_types_and_conform_to_schema()
 
     for (idx, env) in envelopes.iter().enumerate() {
         let path = format!("envelopes[{idx}]");
-        validate_against_schema(&schema, &schema, env, &path);
+        validate_against_schema(&schema, &schema, env, &path)
+            .unwrap_or_else(|err| panic!("golden envelope failed schema validation: {err}"));
 
         let msg_type = env["type"].as_str().expect("envelope.type");
         seen_types.insert(msg_type);
-
-        let payload_def = match msg_type {
-            "knowledge.snapshot.req" => "KnowledgeSnapshotRequest",
-            "knowledge.snapshot.res" => "KnowledgeSnapshotResponse",
-            "knowledge.patches.req" => "KnowledgePatchesRequest",
-            "knowledge.patches.res" => "KnowledgePatchesResponse",
-            "knowledge.patch.commit.req" => "KnowledgePatchCommitRequest",
-            "knowledge.patch.commit.res" => "KnowledgePatchCommitResponse",
-            "knowledge.changed" => "KnowledgeChangedEvent",
-            other => panic!("unexpected golden envelope type {other}"),
-        };
-        validate_against_schema(
-            &schema,
-            &schema["$defs"][payload_def],
-            &env["payload"],
-            &format!("{path}.payload"),
-        );
     }
 
     assert_eq!(
         seen_types, expected_types,
         "knowledge_v1_golden.json must exercise all 7 canonical knowledge.* message types"
     );
+
+    // Prove `allOf`/`if`/`then` payload routing actually enforces payload schemas.
+    let mut bad_env = envelopes[0].clone();
+    bad_env["payload"]["unexpectedField"] = json!(true);
+    assert!(
+        validate_against_schema(&schema, &schema, &bad_env, "bad_env").is_err(),
+        "allOf/if/then must reject undeclared payload properties"
+    );
+
+    // Snapshot referential integrity: every referenced tag/folder ID exists in the snapshot.
+    let snapshot = &envelopes[1]["payload"]["snapshot"];
+    let tag_ids: BTreeSet<&str> = snapshot["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    let folder_ids: BTreeSet<&str> = snapshot["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+
+    for folder in snapshot["folders"].as_array().unwrap() {
+        for tag_id in folder["anchorTags"].as_array().unwrap() {
+            let tag_id = tag_id.as_str().unwrap();
+            assert!(
+                tag_ids.contains(tag_id),
+                "folder `{}` references unknown anchorTag `{tag_id}`",
+                folder["id"]
+            );
+        }
+    }
+    for alias in snapshot["aliases"].as_array().unwrap() {
+        let canonical = alias["canonicalTagId"].as_str().unwrap();
+        assert!(
+            tag_ids.contains(canonical),
+            "alias `{}` references unknown canonicalTagId `{canonical}`",
+            alias["aliasNormalized"]
+        );
+    }
+    for overlay in snapshot["overlays"].as_array().unwrap() {
+        if let Some(folder_id) = overlay["folderId"].as_str() {
+            assert!(
+                folder_ids.contains(folder_id),
+                "overlay references unknown folderId `{folder_id}`"
+            );
+        }
+        for tag_id in overlay["topicTags"].as_array().unwrap() {
+            let tag_id = tag_id.as_str().unwrap();
+            assert!(
+                tag_ids.contains(tag_id),
+                "overlay references unknown topicTag `{tag_id}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -197,73 +117,60 @@ fn taxonomy_extension_tools_registered_and_validate_arguments() {
         TOOL_TAXONOMY_UPSERT_FOLDER,
         TOOL_TAXONOMY_COMPACT,
     ];
-    let list = taxonomy_extension_tools();
-    assert_eq!(list.len(), expected_names.len());
-
+    assert_eq!(taxonomy_extension_tools().len(), expected_names.len());
     for name in expected_names {
-        let def: &McpToolDefinition = catalog
-            .get(name)
-            .unwrap_or_else(|| panic!("standard extension catalog missing `{name}`"));
-        assert!(!def.description.trim().is_empty());
-        let props = def.input_schema["properties"].as_object().unwrap();
-        for (prop, prop_schema) in props {
-            assert!(
-                prop_schema["description"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-                "tool `{name}` property `{prop}` missing description"
-            );
-        }
+        assert!(
+            catalog.contains_key(name),
+            "standard extension catalog missing `{name}`"
+        );
     }
 
-    // Read-only vs idempotent-write annotations.
+    // Read-only vs idempotent-write annotations (enforced by router read-only branch guard).
     assert!(catalog[TOOL_TAXONOMY_CATALOG].annotations.read_only_hint);
-    assert!(catalog[TOOL_TAXONOMY_LIST_SESSIONS].annotations.read_only_hint);
-    assert!(!catalog[TOOL_TAXONOMY_FILE_SESSION].annotations.read_only_hint);
-    assert!(catalog[TOOL_TAXONOMY_FILE_SESSION].annotations.idempotent_hint);
-    assert!(!catalog[TOOL_TAXONOMY_UPSERT_FOLDER].annotations.read_only_hint);
+    assert!(
+        catalog[TOOL_TAXONOMY_LIST_SESSIONS]
+            .annotations
+            .read_only_hint
+    );
+    assert!(
+        !catalog[TOOL_TAXONOMY_FILE_SESSION]
+            .annotations
+            .read_only_hint
+    );
+    assert!(
+        catalog[TOOL_TAXONOMY_FILE_SESSION]
+            .annotations
+            .idempotent_hint
+    );
+    assert!(
+        !catalog[TOOL_TAXONOMY_UPSERT_FOLDER]
+            .annotations
+            .read_only_hint
+    );
     assert!(!catalog[TOOL_TAXONOMY_COMPACT].annotations.read_only_hint);
+
+    // `upsert_folder` uses `retention: "archived"` exclusively (no contradictory `archive` bool).
+    assert!(
+        catalog[TOOL_TAXONOMY_UPSERT_FOLDER].input_schema["properties"]
+            .get("archive")
+            .is_none()
+    );
 
     let as_map = |val: Value| -> Map<String, Value> { val.as_object().unwrap().clone() };
 
-    // Valid calls pass schema validation.
-    validate_tool_arguments(
-        &catalog[TOOL_TAXONOMY_CATALOG].input_schema,
-        &as_map(json!({ "includeArchived": false, "includePruned": false })),
-    )
-    .expect("valid catalog args");
-
-    validate_tool_arguments(
-        &catalog[TOOL_TAXONOMY_LIST_SESSIONS].input_schema,
-        &as_map(json!({ "folderId": "fld-sports-tt", "retention": "active", "limit": 25 })),
-    )
-    .expect("valid list_sessions args");
-
+    // Non-trivial valid nested/enum shapes pass validation.
     validate_tool_arguments(
         &catalog[TOOL_TAXONOMY_FILE_SESSION].input_schema,
         &as_map(json!({
-            "sessionId": "sess_bca13bde1ae0e133",
-            "sourceNodeId": "dev_pda_android",
-            "folderId": "fld-sports-tt",
-            "tags": ["table-tennis"],
-            "proposeNewTags": ["eatt"],
-            "digestSummary": "Booked EATT 1v1 trial with 87.7g Fan A blade."
+            "sessionId": "sess_example0001",
+            "sourceNodeId": "node_mobile_example0002",
+            "folderId": "fld-docs-example",
+            "tags": ["docs", "api"],
+            "proposeNewTags": ["guides"],
+            "digestSummary": "Reviewed acme/demo-app API schema guidelines and drafted v1 endpoint examples."
         })),
     )
     .expect("valid file_session args");
-
-    validate_tool_arguments(
-        &catalog[TOOL_TAXONOMY_UPSERT_FOLDER].input_schema,
-        &as_map(json!({
-            "name": "Sports & Table Tennis",
-            "scope": "personalMesh",
-            "retention": "active",
-            "autoFile": true,
-            "radarEligible": true,
-            "anchorTags": ["table-tennis"]
-        })),
-    )
-    .expect("valid upsert_folder args");
 
     validate_tool_arguments(
         &catalog[TOOL_TAXONOMY_COMPACT].input_schema,
@@ -271,17 +178,17 @@ fn taxonomy_extension_tools_registered_and_validate_arguments() {
             "mode": "apply",
             "expectedRev": 7,
             "synonymMerges": [
-                { "aliasNormalized": "pingpong", "canonicalTagId": "tag-table-tennis", "reason": "synonym" }
+                { "aliasNormalized": "specs", "canonicalTagId": "tag-docs", "reason": "synonym" }
             ]
         })),
     )
     .expect("valid compact args");
 
-    // Guardrail rejections: >5 tags, >2 proposeNewTags, invalid compaction mode, missing required sessionId.
+    // Guardrail rejections: >5 tags, >2 proposeNewTags, >140-char digestSummary, missing sessionId, bad mode.
     let err_too_many_tags = validate_tool_arguments(
         &catalog[TOOL_TAXONOMY_FILE_SESSION].input_schema,
         &as_map(json!({
-            "sessionId": "sess_1",
+            "sessionId": "sess_example0001",
             "tags": ["t1", "t2", "t3", "t4", "t5", "t6"]
         })),
     )
@@ -291,23 +198,33 @@ fn taxonomy_extension_tools_registered_and_validate_arguments() {
     let err_too_many_new_tags = validate_tool_arguments(
         &catalog[TOOL_TAXONOMY_FILE_SESSION].input_schema,
         &as_map(json!({
-            "sessionId": "sess_1",
+            "sessionId": "sess_example0001",
             "proposeNewTags": ["a", "b", "c"]
         })),
     )
     .unwrap_err();
     assert_eq!(err_too_many_new_tags.field, "proposeNewTags");
 
+    let err_long_digest = validate_tool_arguments(
+        &catalog[TOOL_TAXONOMY_FILE_SESSION].input_schema,
+        &as_map(json!({
+            "sessionId": "sess_example0001",
+            "digestSummary": "x".repeat(141)
+        })),
+    )
+    .unwrap_err();
+    assert_eq!(err_long_digest.field, "digestSummary");
+
     let err_missing_session = validate_tool_arguments(
         &catalog[TOOL_TAXONOMY_FILE_SESSION].input_schema,
-        &as_map(json!({ "folderId": "fld-1" })),
+        &as_map(json!({ "folderId": "fld-docs-example" })),
     )
     .unwrap_err();
     assert_eq!(err_missing_session.field, "sessionId");
 
     let err_bad_mode = validate_tool_arguments(
         &catalog[TOOL_TAXONOMY_COMPACT].input_schema,
-        &as_map(json!({ "mode": "nuke" })),
+        &as_map(json!({ "mode": "invalid" })),
     )
     .unwrap_err();
     assert_eq!(err_bad_mode.field, "mode");

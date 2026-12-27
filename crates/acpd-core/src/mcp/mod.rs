@@ -15,12 +15,10 @@ pub mod types;
 
 pub use delegate::{BoxMcpFuture, HostExtensionBridge, McpCoreDelegate, NoopHostExtensionBridge};
 pub use extensions::{
-    cot_visibility_extension_tool, standard_extension_tool_catalog,
-    taxonomy_catalog_extension_tool, taxonomy_compact_extension_tool, taxonomy_extension_tools,
-    taxonomy_file_session_extension_tool, taxonomy_list_sessions_extension_tool,
-    taxonomy_upsert_folder_extension_tool, ui_mode_extension_tool, TOOL_SET_COT_VISIBILITY,
-    TOOL_SET_UI_MODE, TOOL_TAXONOMY_CATALOG, TOOL_TAXONOMY_COMPACT, TOOL_TAXONOMY_FILE_SESSION,
-    TOOL_TAXONOMY_LIST_SESSIONS, TOOL_TAXONOMY_UPSERT_FOLDER,
+    cot_visibility_extension_tool, standard_extension_tool_catalog, taxonomy_extension_tools,
+    ui_mode_extension_tool, TOOL_SET_COT_VISIBILITY, TOOL_SET_UI_MODE, TOOL_TAXONOMY_CATALOG,
+    TOOL_TAXONOMY_COMPACT, TOOL_TAXONOMY_FILE_SESSION, TOOL_TAXONOMY_LIST_SESSIONS,
+    TOOL_TAXONOMY_UPSERT_FOLDER,
 };
 pub use registry::{
     build_core_tool_definitions, build_initialize_instructions, build_protocol_spec,

@@ -1,11 +1,13 @@
-//! Opt-in standard host extension tool schema definitions (`ADR 0005`).
+//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`).
 //!
-//! These tools control host-local UI presentation rather than headless session orchestration, so
-//! they are intentionally excluded from the core `polyglot_app` toolset and mounted explicitly by
-//! UI hosts (Desktop, Mobile PDA, Web) through [`crate::mcp::HostExtensionBridge`].
+//! These tools cover host-local UI presentation (`polyglot_set_cot_visibility`,
+//! `polyglot_set_ui_mode`) and Primary Knowledge Authority taxonomy curation
+//! (`polyglot_taxonomy_*`) rather than headless session orchestration, so they are intentionally
+//! excluded from the core `polyglot_app` toolset and mounted explicitly by hosts (Desktop, Mobile
+//! PDA, Web) through [`crate::mcp::HostExtensionBridge`].
 //!
 //! - **Upstream callers:** Desktop/Mobile hosts, `acpd-ffi` (`acpd_mcp_protocol_spec_json`), and
-//!   protocol contract tests.
+//!   protocol contract tests (`tests/mcp_contract.rs`, `tests/knowledge_contract.rs`).
 //! - **Downstream callees:** `crate::mcp::types`.
 
 use std::collections::BTreeMap;
@@ -109,7 +111,7 @@ pub fn ui_mode_extension_tool() -> McpToolDefinition {
 ///
 /// Returns the compact active folder catalog, folder policies, low-cardinality canonical tags,
 /// and alias map so agents pick existing taxonomy terms before proposing new ones.
-pub fn taxonomy_catalog_extension_tool() -> McpToolDefinition {
+fn taxonomy_catalog_extension_tool() -> McpToolDefinition {
     McpToolDefinition {
         name: TOOL_TAXONOMY_CATALOG.to_string(),
         description: "Inspect the current tenant's active logical topic folders (with scope, retention, autoFile, radarEligible policies and anchor tags), canonical low-cardinality tags (usage count, lastUsedAtMs, status), tag aliases, and current revision. Returns a compact token-bounded catalog (< 500 tokens typical) so agents reuse existing folders and canonical tags before proposing new ones.".to_string(),
@@ -135,7 +137,7 @@ pub fn taxonomy_catalog_extension_tool() -> McpToolDefinition {
 }
 
 /// Standard host extension schema for `polyglot_taxonomy_list_sessions` (`ADR 0016`).
-pub fn taxonomy_list_sessions_extension_tool() -> McpToolDefinition {
+fn taxonomy_list_sessions_extension_tool() -> McpToolDefinition {
     McpToolDefinition {
         name: TOOL_TAXONOMY_LIST_SESSIONS.to_string(),
         description: "List cross-node session taxonomy overlays filtered by logical topic folder, canonical tag (aliases are transparently folded), folder retention state, or recent time window. Returns each session's SourceAnchor (nodeId, sessionId), folderId, topicTags, 1-line digestSummary, and userPinned flag.".to_string(),
@@ -177,7 +179,7 @@ pub fn taxonomy_list_sessions_extension_tool() -> McpToolDefinition {
 }
 
 /// Standard host extension schema for `polyglot_taxonomy_file_session` (`ADR 0016`).
-pub fn taxonomy_file_session_extension_tool() -> McpToolDefinition {
+fn taxonomy_file_session_extension_tool() -> McpToolDefinition {
     McpToolDefinition {
         name: TOOL_TAXONOMY_FILE_SESSION.to_string(),
         description: "File a session into a logical topic folder, attach canonical low-cardinality tags (max 5 tags per session; aliases fold transparently), and update its 1-line digest summary (<= 140 chars). Respects human authority: when userPinned=true, automated agent calls cannot overwrite folderId or unpin the session.".to_string(),
@@ -236,7 +238,7 @@ pub fn taxonomy_file_session_extension_tool() -> McpToolDefinition {
 }
 
 /// Standard host extension schema for `polyglot_taxonomy_upsert_folder` (`ADR 0016`).
-pub fn taxonomy_upsert_folder_extension_tool() -> McpToolDefinition {
+fn taxonomy_upsert_folder_extension_tool() -> McpToolDefinition {
     McpToolDefinition {
         name: TOOL_TAXONOMY_UPSERT_FOLDER.to_string(),
         description: "Create, update, or archive a logical topic folder with explicit isolation/retention policy and anchor tags. Enforces the active folder soft cap (24 active folders) to preserve visual glanceability across Desktop and Mobile.".to_string(),
@@ -271,7 +273,7 @@ pub fn taxonomy_upsert_folder_extension_tool() -> McpToolDefinition {
                 "retention": {
                     "type": "string",
                     "enum": ["active", "parked", "archived"],
-                    "description": "Folder lifecycle state: \"active\" (top-level), \"parked\" (collapsed), or \"archived\" (hidden from default views)."
+                    "description": "Folder lifecycle state: \"active\" (top-level), \"parked\" (collapsed), or \"archived\" (soft-archived without deleting underlying sessions)."
                 },
                 "autoFile": {
                     "type": "boolean",
@@ -289,10 +291,6 @@ pub fn taxonomy_upsert_folder_extension_tool() -> McpToolDefinition {
                     },
                     "description": "Canonical tag names or IDs associated with this folder for automatic filing and Inbox promotion."
                 },
-                "archive": {
-                    "type": "boolean",
-                    "description": "When true, soft-archives the folder without deleting any underlying sessions."
-                },
                 "nodeId": {
                     "type": "string",
                     "description": "Optional target Primary Knowledge Authority node ID. Omit to apply locally."
@@ -303,7 +301,7 @@ pub fn taxonomy_upsert_folder_extension_tool() -> McpToolDefinition {
 }
 
 /// Standard host extension schema for `polyglot_taxonomy_compact` (`ADR 0016`).
-pub fn taxonomy_compact_extension_tool() -> McpToolDefinition {
+fn taxonomy_compact_extension_tool() -> McpToolDefinition {
     McpToolDefinition {
         name: TOOL_TAXONOMY_COMPACT.to_string(),
         description: "Run deterministic taxonomy compaction (synonym folding into TagAlias, 30-day cold single-use orphan tag pruning, and Inbox tag-cluster folder promotion), preview compaction proposals in dryRun evaluation mode, or undo a previously applied compaction patch by patchId.".to_string(),
