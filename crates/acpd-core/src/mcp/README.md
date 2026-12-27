@@ -7,7 +7,7 @@ This top-level domain is the **Single Source of Truth (SoT)** for the standard `
 ### Allowed in `mcp/`
 
 - Canonical `polyglot_app` core tool schema registry (`registry.rs`) and `initialize.instructions` guide enforcing Async-First dispatch and session-creation permission symmetry.
-- Opt-in standard host extension schema factories (`extensions.rs`) for UI presentation (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`) and ADR 0016 taxonomy curation (`polyglot_taxonomy_*`) that remain decoupled from headless core orchestration.
+- Opt-in standard host extension schema factories (`extensions.rs`) for UI presentation (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`), ADR 0016 Stage 1 taxonomy curation (`polyglot_taxonomy_*`), and ADR 0016 Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation (`polyglot_kb_*`) that remain decoupled from headless core orchestration.
 - Typed MCP JSON-RPC 2.0 request/response envelopes, error codes, tool definitions, call context, normalized core invocation metadata, and deterministic JSON Schema argument validation (`types.rs`).
 - Clean async delegate & pluggable capability bridge traits (`delegate.rs`: `McpCoreDelegate`, `HostExtensionBridge`, `NoopHostExtensionBridge`).
 - Transport-agnostic MCP JSON-RPC 2.0 router (`router.rs`: `PolyglotMcpServer`).
@@ -24,7 +24,7 @@ This top-level domain is the **Single Source of Truth (SoT)** for the standard `
 - `mod.rs` — Top-level module documentation and curated re-exports.
 - `types.rs` — JSON-RPC 2.0 wire types, MCP protocol structs, call context, routing metadata, content blocks, and deterministic `inputSchema` argument validator.
 - `registry.rs` — Authoritative `polyglot_app` core tool registry (18 cross-platform tools), shared session-creation parameter builder, `initialize.instructions` builder, legacy tool alias resolution, `resolve_session_bypass_permissions` / `resolve_implicit_bypass_permissions`, and `McpToolRegistry` collision guard.
-- `extensions.rs` — Opt-in first-party host extension tool schema factories (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`, and ADR 0016 `polyglot_taxonomy_*`).
+- `extensions.rs` — Opt-in first-party host extension tool schema factories (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`, ADR 0016 Stage 1 `polyglot_taxonomy_*`, and ADR 0016 Stage 2 `polyglot_kb_*`).
 - `delegate.rs` — `McpCoreDelegate`, `HostExtensionBridge`, and `NoopHostExtensionBridge` boundaries.
 - `router.rs` — Transport-agnostic `PolyglotMcpServer` implementing `initialize`, `ping`, `tools/list`, `tools/call`, protocol guardrails, and core/extension dispatch.
 

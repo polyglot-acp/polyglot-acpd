@@ -1,8 +1,9 @@
 //! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`).
 //!
 //! These tools cover host-local UI presentation (`polyglot_set_cot_visibility`,
-//! `polyglot_set_ui_mode`) and Primary Knowledge Authority taxonomy curation
-//! (`polyglot_taxonomy_*`) rather than headless session orchestration, so they are intentionally
+//! `polyglot_set_ui_mode`), Primary Knowledge Authority Stage 1 taxonomy curation
+//! (`polyglot_taxonomy_*`), and Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation
+//! (`polyglot_kb_*`) rather than headless session orchestration, so they are intentionally
 //! excluded from the core `polyglot_app` toolset and mounted explicitly by hosts (Desktop, Mobile
 //! PDA, Web) through [`crate::mcp::HostExtensionBridge`].
 //!
@@ -36,6 +37,35 @@ pub const TOOL_TAXONOMY_UPSERT_FOLDER: &str = "polyglot_taxonomy_upsert_folder";
 
 /// Canonical tool name for running dry-run evaluation, applying, or undoing taxonomy compaction (`ADR 0016`).
 pub const TOOL_TAXONOMY_COMPACT: &str = "polyglot_taxonomy_compact";
+
+/// Canonical tool name for capturing or updating an atomic `KnowledgeCard` or Auto-MOC (`ADR 0016` Stage 2).
+pub const TOOL_KB_CRYSTALLIZE: &str = "polyglot_kb_crystallize";
+
+/// Canonical tool name for bounded local FTS5 + tag search across Knowledge Cards (`ADR 0016` Stage 2).
+pub const TOOL_KB_SEARCH: &str = "polyglot_kb_search";
+
+/// Canonical tool name for reading a single Knowledge Card with optional edges and anchors (`ADR 0016` Stage 2).
+pub const TOOL_KB_READ: &str = "polyglot_kb_read";
+
+/// Canonical tool name for creating or soft-deleting reversible typed Knowledge Graph edges (`ADR 0016` Stage 2).
+pub const TOOL_KB_LINK_EDGE: &str = "polyglot_kb_link_edge";
+
+/// Canonical tool name for O(1) two-stage KB consolidation / Auto-MOC synthesis and undo (`ADR 0016` Stage 2).
+pub const TOOL_KB_CONSOLIDATE: &str = "polyglot_kb_consolidate";
+
+// ADR 0016 Stage 2 protocol schema bounds (mirrored in `spec/knowledge-v1.schema.json`).
+const KB_MAX_IDENTIFIER_LEN: usize = 128;
+const KB_MAX_TITLE_LEN: usize = 160;
+const KB_MAX_SUMMARY_LEN: usize = 4000;
+const KB_MAX_ENTITY_LEN: usize = 160;
+const KB_MAX_ENTITIES: usize = 32;
+const KB_MAX_TAG_LEN: usize = 64;
+const KB_MAX_TAGS_PER_CARD: usize = 5;
+const KB_MAX_ANCHORS_PER_CARD: usize = 24;
+const KB_MAX_SEARCH_QUERY_LEN: usize = 512;
+const KB_MAX_SEARCH_LIMIT: usize = 50;
+const KB_MAX_REASON_LEN: usize = 280;
+const KB_MAX_CONSOLIDATE_CANDIDATES: usize = 25;
 
 /// Standard host extension schema for `polyglot_set_cot_visibility` (`ADR 0005`).
 ///
@@ -358,7 +388,351 @@ fn taxonomy_compact_extension_tool() -> McpToolDefinition {
     }
 }
 
-/// Returns the 5 ADR 0016 taxonomy host extension tool definitions in deterministic order.
+/// Standard host extension schema for `polyglot_kb_crystallize` (`ADR 0016` Stage 2).
+///
+/// Origin: ADR 0016 Stage 2 symmetric Human + Agent capture (`polyglot_kb_*`).
+/// Purpose / invariant: Captures or updates a grounded `KnowledgeCard` (`atomic` or `moc`) with
+/// verbatim technical `entities[]`, capped canonical `topicTags[]` (`<= 5`), and explicit
+/// `SourceAnchor` coordinates (`nodeId`, `sessionId`, optional `entryId`) while rejecting
+/// undeclared fields.
+fn kb_crystallize_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_KB_CRYSTALLIZE.to_string(),
+        description: "Capture or update an atomic KnowledgeCard (verified conclusion, decision, or root cause) or synthesized Auto-MOC card in the Primary Knowledge Authority. Preserves verbatim technical entities[] for FTS5 grounding, caps topicTags[] at 5 canonical tags (aliases fold transparently), attaches exact SourceAnchor back-links (nodeId, sessionId, optional entryId), and respects userPinned protection.".to_string(),
+        annotations: McpToolAnnotations::idempotent_write(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["title", "summary"],
+            "additionalProperties": false,
+            "properties": {
+                "cardId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional existing KnowledgeCard ID to update in place. Omit to crystallize a new card."
+                },
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_TITLE_LEN,
+                    "description": "Concise, glanceable card headline summarizing the distilled takeaway (1..=160 characters)."
+                },
+                "summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_SUMMARY_LEN,
+                    "description": "Distilled card body preserving exact technical reasoning (1..=4000 characters). For cardKind=\"moc\", every bullet must cite at least one valid [#card_id]."
+                },
+                "entities": {
+                    "type": "array",
+                    "maxItems": KB_MAX_ENTITIES,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": KB_MAX_ENTITY_LEN
+                    },
+                    "description": "Optional verbatim technical tokens (symbol names, error codes, CLI flags, API routes, file paths) indexed by FTS5 to prevent summary decay (max 32 items)."
+                },
+                "topicTags": {
+                    "type": "array",
+                    "maxItems": KB_MAX_TAGS_PER_CARD,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": KB_MAX_TAG_LEN
+                    },
+                    "description": "Optional canonical low-cardinality tag names or aliases (aliases fold transparently; hard cap of 5 tags per card)."
+                },
+                "folderId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional logical topic folder ID (Space). Omit to leave the card in Inbox or preserve its current folder on update."
+                },
+                "anchors": {
+                    "type": "array",
+                    "maxItems": KB_MAX_ANCHORS_PER_CARD,
+                    "items": {
+                        "type": "object",
+                        "required": ["nodeId", "sessionId"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "nodeId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": KB_MAX_IDENTIFIER_LEN,
+                                "description": "Polyglot node ID hosting the originating session."
+                            },
+                            "sessionId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": KB_MAX_IDENTIFIER_LEN,
+                                "description": "Originating session ID providing provenance evidence."
+                            },
+                            "entryId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": KB_MAX_IDENTIFIER_LEN,
+                                "description": "Optional specific transcript entry ID for one-tap jump portal precision."
+                            }
+                        }
+                    },
+                    "description": "SourceAnchor coordinates (up to 24) linking this card back to immutable originating session evidence. Must contain at least 1 anchor when cardKind is \"atomic\" (or omitted); may be omitted or empty for cardKind=\"moc\" grounded via [#card_id] citations."
+                },
+                "scope": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional environment or context scope identifier (e.g. \"acme-demo-v1\", \"android-pda\") used to prevent false cross-context supersedence."
+                },
+                "userPinned": {
+                    "type": "boolean",
+                    "description": "Optional lock flag protecting the card from automated agent/librarian edits or consolidation rewrites."
+                },
+                "cardKind": {
+                    "type": "string",
+                    "enum": ["atomic", "moc"],
+                    "description": "Optional card classification: \"atomic\" (default, single distilled insight) or \"moc\" (Map of Content hub citing member cards)."
+                },
+                "nodeId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional target Primary Knowledge Authority node ID (from polyglot_list_nodes). Omit to apply via the local knowledge authority."
+                }
+            }
+        }),
+    }
+}
+
+/// Standard host extension schema for `polyglot_kb_search` (`ADR 0016` Stage 2).
+///
+/// Origin: ADR 0016 Stage 2 bounded local FTS5 + tag retrieval.
+/// Purpose / invariant: Enforces bounded result limits (`1..=50`) and tag filter cardinality (`<= 5`)
+/// so retrieval remains sub-5 ms and O(1)-token-bounded regardless of KB size.
+fn kb_search_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_KB_SEARCH.to_string(),
+        description: "Run bounded local FTS5 full-text and canonical tag search across KnowledgeCards (atomic cards and Auto-MOCs). Matches titles, summaries, and verbatim technical entities[] without scanning full transcripts.".to_string(),
+        annotations: McpToolAnnotations::read_only(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_SEARCH_QUERY_LEN,
+                    "description": "Optional FTS5 search query matched against card titles, summaries, and verbatim technical entities[] (1..=512 characters)."
+                },
+                "folderId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional logical topic folder ID filter. Use \"__inbox__\" to restrict search to unfiled cards."
+                },
+                "tags": {
+                    "type": "array",
+                    "maxItems": KB_MAX_TAGS_PER_CARD,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": KB_MAX_TAG_LEN
+                    },
+                    "description": "Optional canonical tag names or aliases to filter by (aliases fold transparently; max 5 tags)."
+                },
+                "cardKind": {
+                    "type": "string",
+                    "enum": ["atomic", "moc"],
+                    "description": "Optional card kind filter (\"atomic\" or \"moc\")."
+                },
+                "includeArchived": {
+                    "type": "boolean",
+                    "description": "When true, include cards inside archived folders or soft-deleted tombstones. Defaults to false."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": KB_MAX_SEARCH_LIMIT,
+                    "description": "Maximum number of matching cards to return (1..=50, default 10)."
+                },
+                "nodeId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional target Primary Knowledge Authority node ID (from polyglot_list_nodes). Omit to query locally."
+                }
+            }
+        }),
+    }
+}
+
+/// Standard host extension schema for `polyglot_kb_read` (`ADR 0016` Stage 2).
+///
+/// Origin: ADR 0016 Stage 2 pull-on-demand card inspection.
+/// Purpose / invariant: Fetches a single KnowledgeCard by `cardId` with optional graph edges and
+/// `SourceAnchor` provenance coordinates without mutating state.
+fn kb_read_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_KB_READ.to_string(),
+        description: "Read a specific KnowledgeCard (atomic card or Auto-MOC) by cardId, optionally including its active typed graph edges and SourceAnchor coordinates for transcript jump portals.".to_string(),
+        annotations: McpToolAnnotations::read_only(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["cardId"],
+            "additionalProperties": false,
+            "properties": {
+                "cardId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Unique identifier of the KnowledgeCard to inspect."
+                },
+                "includeEdges": {
+                    "type": "boolean",
+                    "description": "When true (default), include active typed KnowledgeEdges connected to this card."
+                },
+                "includeAnchors": {
+                    "type": "boolean",
+                    "description": "When true (default), include full SourceAnchor coordinates (nodeId, sessionId, entryId) attached to this card."
+                },
+                "nodeId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional target Primary Knowledge Authority node ID (from polyglot_list_nodes). Omit to query locally."
+                }
+            }
+        }),
+    }
+}
+
+/// Standard host extension schema for `polyglot_kb_link_edge` (`ADR 0016` Stage 2).
+///
+/// Origin: ADR 0016 Stage 2 reversible typed Knowledge Graph edges (`Anti-False-Supersede`).
+/// Purpose / invariant: Creates or soft-deletes typed directional edges (`belongs_to_moc`,
+/// `related_to`, `supersedes`, `contradicts`) with optional `scope` isolation so superseded cards
+/// are never overwritten or deleted.
+fn kb_link_edge_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_KB_LINK_EDGE.to_string(),
+        description: "Create or reversibly soft-delete a typed directional KnowledgeEdge between two KnowledgeCards (\"belongs_to_moc\", \"related_to\", \"supersedes\", or \"contradicts\"). Never deletes or overwrites target cards; supports scope isolation to prevent false cross-environment supersedence.".to_string(),
+        annotations: McpToolAnnotations::idempotent_write(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["fromCardId", "toCardId", "edgeType"],
+            "additionalProperties": false,
+            "properties": {
+                "fromCardId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Source KnowledgeCard ID for the directed edge."
+                },
+                "toCardId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Target KnowledgeCard ID (or Auto-MOC card ID when edgeType=\"belongs_to_moc\")."
+                },
+                "edgeType": {
+                    "type": "string",
+                    "enum": ["belongs_to_moc", "related_to", "supersedes", "contradicts"],
+                    "description": "Canonical typed relationship kind between fromCardId and toCardId."
+                },
+                "scope": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional environment/context scope binding required to prevent cross-environment false supersedes edges."
+                },
+                "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_REASON_LEN,
+                    "description": "Optional concise rationale recorded in the reversible curation patch log (1..=280 characters)."
+                },
+                "remove": {
+                    "type": "boolean",
+                    "description": "When true, soft-deletes (tombstones) the matching edge reversibly instead of creating or restoring it. Defaults to false."
+                },
+                "nodeId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional target Primary Knowledge Authority node ID (from polyglot_list_nodes). Omit to apply locally."
+                }
+            }
+        }),
+    }
+}
+
+/// Standard host extension schema for `polyglot_kb_consolidate` (`ADR 0016` Stage 2).
+///
+/// Origin: ADR 0016 Stage 2 O(1) constant-token two-stage consolidation and Auto-MOC synthesis.
+/// Purpose / invariant: Bounds candidate retrieval (`1..=25`), supports dry-run evaluation,
+/// optimistic `expectedRev` CAS on apply, and full patch-log rollback via `patchId` on undo.
+fn kb_consolidate_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_KB_CONSOLIDATE.to_string(),
+        description: "Run O(1) two-stage Knowledge Base consolidation and grounded Auto-MOC synthesis (\"dry_run\" previews bounded Top-K proposals without mutating state; \"apply\" commits a GroundingValidator-checked reversible patch guarded by expectedRev CAS; \"undo\" reverts a prior patch by patchId).".to_string(),
+        annotations: McpToolAnnotations::idempotent_write(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["mode"],
+            "additionalProperties": false,
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["dry_run", "apply", "undo"],
+                    "description": "Consolidation action: \"dry_run\" evaluates proposals without mutating state; \"apply\" commits a reversible grounded patch; \"undo\" reverts a prior patchId."
+                },
+                "folderId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional logical topic folder ID restricting Stage A candidate retrieval."
+                },
+                "candidateCardIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": KB_MAX_CONSOLIDATE_CANDIDATES,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": KB_MAX_IDENTIFIER_LEN
+                    },
+                    "description": "Optional explicit bounded list of candidate KnowledgeCard IDs (1..=25) supplied to Stage B synthesis."
+                },
+                "expectedRev": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optimistic CAS revision guard for mode=\"apply\"; fails cleanly with conflictCode=\"compaction_stale\" if authority rev advanced."
+                },
+                "patchId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Target curation patchId to revert when mode=\"undo\"."
+                },
+                "maxCandidates": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": KB_MAX_CONSOLIDATE_CANDIDATES,
+                    "description": "Upper bound on Stage A local retrieval candidates (1..=25, default 8) to preserve O(1) constant-token consolidation."
+                },
+                "nodeId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": KB_MAX_IDENTIFIER_LEN,
+                    "description": "Optional target Primary Knowledge Authority node ID (from polyglot_list_nodes). Omit to execute locally."
+                }
+            }
+        }),
+    }
+}
+
+/// Returns the 5 ADR 0016 Stage 1 taxonomy host extension tool definitions in deterministic order.
 pub fn taxonomy_extension_tools() -> Vec<McpToolDefinition> {
     vec![
         taxonomy_catalog_extension_tool(),
@@ -366,6 +740,17 @@ pub fn taxonomy_extension_tools() -> Vec<McpToolDefinition> {
         taxonomy_file_session_extension_tool(),
         taxonomy_upsert_folder_extension_tool(),
         taxonomy_compact_extension_tool(),
+    ]
+}
+
+/// Returns the 5 ADR 0016 Stage 2 Knowledge Base host extension tool definitions in deterministic order.
+pub fn kb_extension_tools() -> Vec<McpToolDefinition> {
+    vec![
+        kb_crystallize_extension_tool(),
+        kb_search_extension_tool(),
+        kb_read_extension_tool(),
+        kb_link_edge_extension_tool(),
+        kb_consolidate_extension_tool(),
     ]
 }
 
@@ -377,6 +762,9 @@ pub fn standard_extension_tool_catalog() -> BTreeMap<String, McpToolDefinition> 
     let ui_mode = ui_mode_extension_tool();
     map.insert(ui_mode.name.clone(), ui_mode);
     for tool in taxonomy_extension_tools() {
+        map.insert(tool.name.clone(), tool);
+    }
+    for tool in kb_extension_tools() {
         map.insert(tool.name.clone(), tool);
     }
     map

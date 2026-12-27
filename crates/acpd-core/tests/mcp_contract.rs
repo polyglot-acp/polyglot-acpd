@@ -1001,28 +1001,38 @@ async fn headless_default_server_does_not_leak_client_ui_extension_tools() {
         .unwrap()
         .clone();
     assert_eq!(tools.len(), CORE_TOOL_NAMES.len());
-    assert!(!tools.iter().any(|t| t["name"] == TOOL_SET_COT_VISIBILITY));
-    assert!(!tools.iter().any(|t| t["name"] == TOOL_SET_UI_MODE));
+    for ext_name in standard_extension_tool_catalog().keys() {
+        assert!(
+            !tools.iter().any(|t| t["name"] == ext_name.as_str()),
+            "headless server must not leak opt-in standard extension `{ext_name}`"
+        );
+    }
 
-    // Calling unmounted UI extension on headless server returns -32602 Unknown tool.
-    let call_ui = unwrap_response(
-        server
-            .handle_json_str(
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": TOOL_SET_COT_VISIBILITY,
-                        "arguments": { "visible": false }
-                    }
-                })
-                .to_string(),
-                &ctx,
-            )
-            .await,
-    );
-    assert_eq!(call_ui.error.unwrap().code, JSONRPC_INVALID_PARAMS);
+    // Calling ANY unmounted standard extension (UI, taxonomy, or KB) on headless server returns -32602 Unknown tool.
+    for (idx, ext_name) in standard_extension_tool_catalog().keys().enumerate() {
+        let call_ext = unwrap_response(
+            server
+                .handle_json_str(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": idx + 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": ext_name,
+                            "arguments": {}
+                        }
+                    })
+                    .to_string(),
+                    &ctx,
+                )
+                .await,
+        );
+        assert_eq!(
+            call_ext.error.unwrap().code,
+            JSONRPC_INVALID_PARAMS,
+            "unmounted standard extension `{ext_name}` must fail with -32602 on headless server"
+        );
+    }
 }
 
 #[tokio::test]

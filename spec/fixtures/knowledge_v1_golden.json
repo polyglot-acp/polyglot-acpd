@@ -1,5 +1,5 @@
 {
-  "description": "Golden wire and domain fixtures for ADR 0016 Stage 1 Unified Knowledge & Session Taxonomy Protocol v1.",
+  "description": "Golden wire and domain fixtures for ADR 0016 Stage 1 + Stage 2 Unified Knowledge, Session Taxonomy, and Wave 4B Knowledge Base Protocol v1.",
   "envelopes": [
     {
       "version": 1,
@@ -108,6 +108,163 @@
               "userPinned": false,
               "updatedBy": "agent",
               "updatedAtMs": 1798344000000
+            }
+          ],
+          "cards": [
+            {
+              "id": "card_example_0001",
+              "kind": "atomic",
+              "folderId": "fld-docs-example",
+              "title": "Require Idempotency-Key header on acme/demo-app write APIs",
+              "summary": "All mutating acme/demo-app endpoints must require an Idempotency-Key header so client retries after HTTP 503 timeouts never create duplicate records.",
+              "entities": [
+                "Idempotency-Key",
+                "HTTP 503",
+                "acme/demo-app",
+                "POST /v1/orders"
+              ],
+              "topicTags": ["tag-docs", "tag-api"],
+              "anchors": [
+                {
+                  "nodeId": "node_mobile_example0002",
+                  "sessionId": "sess_example0001",
+                  "entryId": "entry_example_0012"
+                }
+              ],
+              "scope": "acme-demo-v1",
+              "userPinned": true,
+              "embeddingModel": "local-minilm-l6-v2",
+              "createdAtMs": 1798344100000,
+              "updatedAtMs": 1798344200000,
+              "deletedAtMs": null
+            },
+            {
+              "id": "card_example_0002",
+              "kind": "atomic",
+              "folderId": "fld-docs-example",
+              "title": "Use opaque cursor pagination on acme/demo-app list endpoints",
+              "summary": "SQL offset pagination drifts under concurrent writes; list endpoints should return opaque base64 cursor tokens capped at limit <= 100.",
+              "entities": [
+                "cursor",
+                "limit <= 100",
+                "GET /v1/orders"
+              ],
+              "topicTags": ["tag-api"],
+              "anchors": [
+                {
+                  "nodeId": "node_desktop_example0001",
+                  "sessionId": "sess_example0002",
+                  "entryId": "entry_example_0008"
+                }
+              ],
+              "scope": "acme-demo-v1",
+              "userPinned": false,
+              "embeddingModel": "local-minilm-l6-v2",
+              "createdAtMs": 1798344250000,
+              "updatedAtMs": 1798344300000,
+              "deletedAtMs": null
+            },
+            {
+              "id": "card_example_0003",
+              "kind": "atomic",
+              "folderId": "fld-docs-example",
+              "title": "Legacy body-level requestId dedupe draft for acme/demo-app",
+              "summary": "Earlier API draft proposed body-level requestId fields before standardizing on the HTTP Idempotency-Key header.",
+              "entities": [
+                "requestId",
+                "acme/demo-app"
+              ],
+              "topicTags": ["tag-api"],
+              "anchors": [
+                {
+                  "nodeId": "node_desktop_example0001",
+                  "sessionId": "sess_example0001",
+                  "entryId": "entry_example_0003"
+                }
+              ],
+              "scope": "acme-demo-v1",
+              "userPinned": false,
+              "embeddingModel": null,
+              "createdAtMs": 1798340500000,
+              "updatedAtMs": 1798340500000,
+              "deletedAtMs": null
+            },
+            {
+              "id": "moc_example_0001",
+              "kind": "moc",
+              "folderId": "fld-docs-example",
+              "title": "API Design Guidelines — acme/demo-app",
+              "summary": "- Enforce Idempotency-Key on mutating routes to guarantee safe timeout retries [#card_example_0001]\n- Use opaque cursor pagination capped at 100 rows instead of SQL offsets [#card_example_0002]",
+              "entities": [
+                "Idempotency-Key",
+                "cursor",
+                "acme/demo-app"
+              ],
+              "topicTags": ["tag-docs", "tag-api"],
+              "anchors": [
+                {
+                  "nodeId": "node_mobile_example0002",
+                  "sessionId": "sess_example0001",
+                  "entryId": "entry_example_0012"
+                },
+                {
+                  "nodeId": "node_desktop_example0001",
+                  "sessionId": "sess_example0002",
+                  "entryId": "entry_example_0008"
+                }
+              ],
+              "scope": "acme-demo-v1",
+              "userPinned": false,
+              "embeddingModel": "local-minilm-l6-v2",
+              "createdAtMs": 1798344500000,
+              "updatedAtMs": 1798344550000,
+              "deletedAtMs": null
+            }
+          ],
+          "edges": [
+            {
+              "id": "edge_example_0001",
+              "fromId": "card_example_0001",
+              "toId": "moc_example_0001",
+              "kind": "belongs_to_moc",
+              "scope": "acme-demo-v1",
+              "reason": "auto_moc_synthesis",
+              "createdBy": "librarian",
+              "createdAtMs": 1798344550000,
+              "deletedAtMs": null
+            },
+            {
+              "id": "edge_example_0002",
+              "fromId": "card_example_0002",
+              "toId": "moc_example_0001",
+              "kind": "belongs_to_moc",
+              "scope": "acme-demo-v1",
+              "reason": "auto_moc_synthesis",
+              "createdBy": "librarian",
+              "createdAtMs": 1798344550000,
+              "deletedAtMs": null
+            },
+            {
+              "id": "edge_example_0003",
+              "fromId": "card_example_0001",
+              "toId": "card_example_0003",
+              "kind": "supersedes",
+              "scope": "acme-demo-v1",
+              "reason": "standardized_on_idempotency_key_header",
+              "createdBy": "agent",
+              "createdAtMs": 1798344560000,
+              "deletedAtMs": null
+            },
+            {
+              "id": "edge_example_0004",
+              "fromId": "card_example_0001",
+              "toId": "card_example_0002",
+              "kind": "related_to",
+              "scope": "acme-demo-v1",
+              "reason": "shared_orders_api_contract",
+              "createdBy": "user",
+              "createdAtMs": 1798344570000,
+              "deletedAtMs": null
             }
           ],
           "generatedAtMs": 1798344600000
@@ -222,6 +379,73 @@
       "payload": {
         "authorityNodeId": "node_desktop_example0001",
         "rev": 8
+      }
+    },
+    {
+      "version": 1,
+      "id": "kb-req-commit-s2-1",
+      "type": "knowledge.patch.commit.req",
+      "timestamp": "2026-12-27T04:43:00Z",
+      "nodeId": "node_desktop_example0001",
+      "payload": {
+        "nodeId": "node_desktop_example0001",
+        "patch": {
+          "patchId": "patch-kb-9",
+          "clientOpId": "op-kb-example0009",
+          "rev": null,
+          "baseRev": 8,
+          "expectedRev": 8,
+          "actor": "librarian",
+          "deviceId": "node_desktop_example0001",
+          "ops": [
+            {
+              "op": "upsert_card",
+              "card": {
+                "id": "card_example_0004",
+                "kind": "atomic",
+                "folderId": "fld-workspace-example",
+                "title": "Return Retry-After seconds on acme/demo-app 429 responses",
+                "summary": "Rate-limited acme/demo-app responses must emit numeric Retry-After seconds so SDK backoff loops converge cleanly.",
+                "entities": [
+                  "Retry-After",
+                  "HTTP 429",
+                  "acme/demo-app"
+                ],
+                "topicTags": ["tag-demo-app", "tag-api"],
+                "anchors": [
+                  {
+                    "nodeId": "node_desktop_example0001",
+                    "sessionId": "sess_example0002",
+                    "entryId": "entry_example_0019"
+                  }
+                ],
+                "scope": "acme-demo-v1",
+                "userPinned": false,
+                "embeddingModel": "local-minilm-l6-v2",
+                "createdAtMs": 1798344800000,
+                "updatedAtMs": 1798344800000,
+                "deletedAtMs": null
+              }
+            },
+            {
+              "op": "upsert_edge",
+              "edge": {
+                "id": "edge_example_0005",
+                "fromId": "card_example_0004",
+                "toId": "moc_example_0001",
+                "kind": "belongs_to_moc",
+                "scope": "acme-demo-v1",
+                "reason": "auto_moc_attachment",
+                "createdBy": "librarian",
+                "createdAtMs": 1798344800000,
+                "deletedAtMs": null
+              }
+            }
+          ],
+          "reason": "stage2_o1_consolidation",
+          "revertsPatchId": null,
+          "createdAtMs": 1798344800000
+        }
       }
     }
   ]
