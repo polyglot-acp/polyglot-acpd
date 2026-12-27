@@ -7,7 +7,7 @@ This top-level domain is the **Single Source of Truth (SoT)** for the standard `
 ### Allowed in `mcp/`
 
 - Canonical `polyglot_app` core tool schema registry (`registry.rs`) and `initialize.instructions` guide enforcing Async-First dispatch and session-creation permission symmetry.
-- Opt-in standard host extension schema factories (`extensions.rs`) for common UI extensions (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`) that remain decoupled from headless core orchestration.
+- Opt-in standard host extension schema factories (`extensions.rs`) for UI presentation (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`) and ADR 0016 taxonomy curation (`polyglot_taxonomy_*`) that remain decoupled from headless core orchestration.
 - Typed MCP JSON-RPC 2.0 request/response envelopes, error codes, tool definitions, call context, normalized core invocation metadata, and deterministic JSON Schema argument validation (`types.rs`).
 - Clean async delegate & pluggable capability bridge traits (`delegate.rs`: `McpCoreDelegate`, `HostExtensionBridge`, `NoopHostExtensionBridge`).
 - Transport-agnostic MCP JSON-RPC 2.0 router (`router.rs`: `PolyglotMcpServer`).
@@ -24,11 +24,11 @@ This top-level domain is the **Single Source of Truth (SoT)** for the standard `
 - `mod.rs` — Top-level module documentation and curated re-exports.
 - `types.rs` — JSON-RPC 2.0 wire types, MCP protocol structs, call context, routing metadata, content blocks, and deterministic `inputSchema` argument validator.
 - `registry.rs` — Authoritative `polyglot_app` core tool registry (18 cross-platform tools), shared session-creation parameter builder, `initialize.instructions` builder, legacy tool alias resolution, `resolve_session_bypass_permissions` / `resolve_implicit_bypass_permissions`, and `McpToolRegistry` collision guard.
-- `extensions.rs` — Opt-in first-party host extension tool schema factories (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`).
+- `extensions.rs` — Opt-in first-party host extension tool schema factories (`polyglot_set_cot_visibility`, `polyglot_set_ui_mode`, and ADR 0016 `polyglot_taxonomy_*`).
 - `delegate.rs` — `McpCoreDelegate`, `HostExtensionBridge`, and `NoopHostExtensionBridge` boundaries.
 - `router.rs` — Transport-agnostic `PolyglotMcpServer` implementing `initialize`, `ping`, `tools/list`, `tools/call`, protocol guardrails, and core/extension dispatch.
 
 ## Upstream / Downstream Map
 
-- **Upstream callers:** `acpd-ffi` (`acpd_mcp_protocol_spec_json`, `acpd_mcp_validate_tool_call_json`, `acpd_mcp_validate_tool_call_with_extensions_json`), `runtime::prompt`, `acpd-daemon`, Desktop (`polyglot/app`), Mobile (`polyglot-mobile`), Web/Cloud hosts, and contract test suite (`tests/mcp_contract.rs`).
+- **Upstream callers:** `acpd-ffi` (`acpd_mcp_protocol_spec_json`, `acpd_mcp_validate_tool_call_json`, `acpd_mcp_validate_tool_call_with_extensions_json`), `runtime::prompt`, `acpd-daemon`, Desktop (`polyglot/app`), Mobile (`polyglot-mobile`), Web/Cloud hosts, and contract test suites (`tests/mcp_contract.rs`, `tests/knowledge_contract.rs`).
 - **Downstream callees:** `config::McpProtocolConfig`, `serde` / `serde_json`, and host-injected implementations of `McpCoreDelegate` + `HostExtensionBridge`.
