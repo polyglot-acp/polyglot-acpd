@@ -37,57 +37,109 @@ pub enum InboundParseError {
 /// Strongly typed inbound command set handled by [`crate::engine::AcpdEngine`].
 #[derive(Debug, Clone)]
 pub enum InboundCommand {
+    /// Client requests the node's registered project list (`projects.list`).
     ProjectsList,
+    /// Client registers a new workspace root as a project (`projects.add`).
     ProjectsAdd(ProjectAddRequest),
+    /// Client updates mutable metadata on a registered project (`projects.update`).
     ProjectsUpdate(ProjectUpdateRequest),
+    /// Client removes a registered project (`projects.remove`).
     ProjectsRemove(ProjectRemoveRequest),
+    /// Client requests deterministically sorted session headers (`session.list`).
     SessionList,
+    /// Host or client creates a new session (`session.create`).
     SessionCreate(SessionCreateRequest),
+    /// Host restores persisted session state into stateless engine memory (`session.hydrate`).
     SessionHydrate(SessionHydrateRequest),
+    /// Host or client updates session control-plane metadata without advancing `updated_at` (`session.update`).
     SessionUpdate(SessionUpdateRequest),
+    /// Client deletes a session and tears down its live handles (`session.delete`).
     SessionDelete(SessionIdRequest),
+    /// Host disconnects a session's upstream provider and optionally evicts cold memory (`session.disconnect`).
     SessionDisconnect(SessionDisconnectRequest),
+    /// Client forks a new session from an existing session's transcript (`session.fork`).
     SessionFork(SessionForkRequest),
+    /// Client switches the active provider profile on a session (`session.switch_provider`).
     SessionSwitchProvider(SessionSwitchProviderRequest),
+    /// Client triggers unified context compaction on a session (`session.compact`).
     SessionCompact(SessionCompactRequest),
+    /// Client controls an autonomous session goal (`session.goal.control`).
     SessionGoalControl(SessionGoalControlRequest),
+    /// Client resets mainline transcript state back to an anchor entry (`session.mainline.reset`).
     SessionMainlineReset(SessionMainlineResetRequest),
+    /// Client undoes the most recent mainline reset (`session.mainline.undo_reset`).
     SessionMainlineUndoReset(SessionMainlineUndoResetRequest),
+    /// Caller disposes upstream ACP handles for a side branch (`session.branch.dispose`).
     SessionBranchDispose(SessionBranchDisposeRequest),
+    /// Caller fans out a prompt across one or more parallel side branches (`session.branch.broadcast`).
     SessionBranchBroadcast(SessionBranchBroadcastRequest),
+    /// Caller forks a single side branch anchored to a mainline entry (`session.branch.fork`).
     SessionBranchFork(SessionBranchForkRequest),
+    /// Caller lands one side branch back onto mainline (`session.branch.land`).
     SessionBranchLand(SessionBranchLandRequest),
+    /// Caller lands multiple sibling side branches atomically (`session.branch.land_batch`).
     SessionBranchLandBatch(SessionBranchLandBatchRequest),
+    /// Caller cancels an in-flight side-branch turn (`session.branch.cancel`).
     SessionBranchCancel(SessionBranchCancelRequest),
+    /// Caller soft-prunes a side branch and disposes its upstream handle (`session.branch.prune`).
     SessionBranchPrune(SessionBranchPruneRequest),
+    /// Caller reads mainline deltas and sibling branch summaries on demand (`session.branch.peek`).
     SessionBranchPeek(SessionBranchPeekRequest),
+    /// Caller sends a follow-up prompt into an existing side branch (`session.branch.send`).
     SessionBranchSend(SessionBranchSendRequest),
+    /// Caller updates side-branch curation metadata (`session.branch.update`).
     SessionBranchUpdate(SessionBranchUpdateRequest),
+    /// Caller restores a previously pruned side branch (`session.branch.restore`).
     SessionBranchRestore(SessionBranchRestoreRequest),
+    /// Host appends or upserts an external ledger entry (`session.entry.append`).
     SessionEntryAppend(SessionEntryAppendRequest),
+    /// Client reads active mainline file diffs for a session (`session.diffs.read`).
     SessionDiffsRead(SessionDiffsReadRequest),
+    /// Client subscribes to a session snapshot or missed delta replay (`session.subscribe`).
     SessionSubscribe(SessionSubscribeRequest),
+    /// Client unsubscribes from a session's event stream (`session.unsubscribe`).
     SessionUnsubscribe(SessionUnsubscribeRequest),
+    /// Client updates an ACP config option on a session (`session.config.set`).
     SessionConfigSet(SessionConfigSetRequest),
+    /// Client runs an in-memory substring search across transcripts (`session.search`).
     SessionSearch(SessionSearchRequest),
+    /// Client dispatches, steers, or enqueues a user prompt (`prompt.send`).
     PromptSend(PromptSendRequest),
+    /// Client cancels the active turn or compaction on a session (`prompt.cancel`).
     PromptCancel(PromptCancelRequest),
+    /// Client stops a single detached background task (`session.background_task.cancel`).
     SessionBackgroundTaskCancel(SessionBackgroundTaskCancelRequest),
+    /// Client manipulates a session's FIFO prompt queue (`prompt.queue.control`).
     PromptQueueControl(PromptQueueControlRequest),
+    /// Client submits an interactive approval decision (`approval.decide`).
     ApprovalDecide(ApprovalDecideRequest),
+    /// Host delivers the verdict for a blocking `host.hook.invoke` RPC (`host.hook.result`).
     HostHookResult(HostHookResultRequest),
+    /// Caller dispatches a cross-session or cross-node prompt (`orchestration.send_to_session`).
     SendToSession(SendToSessionRequest),
+    /// Engine or Hub delivers an asynchronous child completion event (`orchestration.child_completed`).
     ChildCompleted(ChildCompletedEvent),
+    /// Host registers or overrides a runtime provider manifest (`providers.upsert`).
     ProvidersUpsert(ProviderUpsertRequest),
+    /// Host removes a runtime provider manifest (`providers.remove`).
     ProvidersRemove(ProviderRemoveRequest),
+    /// Client probes a provider's capabilities and config options (`provider.probe`).
     ProviderProbe(ProviderProbeRequest),
+    /// Client initiates interactive provider authentication (`provider.auth`).
     ProviderAuth(ProviderAuthRequest),
+    /// Client cancels an in-flight provider authentication attempt (`provider.auth.cancel`).
     ProviderAuthCancel(ProviderAuthCancelRequest),
+    /// Client logs out of a provider (`provider.logout`).
     ProviderLogout(ProviderLogoutRequest),
+    /// Client runs a short-lived provider query RPC or status prompt (`provider.query`).
     ProviderQuery(ProviderQueryRequest),
+    /// Client initializes a staged file transfer (`node.file.transfer.init`).
     NodeFileTransferInit(NodeFileTransferInitRequest),
+    /// Client streams one base64 chunk of a staged file transfer (`node.file.transfer.chunk`).
     NodeFileTransferChunk(NodeFileTransferChunkRequest),
+    /// Client commits and validates a staged file transfer (`node.file.transfer.commit`).
     NodeFileTransferCommit(NodeFileTransferCommitRequest),
+    /// Client aborts and cleans up a staged file transfer (`node.file.transfer.abort`).
     NodeFileTransferAbort(NodeFileTransferAbortRequest),
 }
 
@@ -103,7 +155,9 @@ pub enum CompactionLockPolicy<'a> {
     Allow,
     /// Rejected centrally while `session_id` holds the exclusive compaction lock.
     RequireNotCompacting {
+        /// Engine checks whether this target session holds the exclusive compaction lock.
         session_id: &'a str,
+        /// Engine returns this stable error code when rejecting the command during compaction.
         error_code: &'static str,
     },
 }

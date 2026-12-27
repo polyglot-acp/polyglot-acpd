@@ -20,11 +20,16 @@ use super::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
+    /// Session has no active turn and is ready for new prompts.
     #[default]
     Idle,
+    /// Engine is spawning or establishing an upstream ACP provider connection.
     Connecting,
+    /// Session is actively executing a prompt turn or compaction pass.
     Running,
+    /// Session turn is blocked awaiting user resolution of a pending approval.
     NeedsPermission,
+    /// Session encountered an unhandled connection or turn failure.
     Error,
 }
 
@@ -32,13 +37,20 @@ pub enum SessionStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentActivityState {
+    /// Agent is idle with no foreground activity in progress.
     #[default]
     Idle,
+    /// Agent is streaming internal reasoning or thinking chunks.
     Thinking,
+    /// Agent is streaming assistant response prose.
     Talking,
+    /// Agent is executing tools or background workspace operations.
     Working,
+    /// Agent is paused awaiting user permission or question input.
     NeedsPermission,
+    /// Agent completed the most recent turn cleanly.
     Done,
+    /// Agent terminated the most recent turn with an error.
     Error,
 }
 
@@ -46,13 +58,20 @@ pub enum AgentActivityState {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptQueuePauseReason {
+    /// Prompt queue is not paused and drains normally.
     #[default]
     None,
+    /// Queue paused because the active turn was explicitly cancelled.
     Cancelled,
+    /// Queue paused because the active turn ended with an error.
     Error,
+    /// Queue paused while a permission approval is pending.
     PendingPermission,
+    /// Queue paused while an interactive question approval is pending.
     PendingQuestion,
+    /// Queue paused automatically after cold-restoring queued items via `session.hydrate`.
     Restored,
+    /// Queue was manually paused by the user via `prompt.queue.control`.
     Manual,
 }
 
@@ -60,10 +79,15 @@ pub enum PromptQueuePauseReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComposerAttachmentKind {
+    /// Local workspace or staged file attachment.
     File,
+    /// Local workspace folder attachment.
     Folder,
+    /// Image attachment carried inline or via staged file path.
     Image,
+    /// Reference to another Polyglot session.
     Session,
+    /// Quoted excerpt referencing specific transcript entries or turns.
     Quote,
 }
 
@@ -71,6 +95,7 @@ pub enum ComposerAttachmentKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptAttachmentSummary {
+    /// Client sets this attachment category on send; engine persists and echoes it read-only.
     pub kind: ComposerAttachmentKind,
     /// Client sets this user-facing attachment label on send; engine persists and echoes it read-only.
     pub display_name: String,
@@ -117,8 +142,10 @@ pub struct PromptAttachmentSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptAttachmentInput {
+    /// Client optionally assigns an ephemeral attachment ID; engine omits it when converting to `PromptAttachmentSummary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Client classifies this attachment category on send; engine copies it into `PromptAttachmentSummary`.
     pub kind: ComposerAttachmentKind,
     /// Client supplies the display label for this attachment; engine copies it into `PromptAttachmentSummary`.
     pub display_name: String,
@@ -155,6 +182,7 @@ pub struct PromptAttachmentInput {
     /// Client supplies the inclusive end turn number for multi-turn quotes; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_turn_index: Option<u32>,
+    /// Client optionally supplies the quoted session's provider ID for prompt context; engine reads it without mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     /// Client supplies the quoted text excerpt for prompt injection and display; engine reads it without mutation.
@@ -326,13 +354,17 @@ pub struct SessionUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHeader {
+    /// Engine or host assigns this stable session identifier on create or hydrate; all peers treat it as immutable.
     pub id: String,
+    /// Node or Hub stamps the owning node ID for routing and inventory attribution; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Engine initializes or auto-derives this display title unless `custom_title` is set; clients render it read-only.
     pub title: String,
     /// Host or user sets this explicit title via `session.create`/`session.update`/`session.hydrate`; engine never overwrites it with auto-titles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
+    /// Host or client optionally links this session to a registered project ID; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Host sets this working directory on create, hydrate, or update; engine treats it as read-only during turns.
@@ -342,9 +374,11 @@ pub struct SessionHeader {
     pub worktree_branch: Option<String>,
     /// Engine derives this flag from whether `workspace_path` is non-empty; clients treat it as read-only.
     pub has_workspace: bool,
+    /// Host or client selects this active provider manifest ID; engine updates it only on `session.switch_provider`.
     pub agent_id: String,
     /// Host or user toggles this flag via `session.update` or `session.hydrate`; engine stores and echoes it without advancing `updated_at`.
     pub pinned: bool,
+    /// Engine updates this lifecycle status across connection, turn, and approval transitions; clients treat it as read-only.
     pub status: SessionStatus,
     /// Engine updates this fine-grained activity indicator during turns; clients treat it as read-only.
     #[serde(default)]
@@ -412,117 +446,184 @@ pub struct SessionHeader {
     rename_all_fields = "camelCase"
 )]
 pub enum TranscriptEntry {
+    /// User-authored or orchestrated prompt submitted to the session.
     UserPrompt {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 emission timestamp; clients treat it as read-only.
         timestamp: String,
+        /// Client supplies the prompt text; engine persists and broadcasts it read-only.
         text: String,
+        /// Engine stores binary-stripped attachment summaries for UI rendering; clients treat them as read-only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PromptAttachmentSummary>,
+        /// Client supplies an optional slash-skill badge label; engine echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invoked_skill_label: Option<String>,
+        /// Client supplies an optional compatibility notice; engine echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compat_notice: Option<String>,
+        /// Engine marks this true when the prompt was delivered as a mid-turn steer; clients render it read-only.
         #[serde(default)]
         is_steered: bool,
+        /// Orchestration caller sets the delegating session ID; engine echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_session_id: Option<String>,
+        /// Orchestration caller sets the delegating session title; engine echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_session_title: Option<String>,
+        /// Orchestration caller sets the recursion depth of this delegated prompt; engine echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delegation_depth: Option<u32>,
+        /// Client sets the sending device display name; engine persists and echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender_device_name: Option<String>,
+        /// Engine sets the owning side-branch ID when this entry belongs to a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients hide or dim it read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
+    /// Interactive local shell command executed inside the session workspace.
     LocalShell {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 launch timestamp; clients treat it as read-only.
         timestamp: String,
+        /// Client supplies the shell command string executed; engine stores it read-only.
         command: String,
+        /// Engine records the resolved working directory where the shell command ran; clients display it read-only.
         working_directory: String,
+        /// Engine streams and accumulates standard output chunks; clients treat it as read-only.
         #[serde(default)]
         stdout: String,
+        /// Engine streams and accumulates standard error chunks; clients treat it as read-only.
         #[serde(default)]
         stderr: String,
+        /// Engine records the process exit code once the shell command settles; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+        /// Engine keeps this true while the shell process is running and clears it on exit; clients treat it as read-only.
         #[serde(default)]
         is_running: bool,
+        /// Client chooses whether shell output is eligible for injection into the next agent turn; engine enforces it read-only.
         #[serde(default = "default_true")]
         shared_with_agent: bool,
+        /// Engine sets this true once the shell output has been injected into a prompt turn; clients treat it as read-only.
         #[serde(default)]
         context_delivered: bool,
+        /// Engine measures total shell command runtime in milliseconds on exit; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        /// Engine sets the owning side-branch ID when run inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
+    /// Provider switch divider recording a handoff from one agent provider to another.
     ProviderHandoff {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 handoff timestamp; clients treat it as read-only.
         timestamp: String,
+        /// Engine records the previous provider manifest ID; clients display it read-only.
         from_agent_id: String,
+        /// Engine records the destination provider manifest ID; clients display it read-only.
         to_agent_id: String,
+        /// Engine records the destination provider display name; clients display it read-only.
         to_agent_name: String,
+        /// Engine optionally records the destination model label; clients display it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_model_label: Option<String>,
+        /// Client optionally supplies a handoff note; engine persists and echoes it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_note: Option<String>,
+        /// Engine sets the owning side-branch ID when recorded inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
+    /// Assistant internal reasoning or chain-of-thought block emitted during a turn.
     Thought {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 creation timestamp; clients treat it as read-only.
         timestamp: String,
+        /// Engine appends streamed reasoning text chunks; clients render it read-only.
         text: String,
+        /// Engine stamps the UTC RFC 3339 time when reasoning started; clients treat it as read-only.
         started_at: String,
+        /// Engine stamps the UTC RFC 3339 time when reasoning finished; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_at: Option<String>,
+        /// Engine records the provider manifest ID that produced this thought; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        /// Engine records the active model ID for this thought when known; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_id: Option<String>,
+        /// Engine records the human-readable model label for this thought when known; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_label: Option<String>,
+        /// Engine sets the owning side-branch ID when emitted inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
+    /// Assistant response message emitted during a turn or landed from a side branch.
     AssistantMessage {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 creation timestamp; clients treat it as read-only.
         timestamp: String,
+        /// Engine appends streamed assistant prose chunks; clients render it read-only.
         text: String,
+        /// Engine keeps this true while chunks are streaming and clears it on finalization; clients treat it as read-only.
         is_streaming: bool,
+        /// Engine stores the upstream ACP message identifier when provided; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// Engine records the provider manifest ID that produced this message; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        /// Engine records the active model ID for this message when known; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_id: Option<String>,
+        /// Engine records the human-readable model label for this message when known; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_label: Option<String>,
+        /// Engine attaches settled token usage metrics for the turn when reported; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_usage: Option<TokenUsage>,
+        /// Engine measures total elapsed turn duration in milliseconds on settlement; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_duration_ms: Option<u64>,
+        /// Engine sets the owning side-branch ID when emitted inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
         /// Side-branch ID whose reply or summary was landed into this canonical mainline entry (`ADR 0007`).
@@ -540,34 +641,51 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         landed_trace: Vec<TranscriptEntry>,
     },
+    /// Tool invocation card tracking ACP tool execution, diffs, and terminal output.
     ToolCall {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 creation timestamp; clients treat it as read-only.
         timestamp: String,
+        /// Engine stores the upstream ACP tool call correlation ID; clients match patches against it read-only.
         tool_call_id: String,
+        /// Engine stores and patches the human-readable tool title; clients display it read-only.
         title: String,
+        /// Engine stores the optional upstream tool kind label; clients display it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// Engine updates the tool execution status across lifecycle patches; clients treat it as read-only.
         status: ToolCallStatus,
+        /// Engine collects touched file paths and line locations reported by the tool; clients treat them as read-only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         locations: Vec<ToolCallLocation>,
+        /// Engine collects structured tool outputs, diffs, and terminal payloads; clients treat them as read-only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<ToolCallContent>,
+        /// Engine stores bounded raw JSON arguments capped at `MAX_TOOL_RAW_INPUT_BYTES`; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_input: Option<Value>,
+        /// Engine stores optional structured raw tool output from upstream ACP; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_output: Option<Value>,
+        /// Engine records the provider manifest ID that invoked this tool; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
+        /// Engine sets the owning side-branch ID when invoked inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
     /// Session compaction boundary recorded in the mainline transcript (`ADR 0004`).
     Compaction {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
         id: String,
+        /// Engine stamps the UTC RFC 3339 compaction boundary timestamp; clients treat it as read-only.
         timestamp: String,
         /// Lifecycle status (`in_progress`, `completed`, `failed`, `cancelled`).
         #[serde(default)]
@@ -587,10 +705,13 @@ pub enum TranscriptEntry {
         /// Optional error message if compaction failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Engine sets the owning side-branch ID when compaction ran on a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
@@ -600,7 +721,9 @@ pub enum TranscriptEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDelta {
+    /// Engine identifies the session owning this delta batch; clients route it to the matching transcript read-only.
     pub session_id: String,
+    /// Engine assigns a strictly monotonic per-session sequence number; clients deduplicate and gap-detect against it read-only.
     pub seq: u64,
     /// Engine stamps the active coalescing window duration in milliseconds on emission; clients treat it as read-only.
     #[serde(default = "default_coalesce_window_ms")]
@@ -617,128 +740,204 @@ fn default_coalesce_window_ms() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum TranscriptDeltaOp {
+    /// Appends a new transcript entry to the session timeline.
     EntryAppend {
+        /// Engine emits the full new transcript entry; clients append it read-only.
         entry: TranscriptEntry,
     },
+    /// Appends a streamed text fragment onto an existing transcript entry field.
     TextAppend {
+        /// Engine identifies the target transcript entry ID; clients locate it read-only.
         entry_id: String,
+        /// Engine names the text field to append to (e.g. `text`, `stdout`, `stderr`); clients apply it read-only.
         field: String,
+        /// Engine carries the incremental UTF-8 text chunk; clients concatenate it read-only.
         delta: String,
+        /// Engine optionally updates the entry's streaming flag alongside the text chunk; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         is_streaming: Option<bool>,
     },
+    /// Marks a streaming transcript entry as finalized with completion metrics.
     EntryFinalize {
+        /// Engine identifies the transcript entry ID being finalized; clients update it read-only.
         entry_id: String,
+        /// Engine optionally stamps the UTC RFC 3339 completion time; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_at: Option<String>,
+        /// Engine sets the finalized streaming flag (typically `false`); clients apply it read-only.
         #[serde(default)]
         is_streaming: bool,
+        /// Engine optionally sets the settled exit code for `LocalShell` entries; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+        /// Engine optionally sets elapsed duration in milliseconds for `LocalShell` entries; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        /// Engine optionally attaches settled turn token usage onto `AssistantMessage`; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_usage: Option<TokenUsage>,
+        /// Engine optionally attaches settled turn duration in milliseconds onto `AssistantMessage`; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_duration_ms: Option<u64>,
     },
+    /// Incrementally patches metadata, status, diffs, or terminal output on an existing `ToolCall` entry.
     ToolCallPatch {
+        /// Engine identifies the target `ToolCall` transcript entry ID; clients locate it read-only.
         entry_id: String,
+        /// Engine echoes the upstream ACP tool call ID; clients verify correlation read-only.
         tool_call_id: String,
+        /// Engine optionally updates the tool call title; clients replace it read-only when present.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// Engine optionally updates the tool call kind; clients replace it read-only when present.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// Engine optionally updates the tool call execution status; clients replace it read-only when present.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<ToolCallStatus>,
+        /// Engine optionally replaces the tool call's touched locations list; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locations: Option<Vec<ToolCallLocation>>,
+        /// Engine optionally replaces the tool call's structured content blocks; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<Vec<ToolCallContent>>,
+        /// Engine optionally replaces bounded raw JSON input arguments; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_input: Option<Value>,
+        /// Engine optionally replaces raw JSON output payload; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_output: Option<Value>,
+        /// Engine optionally streams incremental terminal stdout/stderr output; clients append it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_output_delta: Option<String>,
+        /// Engine optionally carries the terminal metadata ID associated with streamed output; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_meta_id: Option<String>,
+        /// Engine optionally reports the terminal process exit code on completion; clients apply it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_exit_code: Option<i32>,
     },
+    /// Replaces the session's active agent plan entries.
     PlanReplace {
+        /// Engine emits the full updated plan list; clients replace their cached plan read-only.
         entries: Vec<PlanEntry>,
     },
+    /// Updates or clears the session's active autonomous goal snapshot.
     GoalUpdate {
+        /// Engine emits the current goal snapshot or `None` when cleared; clients apply it read-only.
         goal: Option<GoalSnapshot>,
     },
+    /// Replaces the session's context window and throughput telemetry snapshot.
     UsageUpdate {
+        /// Engine emits the updated session usage record; clients render it read-only.
         usage: SessionUsage,
     },
+    /// Replaces the session's live ACP configuration options.
     ConfigOptionsReplace {
+        /// Engine emits the authoritative ACP config option list; clients replace their cached list read-only.
         config_options: Vec<ConfigOption>,
     },
+    /// Replaces the session's advertised slash commands.
     CommandsReplace {
+        /// Engine emits the authoritative slash command list; clients replace their cached list read-only.
         commands: Vec<AvailableCommand>,
     },
+    /// Updates the session's lifecycle status and fine-grained agent activity state.
     StatusUpdate {
+        /// Engine emits the updated high-level session status; clients update badges read-only.
         status: SessionStatus,
+        /// Engine emits the updated fine-grained agent activity state; clients update indicators read-only.
         activity_state: AgentActivityState,
+        /// Engine optionally attaches a concise diagnostic or error message; clients display it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Engine optionally reports the upstream ACP stop reason when a turn settles; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_stop_reason: Option<StopReason>,
     },
+    /// Updates the session's display title.
     TitleUpdate {
+        /// Engine emits the new session display title; clients update header labels read-only.
         title: String,
     },
+    /// Replaces an existing transcript entry in place by `entry_id`.
     EntryUpdate {
+        /// Engine identifies the existing transcript entry ID to replace; clients locate it read-only.
         entry_id: String,
+        /// Engine emits the full replacement transcript entry; clients overwrite the matching entry read-only.
         entry: TranscriptEntry,
     },
+    /// Replaces the session's FIFO prompt queue and pause state.
     QueueReplace {
+        /// Engine emits the full ordered FIFO queue; clients replace their cached queue read-only.
         queued_prompts: Vec<QueuedPromptRecord>,
+        /// Engine reports whether queue draining is paused; clients render it read-only.
         #[serde(default)]
         is_paused: bool,
+        /// Engine reports the reason queue draining is paused when applicable; clients render it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pause_reason: Option<String>,
     },
+    /// Replaces per-provider native ACP session affinities and active ACP session ID.
     AffinitiesReplace {
+        /// Engine emits the full provider affinity map; host persists it verbatim for cold hydration.
         provider_affinities: BTreeMap<String, ProviderAffinityRecord>,
+        /// Engine exposes the currently active upstream ACP session ID when connected; host persists it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_session_id: Option<String>,
     },
+    /// Updates the session's mid-turn steering lifecycle phase and buffered steer prompts.
     SteerStateUpdate {
+        /// Engine emits the active steering lifecycle phase; clients render steering status read-only.
         phase: SteerPhase,
+        /// Engine emits buffered mid-turn steer prompts awaiting delivery; clients render them read-only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         buffered_prompts: Vec<QueuedPromptRecord>,
     },
+    /// Replaces the session's tracked detached background tasks.
     BackgroundTasksReplace {
+        /// Engine emits the full list of detached background tasks; clients replace their cached list read-only.
         tasks: Vec<BackgroundTaskRecord>,
     },
+    /// Records a mainline reset/rewind transition advancing `mainline_epoch`.
     MainlineReset {
+        /// Engine identifies the anchor transcript entry preserved as the new mainline tip; clients apply it read-only.
         anchor_entry_id: String,
+        /// Engine reports the mainline epoch active before this reset; clients use it for undo correlation read-only.
         previous_epoch: u64,
+        /// Engine reports the newly incremented mainline epoch; clients store it read-only.
         mainline_epoch: u64,
+        /// Engine lists transcript entry IDs detached by this reset; clients mark them detached read-only.
         #[serde(default)]
         detached_entry_ids: Vec<String>,
+        /// Engine lists side-branch IDs detached by this reset; clients mark them detached read-only.
         #[serde(default)]
         detached_branch_ids: Vec<String>,
+        /// Engine lists detached side-branch IDs that were never landed onto mainline; clients surface warnings read-only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         unlanded_branch_ids: Vec<String>,
     },
+    /// Restores entries and branches detached by the immediately preceding mainline reset.
     MainlineUndoReset {
+        /// Engine reports the previously detached epoch being restored; clients apply it read-only.
         restored_epoch: u64,
+        /// Engine reports the newly incremented mainline epoch after undo; clients store it read-only.
         mainline_epoch: u64,
+        /// Engine lists transcript entry IDs restored to active mainline; clients unmark them read-only.
         #[serde(default)]
         restored_entry_ids: Vec<String>,
+        /// Engine lists side-branch IDs restored to active status; clients unmark them read-only.
         #[serde(default)]
         restored_branch_ids: Vec<String>,
     },
+    /// Replaces the session's side-branch metadata list.
     SideBranchesReplace {
+        /// Engine emits all side-branch metadata records for the session; clients replace their cached list read-only.
         side_branches: Vec<SideBranchRecord>,
     },
+    /// Replaces the session's epoch-scoped side-branch ACP handles.
     BranchHandlesReplace {
+        /// Engine emits all side-branch ACP handle records; host persists them verbatim for cold hydration.
         branch_handles: Vec<BranchHandleRecord>,
     },
 }
@@ -747,13 +946,17 @@ pub enum TranscriptDeltaOp {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SteerPhase {
+    /// No mid-turn steering interruption is pending.
     #[default]
     Idle,
+    /// Engine buffered a steer prompt and is waiting for the current tool call boundary before cancelling.
     AwaitingToolBoundary,
+    /// Engine issued upstream cancellation to inject buffered steer prompts on the next turn.
     Cancelling,
 }
 
 impl SteerPhase {
+    /// Returns `true` when no mid-turn steering operation is active.
     pub fn is_idle(&self) -> bool {
         *self == Self::Idle
     }
@@ -763,13 +966,21 @@ impl SteerPhase {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskKind {
+    /// One-shot scheduled timer task.
     Timer,
+    /// Recurring cron schedule task.
     Cron,
+    /// Long-running background daemon process.
     Daemon,
+    /// Background health or progress monitor task.
     Monitor,
+    /// Detached child subagent session task.
     Subagent,
+    /// Background interactive terminal command task.
     Terminal,
+    /// Long-running background tool call task.
     ToolCall,
+    /// Unclassified detached background task.
     #[default]
     Other,
 }
@@ -778,10 +989,14 @@ pub enum BackgroundTaskKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskStatus {
+    /// Background task is currently active and running.
     #[default]
     Running,
+    /// Background task finished successfully.
     Completed,
+    /// Background task terminated with an error.
     Failed,
+    /// Background task was explicitly stopped or cancelled.
     Stopped,
 }
 
@@ -789,13 +1004,17 @@ pub enum BackgroundTaskStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTaskRecord {
+    /// Engine assigns this unique background task ID; clients reference it in `session.background_task.cancel`.
     pub id: String,
     /// Engine associates this background task with its originating ACP tool call ID when known; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Engine sets this human-readable task title for background drawers; clients display it read-only.
     pub title: String,
+    /// Engine classifies this background task category; clients render matching badges read-only.
     #[serde(default)]
     pub kind: BackgroundTaskKind,
+    /// Engine updates this task lifecycle status; clients treat it as read-only.
     #[serde(default)]
     pub status: BackgroundTaskStatus,
     /// Engine records the UTC RFC 3339 timestamp when this task started; clients treat it as read-only.
@@ -810,7 +1029,9 @@ pub struct BackgroundTaskRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedPromptRecord {
+    /// Engine mints this unique queued prompt ID on enqueue; clients reference it in `prompt.queue.control`.
     pub id: String,
+    /// Client supplies the queued prompt text; engine preserves or edits it via `prompt.queue.control`.
     pub text: String,
     /// Client supplies optional multimodal blocks on enqueue; engine preserves and dispatches them when dequeued.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
