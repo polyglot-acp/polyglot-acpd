@@ -413,6 +413,9 @@ impl AcpdEngine {
                 sess.bypass_permissions = bypass;
             }
             if let Some(policy) = req.compaction_policy {
+                // Explicit `session.update` with `compactionPolicy` always re-arms
+                // session auto-compaction even if the policy value is unchanged.
+                sess.auto_compact_halted = false;
                 if sess.compaction_policy != policy {
                     let ctx = sess.state.usage.context_size;
                     sess.compaction_policy = policy;
@@ -876,6 +879,7 @@ impl AcpdEngine {
             let prev_usage = sess.state.usage.clone();
             sess.upstream_effective_compact_limit = None;
             sess.last_auto_compacted_context_used = None;
+            sess.auto_compact_halted = false;
             sess.state.usage.context_usage_pending_refresh = false;
             if let Some(policy) = req.compaction_policy {
                 sess.compaction_policy = policy;

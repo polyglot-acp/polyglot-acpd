@@ -3197,6 +3197,8 @@ impl AcpdEngine {
                 }
                 if valid_settlement
                     && !sess.compacting
+                    && (pc.trigger != crate::acp::CompactionTrigger::Auto
+                        || !sess.auto_compact_halted)
                     && (popped.is_none() || pc.trigger == crate::acp::CompactionTrigger::Manual)
                 {
                     if let Some(steered) = popped.take() {
@@ -3220,6 +3222,7 @@ impl AcpdEngine {
                     && !yielded_to_background
                     && res.stop_reason == crate::acp::StopReason::EndTurn
                     && !sess.compacting
+                    && !sess.auto_compact_halted
                     && sess.compaction_policy.post_turn_auto_compact
                     && sess
                         .compaction_policy
@@ -3378,24 +3381,34 @@ impl AcpdEngine {
         }
         let mut next_after = queued_next;
         if let Some((pc, reservation)) = scheduled_compaction {
-            let compact_completed = matches!(
-                self.execute_session_compaction(
+            let compact_res = self
+                .execute_session_compaction(
                     session_id,
                     pc.instructions,
                     pc.trigger,
                     Some(reservation),
                 )
-                .await,
-                Ok(true)
-            );
-            if pc.auto_continue && compact_completed {
-                let auto_item = QueuedPrompt::auto_continue_after_compaction();
+                .await;
+            let compact_completed = matches!(compact_res, Ok(true));
+            let compact_failed = compact_res.is_err();
+            // Fail-open continuation: when a mid-turn auto-compaction interrupted an in-flight
+            // turn (`auto_continue == true`) and settled as `Failed` (tripping
+            // `auto_compact_halted = true` so it cannot deadloop), still resume the interrupted
+            // turn instead of dropping the user's request silently. `UserCancelled`, `ForceSteer`,
+            // and `AlreadySettledExternally` return `Ok(false)` and never auto-continue.
+            if pc.auto_continue && (compact_completed || compact_failed) {
+                let auto_item = if compact_completed {
+                    QueuedPrompt::auto_continue_after_compaction()
+                } else {
+                    QueuedPrompt::auto_continue_after_compaction_failure()
+                };
                 let continue_gen = {
                     let mut map = self.inner.sessions.lock().await;
                     let can_continue = map.get(session_id).is_some_and(|sess| {
                         sess.steer_buffer.is_empty()
                             && !sess.compacting
                             && sess.state.header.status == SessionStatus::Idle
+                            && (compact_completed || sess.auto_compact_halted)
                     });
                     if can_continue {
                         if let Some(next_gen) =
@@ -3695,9 +3708,10 @@ impl AcpdEngine {
     /// Executes unified session compaction via native RPC (when advertised/configured) with
     /// automatic `-32601` fallback to the provider's `/compact` slash command (`ADR 0004`).
     ///
-    /// Bounded by `TimeoutBudget::compaction` and interruptible via `active_compaction_cancel`
-    /// (`prompt.cancel`, `force_interrupt` steer, `PeerEvent::Closed`, `session.disconnect`),
-    /// with an RAII `CompactionGuard` guaranteeing lock release on panic/abort.
+    /// Optionally bounded by `TimeoutBudget::compaction` (`None` by default) and always
+    /// interruptible via `active_compaction_cancel` (`prompt.cancel`, `force_interrupt` steer,
+    /// `PeerEvent::Closed`, `session.disconnect`), with an RAII `CompactionGuard` guaranteeing
+    /// lock release on panic/abort.
     pub(super) async fn execute_session_compaction(
         &self,
         session_id: &str,
@@ -3777,7 +3791,6 @@ impl AcpdEngine {
             {
                 sess.state.header.status = next_status;
                 sess.state.header.activity_state = AgentActivityState::Working;
-                sess.state.header.updated_at = Some(now);
                 ops.push(TranscriptDeltaOp::StatusUpdate {
                     status: next_status,
                     activity_state: AgentActivityState::Working,
@@ -3813,9 +3826,14 @@ impl AcpdEngine {
             .as_ref()
             .and_then(|m| m.extensions.compaction.rpc_method.clone());
 
-        let compaction_timeout = self.inner.config.runtime.timeouts.compaction;
+        let compaction_timeout_opt = self.inner.config.runtime.timeouts.compaction;
         let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
-        let compaction_timeout_fut = tokio::time::sleep(compaction_timeout);
+        let compaction_timeout_fut = async move {
+            match compaction_timeout_opt {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::pin!(compaction_timeout_fut);
 
         // Phase 1: Ensure live ACP connection directly (never inside `work_task`), so
@@ -3891,7 +3909,9 @@ impl AcpdEngine {
                 None => ConnectPhase::Settled(
                     CompactionOutcome::Failed(AcpdError::Timeout(format!(
                         "session compaction timed out after {}ms",
-                        compaction_timeout.as_millis()
+                        compaction_timeout_opt
+                            .map(|d| d.as_millis())
+                            .unwrap_or_default()
                     ))),
                     true,
                 ),
@@ -4012,7 +4032,9 @@ impl AcpdEngine {
                             (
                                 CompactionOutcome::Failed(AcpdError::Timeout(format!(
                                     "session compaction timed out after {}ms",
-                                    compaction_timeout.as_millis()
+                                    compaction_timeout_opt
+                                        .map(|d| d.as_millis())
+                                        .unwrap_or_default()
                                 ))),
                                 true,
                             )
@@ -4057,7 +4079,9 @@ impl AcpdEngine {
                                                 (
                                                     CompactionOutcome::Failed(AcpdError::Timeout(format!(
                                                         "session compaction timed out after {}ms",
-                                                        compaction_timeout.as_millis()
+                                                        compaction_timeout_opt
+                                                            .map(|d| d.as_millis())
+                                                            .unwrap_or_default()
                                                     ))),
                                                     true,
                                                 )
@@ -4146,6 +4170,17 @@ impl AcpdEngine {
                 drained_approvals = self
                     .drain_pending_approvals_under_sessions_lock(session_id)
                     .await;
+                match &outcome {
+                    CompactionOutcome::Completed(_) => {
+                        sess.auto_compact_halted = false;
+                    }
+                    CompactionOutcome::Failed(_)
+                        if trigger == crate::acp::CompactionTrigger::Auto =>
+                    {
+                        sess.auto_compact_halted = true;
+                    }
+                    _ => {}
+                }
                 let captured_fallback_summary = {
                     let raw = std::mem::take(&mut sess.compaction_summary_buf);
                     let trimmed = raw.trim();
@@ -4272,7 +4307,6 @@ impl AcpdEngine {
                     sess.state.header.activity_state = AgentActivityState::Idle;
                     sess.state.header.has_pending_permission = false;
                     sess.state.header.has_pending_question = false;
-                    sess.state.header.updated_at = Some(now.clone());
                     ops.push(TranscriptDeltaOp::StatusUpdate {
                         status: SessionStatus::Idle,
                         activity_state: AgentActivityState::Idle,
@@ -5026,7 +5060,6 @@ fn cleanup_aborted_compaction(
         sess.state.header.activity_state = AgentActivityState::Error;
         sess.state.header.has_pending_permission = false;
         sess.state.header.has_pending_question = false;
-        sess.state.header.updated_at = Some(now);
         ops.push(TranscriptDeltaOp::StatusUpdate {
             status: SessionStatus::Error,
             activity_state: AgentActivityState::Error,

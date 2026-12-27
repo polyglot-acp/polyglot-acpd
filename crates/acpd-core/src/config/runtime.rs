@@ -21,8 +21,9 @@ pub struct TimeoutBudget {
     pub min_connect_init: Duration,
     /// Timeout for ACP session establishment RPCs (`session/resume`, `session/load`, `session/new`).
     pub session_setup: Duration,
-    /// End-to-end wall-clock timeout for a single `session.compact` pass (RPC or `/compact` fallback).
-    pub compaction: Duration,
+    /// Engine applies this optional wall-clock watchdog to a single `session.compact` pass (`None`
+    /// by default; embedders and liveness/chaos tests inject `Some`).
+    pub compaction: Option<Duration>,
     /// Grace window after cooperative `session/cancel` before force-aborting a hung RPC and tearing
     /// down the unresponsive live transport so the session is guaranteed to unlock.
     pub cancel_grace: Duration,
@@ -67,7 +68,7 @@ impl Default for TimeoutBudget {
             stream_drain_grace: Duration::from_millis(120),
             min_connect_init: Duration::from_secs(5),
             session_setup: Duration::from_secs(30),
-            compaction: Duration::from_secs(120),
+            compaction: None,
             cancel_grace: Duration::from_millis(1500),
             control_rpc: Duration::from_secs(15),
             prompt_turn: None,

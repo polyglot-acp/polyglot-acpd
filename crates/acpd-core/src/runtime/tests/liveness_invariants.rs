@@ -983,7 +983,7 @@ async fn assert_session_recovers_and_accepts_followup(
 #[tokio::test]
 async fn chaos_matrix_timeout_and_peer_eof_unconditionally_recover() {
     let short_timeouts = TimeoutBudget {
-        compaction: Duration::from_millis(80),
+        compaction: Some(Duration::from_millis(80)),
         session_setup: Duration::from_millis(80),
         cancel_grace: Duration::from_millis(40),
         control_rpc: Duration::from_millis(80),
@@ -1135,7 +1135,7 @@ async fn chaos_matrix_timeout_and_peer_eof_unconditionally_recover() {
 #[tokio::test]
 async fn chaos_matrix_cancel_force_steer_and_disconnect_break_every_hang() {
     let long_hang_short_cancel = TimeoutBudget {
-        compaction: Duration::from_secs(30),
+        compaction: Some(Duration::from_secs(30)),
         session_setup: Duration::from_secs(30),
         cancel_grace: Duration::from_millis(50),
         control_rpc: Duration::from_secs(30),
@@ -1404,7 +1404,7 @@ async fn chaos_matrix_cancel_force_steer_and_disconnect_break_every_hang() {
 #[tokio::test]
 async fn chaos_compaction_mid_turn_and_detached_daemon_liveness() {
     let timeouts = TimeoutBudget {
-        compaction: Duration::from_secs(10),
+        compaction: Some(Duration::from_secs(10)),
         session_setup: Duration::from_secs(5),
         cancel_grace: Duration::from_millis(50),
         control_rpc: Duration::from_secs(5),

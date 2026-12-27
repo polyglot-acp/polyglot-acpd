@@ -298,6 +298,17 @@ impl QueuedPrompt {
             before_prompt_evaluated: true,
         }
     }
+
+    /// Builds a deterministic internal continuation prompt dispatched on the same
+    /// ACP session when Track 2 mid-turn auto-compaction fails (fail-open recovery)
+    /// so the interrupted user turn still completes instead of dying silently.
+    pub(super) fn auto_continue_after_compaction_failure() -> Self {
+        Self {
+            id: format!("q_compact_failopen_{}", uuid::Uuid::new_v4().simple()),
+            prompt: "Automatic context compaction at a tool boundary did not complete while working on the previous request. Continue the remaining work directly without repeating already-completed tool actions.".to_string(),
+            ..Self::auto_continue_after_compaction()
+        }
+    }
 }
 
 /// Maximum consecutive Track 2 mid-turn auto-compaction + auto-continue passes
@@ -480,6 +491,10 @@ pub(super) struct ManagedSession {
     pub(super) compaction_tokens_before: Option<u64>,
     /// Context token count at the last auto-compaction trigger (anti-loop guard).
     pub(super) last_auto_compacted_context_used: Option<u64>,
+    /// Session-scoped circuit-breaker tripped when an `Auto` compaction settles as `Failed`,
+    /// suppressing subsequent mid-turn and post-turn automatic compaction triggers until a
+    /// compaction succeeds, `compaction_policy` is explicitly updated, or the session resets.
+    pub(super) auto_compact_halted: bool,
     /// Upstream-advertised effective compaction ceiling, if provided via `usage_update` metadata.
     pub(super) upstream_effective_compact_limit: Option<u64>,
     /// Pending mid-turn compaction awaiting `ToolBoundaryReached` or `session/cancel` settlement.
@@ -562,6 +577,7 @@ impl ManagedSession {
             compaction_summary_buf: String::new(),
             compaction_tokens_before: None,
             last_auto_compacted_context_used: None,
+            auto_compact_halted: false,
             upstream_effective_compact_limit: None,
             pending_compaction: None,
             native_auto_compact_env_injected: false,

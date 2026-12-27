@@ -183,6 +183,8 @@ impl AcpdEngine {
                 sess.state.acp_session_id = None;
                 sess.state.header.is_connected = false;
                 sess.pending_handoff_context = None;
+                sess.last_auto_compacted_context_used = None;
+                sess.auto_compact_halted = false;
 
                 let mut ops = vec![
                     TranscriptDeltaOp::MainlineReset {
