@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://polyglot.dev/schemas/knowledge-v1.schema.json",
+  "title": "Polyglot Unified Knowledge & Session Taxonomy Protocol v1 (ADR 0016)",
+  "description": "Language-agnostic domain and stateless C2C WS relay contract shared across polyglot-acpd (spec & MCP extension schemas), polyglot_core (Dart Desktop & Mobile), polyglot-server (stateless tenant-isolated Hub relay), and polyglot-web (TypeScript).",
+  "type": "object",
+  "required": ["version", "id", "type", "timestamp", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Wire protocol version aligned with Polyglot Node/Hub Protocol v1."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique message identifier for correlation and idempotency."
+    },
+    "type": {
+      "$ref": "#/$defs/KnowledgeMessageType"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC RFC 3339 timestamp."
+    },
+    "nodeId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target Primary Knowledge Authority node ID (for requests) or originating node ID (for responses/notifications)."
+    },
+    "correlationId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Request message ID echoed by responses."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Message-specific payload constrained by envelope type."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "knowledge.snapshot.req" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgeSnapshotRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "knowledge.snapshot.res" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgeSnapshotResponse" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "knowledge.patches.req" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgePatchesRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "knowledge.patches.res" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgePatchesResponse" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "knowledge.patch.commit.req" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgePatchCommitRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "knowledge.patch.commit.res" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgePatchCommitResponse" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "knowledge.changed" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/KnowledgeChangedEvent" } } }
+    }
+  ],
+  "$defs": {
+    "KnowledgeMessageType": {
+      "type": "string",
+      "enum": [
+        "knowledge.snapshot.req",
+        "knowledge.snapshot.res",
+        "knowledge.patches.req",
+        "knowledge.patches.res",
+        "knowledge.patch.commit.req",
+        "knowledge.patch.commit.res",
+        "knowledge.changed"
+      ]
+    },
+    "CurationActor": {
+      "type": "string",
+      "enum": ["user", "agent", "librarian"]
+    },
+    "FolderScope": {
+      "type": "string",
+      "enum": ["isolated", "personalMesh"]
+    },
+    "RetentionState": {
+      "type": "string",
+      "enum": ["active", "parked", "archived"]
+    },
+    "TagStatus": {
+      "type": "string",
+      "enum": ["active", "pruned"]
+    },
+    "SourceAnchor": {
+      "type": "object",
+      "required": ["nodeId", "sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": ["string", "null"] }
+      }
+    },
+    "FolderPolicy": {
+      "type": "object",
+      "required": ["scope", "retention", "autoFile", "radarEligible"],
+      "additionalProperties": false,
+      "properties": {
+        "scope": { "$ref": "#/$defs/FolderScope" },
+        "retention": { "$ref": "#/$defs/RetentionState" },
+        "autoFile": { "type": "boolean" },
+        "radarEligible": { "type": "boolean" }
+      }
+    },
+    "TopicFolder": {
+      "type": "object",
+      "required": ["id", "name", "policy", "anchorTags", "userPinned", "sortOrder", "createdAtMs", "updatedAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "icon": { "type": ["string", "null"] },
+        "colorToken": { "type": ["string", "null"] },
+        "policy": { "$ref": "#/$defs/FolderPolicy" },
+        "anchorTags": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "userPinned": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "updatedAtMs": { "type": "integer", "minimum": 0 },
+        "archivedAtMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "TagEntry": {
+      "type": "object",
+      "required": ["id", "canonicalName", "usageCount", "lastUsedAtMs", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "canonicalName": { "type": "string", "minLength": 1 },
+        "usageCount": { "type": "integer", "minimum": 0 },
+        "lastUsedAtMs": { "type": "integer", "minimum": 0 },
+        "status": { "$ref": "#/$defs/TagStatus" }
+      }
+    },
+    "TagAlias": {
+      "type": "object",
+      "required": ["aliasNormalized", "canonicalTagId", "createdAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "aliasNormalized": { "type": "string", "minLength": 1 },
+        "canonicalTagId": { "type": "string", "minLength": 1 },
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "SessionOverlay": {
+      "type": "object",
+      "required": ["anchor", "topicTags", "userPinned", "updatedBy", "updatedAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "anchor": { "$ref": "#/$defs/SourceAnchor" },
+        "folderId": { "type": ["string", "null"] },
+        "topicTags": { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 5 },
+        "digestSummary": { "type": ["string", "null"], "maxLength": 140 },
+        "userPinned": { "type": "boolean" },
+        "updatedBy": { "$ref": "#/$defs/CurationActor" },
+        "updatedAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "KnowledgeCard": {
+      "type": "object",
+      "description": "Stage 2 Wave 4B Atomic Knowledge Card sharing Stage 1 anchors, folders, and tags.",
+      "required": ["id", "title", "summary", "entities", "topicTags", "anchors", "userPinned", "createdAtMs", "updatedAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "folderId": { "type": ["string", "null"] },
+        "title": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 },
+        "entities": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "topicTags": { "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 5 },
+        "anchors": { "type": "array", "items": { "$ref": "#/$defs/SourceAnchor" }, "minItems": 1 },
+        "scope": { "type": ["string", "null"] },
+        "userPinned": { "type": "boolean" },
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "updatedAtMs": { "type": "integer", "minimum": 0 },
+        "deletedAtMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "KnowledgeEdge": {
+      "type": "object",
+      "description": "Stage 2 typed reversible graph edge between cards/MOCs.",
+      "required": ["id", "fromId", "toId", "kind", "createdBy", "createdAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "fromId": { "type": "string", "minLength": 1 },
+        "toId": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["belongs_to_moc", "related_to", "supersedes", "contradicts"] },
+        "scope": { "type": ["string", "null"] },
+        "createdBy": { "$ref": "#/$defs/CurationActor" },
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "deletedAtMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "CurationOp": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "upsert_folder",
+            "archive_folder",
+            "file_session",
+            "add_session_tags",
+            "remove_session_tags",
+            "upsert_tag",
+            "merge_tag_alias",
+            "prune_tag",
+            "upsert_card",
+            "delete_card",
+            "upsert_edge",
+            "delete_edge"
+          ]
+        }
+      }
+    },
+    "CurationPatch": {
+      "type": "object",
+      "required": ["patchId", "clientOpId", "actor", "deviceId", "baseRev", "ops", "createdAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "patchId": { "type": "string", "minLength": 1 },
+        "clientOpId": { "type": "string", "minLength": 1 },
+        "rev": { "type": ["integer", "null"], "minimum": 0 },
+        "baseRev": { "type": "integer", "minimum": 0 },
+        "expectedRev": { "type": ["integer", "null"], "minimum": 0 },
+        "actor": { "$ref": "#/$defs/CurationActor" },
+        "deviceId": { "type": "string", "minLength": 1 },
+        "ops": { "type": "array", "items": { "$ref": "#/$defs/CurationOp" }, "minItems": 1 },
+        "reason": { "type": ["string", "null"] },
+        "revertsPatchId": { "type": ["string", "null"] },
+        "createdAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "KnowledgeSnapshot": {
+      "type": "object",
+      "required": ["schemaVersion", "rev", "authorityNodeId", "folders", "tags", "aliases", "overlays", "generatedAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "rev": { "type": "integer", "minimum": 0 },
+        "authorityNodeId": { "type": "string" },
+        "folders": { "type": "array", "items": { "$ref": "#/$defs/TopicFolder" } },
+        "tags": { "type": "array", "items": { "$ref": "#/$defs/TagEntry" } },
+        "aliases": { "type": "array", "items": { "$ref": "#/$defs/TagAlias" } },
+        "overlays": { "type": "array", "items": { "$ref": "#/$defs/SessionOverlay" } },
+        "cards": { "type": "array", "items": { "$ref": "#/$defs/KnowledgeCard" } },
+        "edges": { "type": "array", "items": { "$ref": "#/$defs/KnowledgeEdge" } },
+        "generatedAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "KnowledgeSnapshotRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "includePruned": { "type": "boolean" },
+        "includeArchived": { "type": "boolean" }
+      }
+    },
+    "KnowledgeSnapshotResponse": {
+      "type": "object",
+      "required": ["ok", "snapshot"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "snapshot": { "$ref": "#/$defs/KnowledgeSnapshot" }
+      }
+    },
+    "KnowledgePatchesRequest": {
+      "type": "object",
+      "required": ["afterRev"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "afterRev": { "type": "integer", "minimum": 0 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+      }
+    },
+    "KnowledgePatchesResponse": {
+      "type": "object",
+      "required": ["ok", "currentRev", "patches", "requiresSnapshot"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "currentRev": { "type": "integer", "minimum": 0 },
+        "patches": { "type": "array", "items": { "$ref": "#/$defs/CurationPatch" } },
+        "requiresSnapshot": { "type": "boolean" }
+      }
+    },
+    "KnowledgePatchCommitRequest": {
+      "type": "object",
+      "required": ["patch"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "patch": { "$ref": "#/$defs/CurationPatch" }
+      }
+    },
+    "KnowledgePatchCommitResponse": {
+      "type": "object",
+      "required": ["ok", "rev", "duplicate", "appliedOpCount"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "type": "boolean" },
+        "rev": { "type": "integer", "minimum": 0 },
+        "duplicate": { "type": "boolean" },
+        "appliedOpCount": { "type": "integer", "minimum": 0 },
+        "skippedOpCount": { "type": "integer", "minimum": 0 },
+        "conflictCode": { "type": ["string", "null"] },
+        "error": { "type": ["string", "null"] }
+      }
+    },
+    "KnowledgeChangedEvent": {
+      "type": "object",
+      "required": ["authorityNodeId", "rev"],
+      "additionalProperties": false,
+      "properties": {
+        "authorityNodeId": { "type": "string", "minLength": 1 },
+        "rev": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}
