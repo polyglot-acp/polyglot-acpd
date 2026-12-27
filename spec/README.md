@@ -17,15 +17,17 @@ This directory is the language-agnostic source of truth consumed by:
    - Provider runtime management (`providers.upsert`, `providers.remove`, `provider.probe`, `provider.auth`, `provider.logout`)
    - Cross-session orchestration (`orchestration.send_to_session`) and Desktop Host RPCs (`session.shell`, `shell.highlight`, `shell.complete`, `node.skills.list`, `node.file.read`, `node.file.write`, `node.mcp.call`)
 2. [`acp-extensions.schema.json`](acp-extensions.schema.json) — Draft 2020-12 JSON Schema for Standard ACP v1 plus Polyglot's custom RPC & `_meta` extensions (`_session/goal`, `_codex/session/goal_control`, `session/steer`, Grok `_x.ai/*` RPCs & notification aliases, `elicitation/create` & `elicitation/complete`, terminal output deltas, and AIR metadata).
-3. [`providers/`](providers/) — External declarative provider manifests:
+3. [`knowledge-v1.schema.json`](knowledge-v1.schema.json) — Draft 2020-12 JSON Schema for the ADR 0016 Unified Knowledge & Session Taxonomy Substrate (`SourceAnchor`, `TopicFolder`, `FolderPolicy`, `TagEntry`, `TagAlias`, `SessionOverlay`, `CurationPatch`, `KnowledgeSnapshot`, forward-compatible Stage 2 `KnowledgeCard`/`KnowledgeEdge`, and the 7 stateless C2C WS relay envelopes: `knowledge.snapshot.req/res`, `knowledge.patches.req/res`, `knowledge.patch.commit.req/res`, `knowledge.changed`).
+4. [`providers/`](providers/) — External declarative provider manifests:
    - [`antigravity.yaml`](providers/antigravity.yaml)
    - [`codex.yaml`](providers/codex.yaml)
    - [`grok.yaml`](providers/grok.yaml)
-4. [`fixtures/`](fixtures/) — Golden recorded ACP NDJSON streams and Hub Protocol v1 envelopes for cross-language contract tests (no codegen required):
+5. [`fixtures/`](fixtures/) — Golden recorded ACP NDJSON streams and Hub Protocol v1 envelopes for cross-language contract tests (no codegen required):
    - [`agy_session.ndjson`](fixtures/agy_session.ndjson) + [`agy_session.expected.json`](fixtures/agy_session.expected.json)
    - [`extensions_stream.ndjson`](fixtures/extensions_stream.ndjson) + [`extensions_stream.expected.json`](fixtures/extensions_stream.expected.json)
    - [`grouped_config_options.ndjson`](fixtures/grouped_config_options.ndjson) + [`grouped_config_options.expected.json`](fixtures/grouped_config_options.expected.json) — ACP `SessionConfigSelectGroup` grouped, flat, mixed, and `null` `configOptions` conformance fixture
    - [`hub_protocol_v1_golden.json`](fixtures/hub_protocol_v1_golden.json) — schema-validated Hub Protocol v1 request/event fixtures consumed by `polyglot-acpd`, `polyglot-server`, `polyglot-client`, and `polyglot-web` contract tests
+   - [`knowledge_v1_golden.json`](fixtures/knowledge_v1_golden.json) — schema-validated ADR 0016 Knowledge & Taxonomy C2C relay and domain fixtures shared across Rust, Go, Dart, and TypeScript contract tests
 
 ## Cross-Repo Normative Invariants (All 4 Repos)
 
