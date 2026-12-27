@@ -98,6 +98,14 @@
       "type": "string",
       "enum": ["active", "pruned"]
     },
+    "KnowledgeCardKind": {
+      "type": "string",
+      "enum": ["atomic", "moc"]
+    },
+    "KnowledgeEdgeKind": {
+      "type": "string",
+      "enum": ["belongs_to_moc", "related_to", "supersedes", "contradicts"]
+    },
     "SourceAnchor": {
       "type": "object",
       "required": ["nodeId", "sessionId"],
@@ -174,6 +182,86 @@
         "updatedAtMs": { "type": "integer", "minimum": 0 }
       }
     },
+    "KnowledgeCard": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "summary",
+        "entities",
+        "topicTags",
+        "anchors",
+        "userPinned",
+        "createdAtMs",
+        "updatedAtMs"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": {
+          "$ref": "#/$defs/KnowledgeCardKind",
+          "default": "atomic",
+          "description": "Card classification; defaults to \"atomic\" when omitted for compact Stage 1/2 wire parity."
+        },
+        "folderId": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "entities": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 160 }
+        },
+        "topicTags": {
+          "type": "array",
+          "maxItems": 5,
+          "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+        },
+        "anchors": {
+          "type": "array",
+          "maxItems": 24,
+          "items": { "$ref": "#/$defs/SourceAnchor" }
+        },
+        "scope": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "userPinned": { "type": "boolean" },
+        "embeddingModel": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional non-secret embedding model identifier metadata used for local Stage A retrieval (never API keys, tokens, or raw embedding vectors)."
+        },
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "updatedAtMs": { "type": "integer", "minimum": 0 },
+        "deletedAtMs": { "type": ["integer", "null"], "minimum": 0 }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "kind": { "const": "atomic" } }
+          },
+          "then": {
+            "properties": {
+              "anchors": { "minItems": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "KnowledgeEdge": {
+      "type": "object",
+      "required": ["id", "fromId", "toId", "kind", "createdBy", "createdAtMs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "$ref": "#/$defs/KnowledgeEdgeKind" },
+        "scope": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
+        "reason": { "type": ["string", "null"], "minLength": 1, "maxLength": 280 },
+        "createdBy": { "$ref": "#/$defs/CurationActor" },
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "deletedAtMs": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
     "CurationOp": {
       "type": "object",
       "required": ["op"],
@@ -188,7 +276,11 @@
             "remove_session_tags",
             "upsert_tag",
             "merge_tag_alias",
-            "prune_tag"
+            "prune_tag",
+            "upsert_card",
+            "delete_card",
+            "upsert_edge",
+            "delete_edge"
           ]
         }
       }
@@ -223,6 +315,8 @@
         "tags": { "type": "array", "items": { "$ref": "#/$defs/TagEntry" } },
         "aliases": { "type": "array", "items": { "$ref": "#/$defs/TagAlias" } },
         "overlays": { "type": "array", "items": { "$ref": "#/$defs/SessionOverlay" } },
+        "cards": { "type": "array", "items": { "$ref": "#/$defs/KnowledgeCard" } },
+        "edges": { "type": "array", "items": { "$ref": "#/$defs/KnowledgeEdge" } },
         "generatedAtMs": { "type": "integer", "minimum": 0 }
       }
     },
