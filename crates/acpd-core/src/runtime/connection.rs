@@ -946,6 +946,7 @@ impl AcpdEngine {
                                             } else if sess.state.header.status
                                                 == SessionStatus::Running
                                                 && !sess.compacting
+                                                && !sess.auto_compact_halted
                                                 && sess.pending_compaction.is_none()
                                                 && sess.steer_phase == SteerPhase::Idle
                                                 && sess.steer_buffer.is_empty()
@@ -1108,6 +1109,7 @@ impl AcpdEngine {
                                                 && sess.state.header.status
                                                     == SessionStatus::Running
                                                 && !sess.compacting
+                                                && !sess.auto_compact_halted
                                                 && !sess.semantic.has_active_foreground_tools()
                                                 && sess.steer_phase == SteerPhase::Idle
                                                 && sess.steer_buffer.is_empty()
