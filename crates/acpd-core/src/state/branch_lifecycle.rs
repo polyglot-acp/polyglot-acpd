@@ -241,7 +241,6 @@ impl SessionState {
             branch.tags = clean;
         }
         branch.updated_at = Some(now.to_string());
-        self.header.updated_at = Some(now.to_string());
         Some(vec![TranscriptDeltaOp::SideBranchesReplace {
             side_branches: self.side_branches.clone(),
         }])

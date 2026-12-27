@@ -27,7 +27,9 @@ impl SessionState {
         }
         self.header.is_connected = true;
         self.header.is_cold_restored = false;
-        self.header.updated_at = Some(now.to_string());
+        if self.header.updated_at.is_none() {
+            self.header.updated_at = Some(now.to_string());
+        }
         if let Some(tier) = result.tier_name() {
             self.header.active_tier_label = Some(tier);
         }
@@ -93,7 +95,8 @@ impl SessionState {
         update: &ParsedSessionUpdate,
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
-        self.header.updated_at = Some(now.to_string());
+        // Only conversational content updates advance `header.updated_at`; control-plane
+        // metadata/config/usage syncs preserve the existing timestamp.
         match update {
             ParsedSessionUpdate::AvailableCommandsUpdate { commands } => {
                 self.available_commands = commands.clone();
@@ -135,20 +138,28 @@ impl SessionState {
                 tokens_before,
                 tokens_after,
                 error,
-            } => self.apply_compaction_transition(
-                compaction_id.as_deref(),
-                *status,
-                *trigger,
-                summary.clone(),
-                *tokens_before,
-                *tokens_after,
-                error.clone(),
-                now,
-            ),
+            } => {
+                self.header.updated_at = Some(now.to_string());
+                self.apply_compaction_transition(
+                    compaction_id.as_deref(),
+                    *status,
+                    *trigger,
+                    summary.clone(),
+                    *tokens_before,
+                    *tokens_after,
+                    error.clone(),
+                    now,
+                )
+            }
             ParsedSessionUpdate::CompactionSummaryChunk {
                 compaction_id,
                 text,
-            } => self.apply_compaction_summary_chunk(compaction_id.as_deref(), text, now),
+            } => {
+                if !text.is_empty() {
+                    self.header.updated_at = Some(now.to_string());
+                }
+                self.apply_compaction_summary_chunk(compaction_id.as_deref(), text, now)
+            }
             ParsedSessionUpdate::SessionInfoUpdate {
                 title,
                 thread_status: _,
@@ -200,6 +211,7 @@ impl SessionState {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                self.header.updated_at = Some(now.to_string());
                 let mut ops = Vec::new();
                 if let Some(TranscriptEntry::Thought {
                     id,
@@ -247,6 +259,7 @@ impl SessionState {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                self.header.updated_at = Some(now.to_string());
                 let mut ops = Vec::new();
                 if let Some(TranscriptEntry::AssistantMessage {
                     id,
@@ -313,6 +326,7 @@ impl SessionState {
                 raw_output,
                 ..
             } => {
+                self.header.updated_at = Some(now.to_string());
                 let mut ops = self.finalize_streaming_tail(now);
                 let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
                 // If a tool call with the same ID already exists, patch it instead of duplicating.
@@ -400,6 +414,7 @@ impl SessionState {
                 terminal_exit_code,
                 ..
             } => {
+                self.header.updated_at = Some(now.to_string());
                 let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
                 if let Some(TranscriptEntry::ToolCall {
                     id,
@@ -493,6 +508,7 @@ impl SessionState {
                 ops
             }
             ParsedSessionUpdate::Plan { entries } => {
+                self.header.updated_at = Some(now.to_string());
                 self.plan = entries.clone();
                 vec![TranscriptDeltaOp::PlanReplace {
                     entries: entries.clone(),
@@ -544,6 +560,7 @@ impl SessionState {
                 usage,
                 ..
             } => {
+                self.header.updated_at = Some(now.to_string());
                 let mut ops = self.finalize_streaming_tail(now);
                 self.turn_stop_reasons.push(*stop_reason);
                 if let Some(u) = usage {

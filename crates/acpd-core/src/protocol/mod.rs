@@ -41,13 +41,17 @@ pub(super) fn is_false(v: &bool) -> bool {
 pub struct Envelope<T = Value> {
     pub version: u32,
     pub id: String,
+    /// Sender sets this immutable wire discriminator on creation; receivers dispatch on it read-only.
     #[serde(rename = "type")]
     pub message_type: String,
+    /// Sender stamps this UTC RFC 3339 emission time per message; receivers treat it as read-only.
     pub timestamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Responder copies the originating request `id` to pair replies; callers match on it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    /// Sender serializes the message-specific JSON body here; routers forward it read-only until typed dispatch.
     pub payload: T,
 }
 
@@ -93,10 +97,13 @@ impl Envelope<Value> {
 #[serde(rename_all = "camelCase")]
 pub struct AckPayload {
     pub ok: bool,
+    /// Engine sets a short machine-readable outcome label per command; callers treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Engine attaches the post-command session header when applicable; callers treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionHeader>,
+    /// Engine populates command-specific auxiliary fields here; callers read them without mutating engine state.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -105,10 +112,14 @@ pub struct AckPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorPayload {
+    /// Engine sets this stable snake_case error code on command failure; callers branch on it read-only.
     pub code: String,
+    /// Engine provides a human-readable failure diagnostic; clients display it read-only.
     pub message: String,
+    /// Engine sets this flag when retrying the same request may succeed; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub retryable: bool,
+    /// Engine optionally attaches structured error context; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }
@@ -117,6 +128,7 @@ pub struct ErrorPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineLaggedEvent {
+    /// Engine reports how many broadcast envelopes this consumer missed; consumers resync read-only.
     pub skipped: u64,
 }
 

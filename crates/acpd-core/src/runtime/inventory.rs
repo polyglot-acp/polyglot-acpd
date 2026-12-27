@@ -24,7 +24,7 @@ impl AcpdEngine {
     pub async fn build_node_register_envelope(&self) -> Envelope {
         let projects = self.inner.projects.lock().await.clone();
         let agents = self.inner.agents.lock().await.clone();
-        let sessions: Vec<SessionHeader> = self
+        let mut sessions: Vec<SessionHeader> = self
             .inner
             .sessions
             .lock()
@@ -32,6 +32,7 @@ impl AcpdEngine {
             .values()
             .map(|s| s.state.header.clone())
             .collect();
+        sort_session_headers(&mut sessions);
 
         let mut capabilities = NodeCapabilities::default();
         if self.inner.config.node_kind == NodeKind::AcpdDaemon {
@@ -86,7 +87,7 @@ impl AcpdEngine {
         } else {
             Vec::new()
         };
-        let sessions: Vec<SessionHeader> = self
+        let mut sessions: Vec<SessionHeader> = self
             .inner
             .sessions
             .lock()
@@ -94,6 +95,7 @@ impl AcpdEngine {
             .values()
             .map(|s| s.state.header.clone())
             .collect();
+        sort_session_headers(&mut sessions);
         let payload = NodeInventory {
             node_id: self.inner.config.node_id.clone(),
             active_workspace_path: None,
@@ -266,6 +268,30 @@ impl AcpdEngine {
         self.emit_ack(corr_id, Some("project_removed".to_string()), None);
         self.emit(self.build_incremental_inventory_envelope().await);
     }
+}
+
+/// Sorts session headers deterministically by `updated_at` descending (newest first),
+/// breaking ties by `id` ascending.
+pub(super) fn sort_session_headers(sessions: &mut [SessionHeader]) {
+    sessions.sort_by(|a, b| {
+        let ts_a = a
+            .updated_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.to_utc());
+        let ts_b = b
+            .updated_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.to_utc());
+        let time_ord = match (ts_a, ts_b) {
+            (Some(ta), Some(tb)) => tb.cmp(&ta),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.updated_at.as_deref().cmp(&a.updated_at.as_deref()),
+        };
+        time_ord.then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 pub(super) fn probe_agents(manifests: &[ProviderManifest]) -> Vec<AgentDescriptor> {
