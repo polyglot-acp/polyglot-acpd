@@ -15,9 +15,12 @@ use super::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SideBranchStatus {
+    /// Engine marks this side branch active and open for follow-up turns or landing.
     #[default]
     Active,
+    /// Engine marks this side branch landed after committing its summary entry to mainline.
     Landed,
+    /// Engine marks this side branch detached after pruning or a mainline reset.
     Detached,
 }
 
@@ -25,9 +28,12 @@ pub enum SideBranchStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchReturnPolicy {
+    /// Engine automatically lands the side branch onto mainline as soon as its turn completes.
     Direct,
+    /// Engine holds branch output off mainline until the user explicitly lands it.
     #[default]
     Manual,
+    /// Engine lets the orchestrating agent decide whether and when to land branch results.
     AgentDecided,
 }
 
@@ -35,8 +41,11 @@ pub enum BranchReturnPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchLandedBy {
+    /// User explicitly initiated landing via UI or client RPC.
     User,
+    /// Orchestrating agent initiated landing via MCP or orchestration RPC.
     Agent,
+    /// Engine automatically landed the branch under a `Direct` return policy.
     Auto,
 }
 
@@ -44,9 +53,12 @@ pub enum BranchLandedBy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchTurnStatus {
+    /// Engine marks the side branch idle with no active turn running.
     #[default]
     Idle,
+    /// Engine marks the side branch actively executing a turn.
     Running,
+    /// Engine marks the side branch's latest turn terminated in error.
     Error,
 }
 
@@ -60,11 +72,13 @@ pub struct SideBranchRecord {
     pub anchor_entry_id: String,
     /// Engine records the provider profile assigned to this side branch; clients treat it as read-only.
     pub agent_profile_id: String,
+    /// Engine updates this branch lifecycle state (`active`, `landed`, `detached`); clients treat it as read-only.
     #[serde(default)]
     pub status: SideBranchStatus,
     /// Engine records the mainline epoch active when this branch forked; clients treat it as read-only.
     #[serde(default)]
     pub mainline_epoch: u64,
+    /// Caller or user optionally sets a display label for this side branch; engine stores it without advancing `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Caller optionally assigns an isolated worktree directory on fork/broadcast; engine preserves it read-only.
@@ -111,9 +125,12 @@ pub struct SideBranchRecord {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchHandleStatus {
+    /// Engine marks this upstream ACP handle active and eligible for native resume.
     #[default]
     Active,
+    /// Engine marks this handle invalidated after a mainline reset epoch bump.
     Invalidated,
+    /// Engine marks this handle terminally disposed and closed upstream.
     Disposed,
 }
 
@@ -136,6 +153,7 @@ pub struct BranchHandleRecord {
     /// Engine records the last synced entry ID watermark for delta handoff; host persists it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_up_to_entry_id: Option<String>,
+    /// Engine tracks whether this handle is active, invalidated, or disposed; host persists it read-only.
     #[serde(default)]
     pub status: BranchHandleStatus,
 }
@@ -144,9 +162,13 @@ pub struct BranchHandleRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchDisposalReason {
+    /// Engine disposed the upstream handle after landing the side branch onto mainline.
     Landed,
+    /// Engine disposed the upstream handle after pruning the side branch.
     Pruned,
+    /// Engine disposed the upstream handle after a mainline reset detached the branch.
     Detached,
+    /// Engine disposed the temporary upstream handle after summarization finished.
     SummaryComplete,
 }
 
@@ -154,9 +176,13 @@ pub enum BranchDisposalReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchDisposalOutcome {
+    /// Provider confirmed deletion of the upstream ACP session.
     Deleted,
+    /// Engine closed the transport without deleting because only local teardown applied.
     ClosedOnly,
+    /// Engine skipped upstream deletion because the provider does not advertise `session/delete`.
     SkippedUnsupported,
+    /// Provider returned an error when engine attempted upstream `session/delete`.
     Failed,
 }
 
@@ -164,8 +190,10 @@ pub enum BranchDisposalOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMainlineResetRequest {
+    /// Hub optionally routes this command to the target node ID; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Client identifies the session whose mainline should be rewound; engine validates it read-only.
     pub session_id: String,
     /// Client selects the mainline entry ID to rewind back to; engine detaches entries after it.
     pub anchor_entry_id: String,
@@ -181,6 +209,7 @@ pub struct SessionMainlineResetRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMainlineResetResult {
+    /// Engine echoes the reset session ID; clients treat it as read-only.
     pub session_id: String,
     /// Engine echoes the anchor entry ID used for the reset; clients treat it as read-only.
     pub anchor_entry_id: String,
@@ -209,6 +238,7 @@ pub struct SessionMainlineResetResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMainlineUndoResetRequest {
+    /// Client identifies the session whose last mainline reset should be undone; engine validates it read-only.
     pub session_id: String,
 }
 
@@ -216,6 +246,7 @@ pub struct SessionMainlineUndoResetRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchDisposeRequest {
+    /// Caller identifies the owning session ID; engine scopes disposal to it.
     pub session_id: String,
     /// Caller identifies the side-branch ID whose upstream ACP handle should be disposed; engine disposes it.
     pub branch_id: String,
@@ -230,6 +261,7 @@ pub struct SessionBranchDisposeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchDisposedEvent {
+    /// Engine echoes the owning session ID; clients and host treat it as read-only.
     pub session_id: String,
     /// Engine identifies the disposed side-branch ID; clients and host treat it as read-only.
     pub branch_id: String,
@@ -275,6 +307,7 @@ pub struct ProviderAffinityRecord {
 pub struct BranchTargetSpec {
     /// Caller selects the provider profile ID to run in this spawned branch; engine validates it read-only.
     pub agent_profile_id: String,
+    /// Caller optionally assigns an initial display label for this spawned branch; engine stores it verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Caller optionally assigns an isolated Git worktree directory for this branch; engine uses it on spawn.
@@ -292,8 +325,10 @@ pub struct BranchTargetSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchBroadcastRequest {
+    /// Hub optionally routes this broadcast to the owning node ID; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Caller identifies the parent session to fan out side branches from; engine validates it read-only.
     pub session_id: String,
     /// Caller supplies the prompt broadcast to every spawned branch target; engine dispatches it to each branch.
     pub prompt: String,
@@ -349,6 +384,7 @@ impl SessionBranchBroadcastRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchBroadcastResult {
+    /// Engine echoes the parent session ID; clients treat it as read-only.
     pub session_id: String,
     /// Engine reports the resolved mainline anchor entry ID; clients treat it as read-only.
     pub anchor_entry_id: String,
@@ -362,6 +398,7 @@ pub struct SessionBranchBroadcastResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchForkRequest {
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller selects the mainline entry ID where the new side branch attaches; engine validates it read-only.
     pub anchor_entry_id: String,
@@ -370,6 +407,7 @@ pub struct SessionBranchForkRequest {
     /// Caller optionally supplies an immediate opening prompt for the forked branch; engine runs it if non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Caller optionally assigns an initial display label for the forked branch; engine stores it verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Caller optionally assigns an isolated Git worktree directory for this branch; engine uses it on spawn.
@@ -405,8 +443,10 @@ pub struct SessionBranchForkRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandRequest {
+    /// Hub optionally routes this command to the owning node ID; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller selects the side-branch ID to land onto mainline; engine commits its summary entry.
     pub branch_id: String,
@@ -440,6 +480,7 @@ pub struct SessionBranchLandRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandResult {
+    /// Engine echoes the owning session ID; clients treat it as read-only.
     pub session_id: String,
     /// Engine echoes the landed side-branch ID; clients treat it as read-only.
     pub branch_id: String,
@@ -470,8 +511,10 @@ pub struct SessionBranchLandResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandBatchRequest {
+    /// Hub optionally routes this command to the owning node ID; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller lists the ordered side-branch IDs to land atomically; engine validates and lands them together.
     pub branch_ids: Vec<String>,
@@ -525,6 +568,7 @@ pub struct SessionBranchLandBatchItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchLandBatchResult {
+    /// Engine echoes the owning session ID; clients treat it as read-only.
     pub session_id: String,
     /// Engine reports the post-batch mainline epoch; clients treat it as read-only.
     pub mainline_epoch: u64,
@@ -539,8 +583,10 @@ pub struct SessionBranchLandBatchResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchCancelRequest {
+    /// Hub optionally routes this cancel command to the owning node ID; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller identifies the side branch whose active turn should be cancelled; engine interrupts only that branch.
     pub branch_id: String,
@@ -550,6 +596,7 @@ pub struct SessionBranchCancelRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchPruneRequest {
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller identifies the side branch to soft-detach and dispose; engine marks it `Detached`.
     pub branch_id: String,
@@ -566,6 +613,7 @@ pub struct SideBranchSummaryIndex {
     pub branch_id: String,
     /// Engine reports the provider profile assigned to this sibling branch; callers treat it as read-only.
     pub agent_profile_id: String,
+    /// Engine reports the sibling branch lifecycle state; callers treat it as read-only.
     pub status: SideBranchStatus,
     /// Engine reports the mainline anchor entry ID for this sibling branch; callers treat it as read-only.
     pub anchor_entry_id: String,
@@ -587,6 +635,7 @@ pub struct SideBranchSummaryIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchPeekRequest {
+    /// Caller identifies the owning session ID to inspect; engine reads it read-only.
     pub session_id: String,
     /// Caller optionally identifies the requesting side branch so it can be excluded from sibling summaries; engine reads it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,6 +655,7 @@ pub struct SessionBranchPeekRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchPeekResult {
+    /// Engine echoes the inspected session ID; callers treat it as read-only.
     pub session_id: String,
     /// Engine reports the current mainline epoch at peek time; callers treat it as read-only.
     pub mainline_epoch: u64,
@@ -624,6 +674,7 @@ pub struct SessionBranchPeekResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchSendRequest {
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller identifies the target side branch to continue; engine appends the follow-up turn to it.
     pub branch_id: String,
@@ -647,9 +698,11 @@ pub struct SessionBranchSendRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchUpdateRequest {
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller identifies the side branch whose curation metadata should be updated; engine mutates it without advancing `header.updated_at`.
     pub branch_id: String,
+    /// Caller optionally updates the branch display label; engine stores it while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Caller optionally updates the branch pin flag; engine stores it while preserving `header.updated_at`.
@@ -664,6 +717,7 @@ pub struct SessionBranchUpdateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBranchRestoreRequest {
+    /// Caller identifies the owning session ID; engine validates it read-only.
     pub session_id: String,
     /// Caller identifies the detached side branch to restore; engine reactivates the branch and its entries.
     pub branch_id: String,

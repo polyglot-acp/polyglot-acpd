@@ -13,7 +13,9 @@ use super::SessionHeader;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
+    /// Desktop host embedding `acpd-core` inside the Polyglot desktop application.
     Desktop,
+    /// Standalone headless `acpd-daemon` worker running on a local or remote host.
     AcpdDaemon,
 }
 
@@ -21,11 +23,17 @@ pub enum NodeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformKind {
+    /// Microsoft Windows runtime platform.
     Windows,
+    /// Apple macOS runtime platform.
     Macos,
+    /// Linux runtime platform.
     Linux,
+    /// Apple iOS mobile client platform.
     Ios,
+    /// Android mobile client platform.
     Android,
+    /// Web browser client platform.
     Web,
 }
 
@@ -33,9 +41,13 @@ pub enum PlatformKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProviderKind {
+    /// Google Antigravity ACP provider family.
     Antigravity,
+    /// OpenAI Codex ACP provider family.
     Codex,
+    /// xAI Grok ACP provider family.
     Grok,
+    /// User-registered custom ACP provider family.
     #[default]
     Custom,
 }
@@ -44,8 +56,11 @@ pub enum AgentProviderKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentAuthStatus {
+    /// Node verified that the local provider CLI is authenticated and ready.
     SignedIn,
+    /// Node detected that the local provider CLI requires authentication.
     NotSignedIn,
+    /// Node has not yet determined the provider's authentication readiness.
     #[default]
     Unknown,
 }
@@ -54,7 +69,9 @@ pub enum AgentAuthStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDescriptor {
+    /// Engine populates this stable provider manifest ID; clients reference it read-only.
     pub id: String,
+    /// Engine populates this human-readable provider display name; clients render it read-only.
     pub name: String,
     /// Engine populates this provider family from the loaded manifest; clients treat it as read-only.
     pub provider_kind: AgentProviderKind,
@@ -127,8 +144,11 @@ impl Default for NodeCapabilities {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeRegister {
+    /// Node supplies its stable unique node identifier on connect; Hub indexes the node under it read-only.
     pub node_id: String,
+    /// Node supplies its human-readable node display name on connect; Hub and clients display it read-only.
     pub name: String,
+    /// Node reports whether it is a desktop host or headless daemon; Hub and clients treat it as read-only.
     pub kind: NodeKind,
     /// Node reports its OS runtime family on connect; Hub and clients treat it as read-only.
     pub platform: PlatformKind,
@@ -166,7 +186,9 @@ pub struct NodeRegister {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeHeartbeat {
+    /// Node identifies itself on each periodic heartbeat; Hub matches the active connection read-only.
     pub node_id: String,
+    /// Node reports its current operational health state; Hub and clients treat it as read-only.
     pub status: NodeStatus,
     /// Engine computes elapsed seconds since startup on each heartbeat; Hub and clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,9 +208,12 @@ pub struct NodeHeartbeat {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
+    /// Node is healthy and accepting new sessions and commands.
     #[default]
     Online,
+    /// Node is connected with impaired local dependencies or partial functionality.
     Degraded,
+    /// Node is shutting down or draining in-flight work without accepting new turns.
     Draining,
 }
 
@@ -196,8 +221,11 @@ pub enum NodeStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceKind {
+    /// Primary checkout root directory of a project.
     Main,
+    /// Secondary Git worktree linked to the project's common repository.
     Worktree,
+    /// Non-worktree auxiliary folder manually linked to the project.
     LinkedFolder,
 }
 
@@ -207,6 +235,7 @@ pub enum WorkspaceKind {
 pub struct GitWorktreeEntry {
     /// Host discovers this filesystem checkout path on the owning node; clients treat it as read-only.
     pub path: String,
+    /// Host classifies whether this workspace is the main checkout, a worktree, or a linked folder; clients treat it as read-only.
     pub kind: WorkspaceKind,
     /// Host populates the checked-out Git branch name when attached; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,9 +258,11 @@ pub struct GitWorktreeEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRecord {
+    /// Engine or host assigns this stable project identifier on registration; clients reference it read-only.
     pub id: String,
     /// Host or engine stores the canonical filesystem root path from `projects.add`; clients treat it as read-only.
     pub root_path: String,
+    /// User optionally assigns a custom project name via `projects.add` or `projects.update`; engine persists it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Engine derives this label from explicit `name` or the root directory basename; clients treat it as read-only.
@@ -259,6 +290,7 @@ pub struct ProjectRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeInventory {
+    /// Node identifies the inventory owner on emission; Hub indexes projects and sessions under it read-only.
     pub node_id: String,
     /// Host optionally reports the active workspace path on this node; Hub and clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,8 +311,11 @@ pub struct NodeInventory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKind {
+    /// Upstream ACP tool permission prompt requiring option selection or cancellation.
     Permission,
+    /// Interactive elicitation question prompt requesting structured user input.
     Question,
+    /// Cross-session prompt dispatch policy approval request.
     CrossSessionDispatch,
 }
 
@@ -292,17 +327,26 @@ pub enum ApprovalKind {
     rename_all_fields = "camelCase"
 )]
 pub enum ApprovalOutcome {
+    /// Client selected one of the provider's offered permission options.
     PermissionSelected {
+        /// Client supplies the chosen `PermissionOption::option_id`; engine forwards it to the provider.
         option_id: String,
     },
+    /// Client cancelled or dismissed the permission prompt without selecting an option.
     PermissionCancelled,
+    /// Client accepted an interactive elicitation prompt with optional structured answers.
     ElicitationAccept {
+        /// Client supplies structured field answers keyed by schema property name; engine forwards them read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<BTreeMap<String, Value>>,
     },
+    /// Client explicitly declined the interactive elicitation prompt.
     ElicitationDecline,
+    /// Client cancelled the interactive elicitation prompt without answering.
     ElicitationCancel,
+    /// Client selected a cross-session dispatch policy decision.
     CrossSessionDecision {
+        /// Client supplies the chosen cross-session policy action; engine enforces and optionally persists it.
         decision: CrossSessionApprovalDecision,
     },
 }
@@ -311,9 +355,13 @@ pub enum ApprovalOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossSessionApprovalDecision {
+    /// Authorizes only the single pending cross-session dispatch.
     AllowOnce,
+    /// Authorizes future dispatches targeting sessions in the same project.
     AllowSameProject,
+    /// Authorizes all future cross-session dispatches from this caller.
     AllowAll,
+    /// Rejects the pending cross-session dispatch.
     Deny,
 }
 
@@ -327,8 +375,10 @@ pub struct PendingPermissionPayload {
     /// Engine extracts the requested tool name when present; clients display it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Engine extracts the upstream tool call title when present; clients display it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Engine extracts the upstream tool call kind when present; clients display it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Engine builds a bounded shell or argument preview string for user review; clients display it read-only.
@@ -346,6 +396,7 @@ pub struct PendingPermissionPayload {
 pub struct ApprovalDecideRequest {
     /// Client echoes the `approval_id` from `approval.requested`; engine resolves it at most once.
     pub approval_id: String,
+    /// Client echoes the session ID owning this approval; Hub and engine route the decision read-only.
     pub session_id: String,
     /// Client or Hub stamps the deciding device ID for audit attribution; engine echoes it in `approval.resolved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,8 +411,10 @@ pub struct ApprovalDecideRequest {
 pub struct ApprovalResolvedEvent {
     /// Engine echoes the resolved approval's unique ID; clients dismiss matching prompts read-only.
     pub approval_id: String,
+    /// Engine or Hub optionally stamps the owning node ID; clients correlate it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Engine echoes the session ID owning the resolved approval; clients clear matching prompts read-only.
     pub session_id: String,
     /// Engine records which device won single-winner arbitration; clients display it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,7 +432,9 @@ pub struct ApprovalResolvedEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUpdateRequest {
+    /// Client identifies the registered project ID to update; engine locates it read-only.
     pub project_id: String,
+    /// Client optionally supplies an updated custom display name for the project; engine stores it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Client supplies an updated pin state for the project; engine applies it without touching session timestamps.
@@ -391,7 +446,9 @@ pub struct ProjectUpdateRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderUpsertRequest {
+    /// Host assigns this stable provider manifest ID; engine upserts the manifest under it.
     pub id: String,
+    /// Host assigns this human-readable provider display name; engine exposes it in `AgentDescriptor`.
     pub name: String,
     /// Host specifies the executable name or path used to spawn this ACP provider; engine stores it read-only until next upsert.
     pub command: String,
@@ -517,12 +574,15 @@ pub struct ProviderQueryRequest {
 pub struct ApprovalRequestedEvent {
     /// Engine mints this unique approval correlation ID; clients echo it verbatim in `approval.decide`.
     pub approval_id: String,
+    /// Engine or Hub optionally stamps the owning node ID; clients correlate it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Engine identifies the session awaiting approval; clients route and display it read-only.
     pub session_id: String,
     /// Engine sets the originating side-branch ID when a branch requested approval; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
+    /// Engine classifies the approval prompt category; clients choose the matching prompt UI read-only.
     pub kind: ApprovalKind,
     /// Engine stamps the UTC RFC 3339 time when the approval arrived; clients treat it as read-only.
     pub received_at: String,
@@ -543,6 +603,7 @@ pub struct ApprovalRequestedEvent {
 pub struct ProjectAddRequest {
     /// Client supplies the absolute filesystem root directory to register; engine stores it verbatim.
     pub root_path: String,
+    /// Client optionally supplies an initial custom display name for the project; engine falls back to the directory basename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -551,6 +612,7 @@ pub struct ProjectAddRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRemoveRequest {
+    /// Client identifies the registered project ID to remove; engine unregisters it without deleting files on disk.
     pub project_id: String,
 }
 
@@ -558,6 +620,7 @@ pub struct ProjectRemoveRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeFileTransferInitRequest {
+    /// Client optionally targets a specific node ID; Hub routes the init request read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     /// Client mints a unique transfer ID for chunk correlation; engine tracks staged transfer state under it.
@@ -565,6 +628,7 @@ pub struct NodeFileTransferInitRequest {
     /// Client optionally declares transfer direction (`upload`/`download`); engine validates it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+    /// Client optionally associates this staged transfer with a session ID; engine scopes staging metadata to it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Client optionally specifies the target workspace directory for staging; engine validates and scopes writes inside it.
@@ -592,6 +656,7 @@ pub struct NodeFileTransferInitRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeFileTransferChunkRequest {
+    /// Client optionally targets a specific node ID; Hub routes the chunk request read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     /// Client echoes the `transfer_id` from init; engine appends the chunk to that staged transfer.
@@ -609,6 +674,7 @@ pub struct NodeFileTransferChunkRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeFileTransferCommitRequest {
+    /// Client optionally targets a specific node ID; Hub routes the commit request read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     /// Client echoes the `transfer_id` to finalize; engine validates and commits the staged file.
@@ -622,6 +688,7 @@ pub struct NodeFileTransferCommitRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeFileTransferAbortRequest {
+    /// Client optionally targets a specific node ID; Hub routes the abort request read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     /// Client echoes the `transfer_id` to cancel; engine discards the staged transfer and temp file.

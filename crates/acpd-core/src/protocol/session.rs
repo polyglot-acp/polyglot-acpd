@@ -20,9 +20,12 @@ use super::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptDispatchMode {
+    /// Runs the prompt immediately on an idle session or rejects/queues according to caller policy.
     #[default]
     Normal,
+    /// Injects mid-turn steering into an active turn via native steer or graceful boundary buffering.
     Steer,
+    /// Appends the prompt to the session's FIFO prompt queue without interrupting an active turn.
     Enqueue,
 }
 
@@ -30,6 +33,7 @@ pub enum PromptDispatchMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptSendRequest {
+    /// Client identifies the target session ID to receive this prompt; engine routes the turn to it.
     pub session_id: String,
     /// Client supplies the user's prompt text for this turn; engine appends it as a `UserPrompt` entry and advances `updated_at`.
     pub prompt: String,
@@ -118,15 +122,19 @@ pub struct SendToSessionRequest {
     /// Caller optionally targets a specific remote node ID; Hub routes the dispatch read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node_id: Option<String>,
+    /// Caller optionally targets an existing session ID; engine implicitly creates a child session when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Caller optionally links an implicitly created target session to a project ID; engine stores it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Caller optionally specifies the workspace path when implicitly creating a target session; engine applies it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+    /// Caller optionally selects the provider manifest ID for implicit target creation; engine falls back to the caller's agent when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Caller optionally assigns an initial title on implicit target creation; engine preserves it verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Caller optionally overrides permission bypass on implicit target creation (`ADR 0005`); engine inherits caller settings when `None`.
@@ -164,17 +172,22 @@ pub struct SendToSessionRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCreateRequest {
+    /// Client optionally targets a specific node ID; Hub routes session creation read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Host optionally pre-assigns the new session ID; engine mints a fresh ID when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Host or client optionally links the new session to a registered project ID; engine stores it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Host or client sets the initial working directory for the new session; engine stores it on `SessionHeader`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+    /// Client optionally selects the initial provider manifest ID; engine falls back to the default provider when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Client optionally assigns an initial session title; engine preserves it verbatim and sets `custom_title`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Client optionally sets the preferred initial model ID; engine projects it onto config options.
@@ -231,13 +244,17 @@ pub struct SessionCreateRequest {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHydrateRequest {
+    /// Host supplies the persisted session ID to hydrate; engine loads the cold session under it verbatim.
     pub session_id: String,
+    /// Host restores the persisted project ID link when present; engine stores it verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Host restores the persisted working directory path; engine loads it verbatim without advancing `updated_at`.
     #[serde(default)]
     pub workspace_path: String,
+    /// Host restores the persisted provider manifest ID; engine binds the hydrated session to it verbatim.
     pub agent_id: String,
+    /// Host restores the persisted session display title; engine loads it verbatim without advancing `updated_at`.
     #[serde(default)]
     pub title: String,
     /// Host restores an explicit user-assigned title; engine preserves it verbatim and blocks auto-title overwrites.
@@ -330,7 +347,9 @@ pub struct SessionHydrateRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUpdateRequest {
+    /// Host or client identifies the session ID to update; engine applies metadata changes without advancing `updated_at`.
     pub session_id: String,
+    /// Host or client optionally updates the session title; engine sets `title` and `custom_title` while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Host or client updates the pin flag; engine stores it while preserving `header.updated_at`.
@@ -372,6 +391,7 @@ pub struct SessionUpdateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionIdRequest {
+    /// Client identifies the target session ID to delete; engine tears down and removes it.
     pub session_id: String,
 }
 
@@ -383,6 +403,7 @@ pub struct SessionIdRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDisconnectRequest {
+    /// Host or client identifies the target session ID to disconnect; engine stops its live provider process.
     pub session_id: String,
     /// Host sets this flag to remove the cold session from memory after disconnecting; engine preserves `updated_at` on idle disconnect.
     #[serde(default)]
@@ -395,15 +416,19 @@ pub struct SessionDisconnectRequest {
 pub struct SessionForkRequest {
     /// Client selects the existing session to fork from; engine reads its transcript and settings read-only.
     pub source_session_id: String,
+    /// Host optionally pre-assigns the forked session ID; engine mints a fresh ID when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Client optionally overrides the provider manifest ID for the fork; engine inherits the source agent when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Client optionally sets an explicit title for the fork; engine derives a forked title when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Client optionally overrides the forked session's workspace path; engine inherits the source workspace when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+    /// Client optionally overrides the forked session's project ID; engine inherits the source project when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Client optionally supplies a pre-built handoff summary; engine derives one from the source transcript when `None`.
@@ -424,6 +449,7 @@ pub struct SessionForkRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSwitchProviderRequest {
+    /// Client identifies the target session ID to switch providers on; engine updates that session in place.
     pub session_id: String,
     /// Client selects the destination provider ID; engine switches `header.agent_id` and records a `ProviderHandoff` entry.
     pub target_agent_id: String,
@@ -454,6 +480,7 @@ pub struct SessionSwitchProviderRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCompactRequest {
+    /// Client identifies the target session ID to compact; engine runs compaction on that session.
     pub session_id: String,
     /// Client optionally supplies focus guidance forwarded to `/compact` or native compaction RPC; engine reads it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,6 +494,7 @@ pub struct SessionCompactRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionGoalControlRequest {
+    /// Client identifies the target session ID for goal control; engine routes the command to it.
     pub session_id: String,
     /// Client selects the goal control verb (e.g. `set`, `clear`, `pause`); engine forwards it to the provider.
     pub action: String,
@@ -482,6 +510,7 @@ pub struct SessionGoalControlRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionEntryAppendRequest {
+    /// Host identifies the target session ID to append or upsert into; engine mutates that session's transcript.
     pub session_id: String,
     /// Host supplies the transcript entry to record; engine appends or upserts it and advances `header.updated_at`.
     pub entry: TranscriptEntry,
@@ -494,6 +523,7 @@ pub struct SessionEntryAppendRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDiffsReadRequest {
+    /// Client identifies the target session ID whose tool diffs should be read; engine inspects it read-only.
     pub session_id: String,
     /// Client optionally restricts returned diffs to one file path; engine filters read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,6 +551,7 @@ pub struct SessionDiffRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDiffsResult {
+    /// Engine echoes the queried session ID; clients correlate it read-only.
     pub session_id: String,
     /// Engine returns ordered active mainline file diffs for the session; clients treat them as read-only.
     pub diffs: Vec<SessionDiffRecord>,
@@ -530,12 +561,14 @@ pub struct SessionDiffsResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptQueueControlRequest {
+    /// Client identifies the target session ID whose FIFO prompt queue to control; engine mutates that queue.
     pub session_id: String,
     /// Client selects the queue operation (`pause`, `resume`, `edit`, `remove`, `clear`, `send_now`); engine executes it.
     pub action: String,
     /// Client identifies the target queued item ID for `edit`, `remove`, or `send_now`; engine validates it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    /// Client optionally supplies replacement prompt text when editing a queued item; engine stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Client optionally supplies replacement multimodal blocks when editing a queued prompt; engine stores them.
@@ -553,8 +586,10 @@ pub struct PromptQueueControlRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfigSetRequest {
+    /// Client optionally targets a specific node ID; Hub routes the config update read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Client identifies the target session ID whose config option to set; engine applies it without advancing `updated_at`.
     pub session_id: String,
     /// Client selects the ACP config option ID (e.g. `model`, `mode`, `thought_level`); engine applies it without advancing `updated_at`.
     pub config_id: String,
@@ -566,8 +601,10 @@ pub struct SessionConfigSetRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSubscribeRequest {
+    /// Client optionally targets a specific node ID; Hub routes the subscription read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Client identifies the session ID to subscribe to; engine replays missed deltas or emits a full snapshot.
     pub session_id: String,
     /// Client optionally supplies its last applied delta sequence number; engine replays missed deltas or emits a full snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,8 +618,10 @@ pub struct SessionSubscribeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUnsubscribeRequest {
+    /// Client optionally targets a specific node ID; Hub routes the unsubscription read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Client identifies the session ID to unsubscribe from; engine stops forwarding its deltas to that caller.
     pub session_id: String,
 }
 
@@ -592,6 +631,7 @@ pub struct SessionUnsubscribeRequest {
 pub struct SessionSnapshotEvent {
     /// Engine snapshots the authoritative session header at `seq`; clients treat it as read-only.
     pub header: SessionHeader,
+    /// Engine stamps the exact delta sequence watermark represented by this snapshot; clients apply only deltas with higher `seq`.
     pub seq: u64,
     /// Engine snapshots the ordered transcript entries up to `seq`; clients apply subsequent deltas on top read-only.
     #[serde(default)]
@@ -656,8 +696,10 @@ pub struct SessionSnapshotEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptCancelRequest {
+    /// Client optionally targets a specific node ID; Hub routes the cancel request read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Client identifies the session ID whose active turn should be cancelled; engine sends ACP `session/cancel`.
     pub session_id: String,
 }
 
@@ -669,8 +711,10 @@ pub struct PromptCancelRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBackgroundTaskCancelRequest {
+    /// Client optionally targets a specific node ID; Hub routes the cancel request read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// Client identifies the parent session ID owning the background task; engine locates that session read-only.
     pub session_id: String,
     /// Client identifies the detached background task ID to stop; engine cancels only that task.
     pub task_id: String,
@@ -684,8 +728,11 @@ pub struct SessionBackgroundTaskCancelRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildCompletionStatus {
+    /// Child session turn finished normally without error or cancellation.
     Completed,
+    /// Child session turn terminated with a runtime or provider error.
     Failed,
+    /// Child session turn was explicitly cancelled before completion.
     Cancelled,
 }
 
@@ -725,9 +772,12 @@ pub struct ChildCompletedEvent {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSearchScope {
+    /// Searches only active mainline transcript entries outside side branches.
     #[default]
     Mainline,
+    /// Searches only transcript entries belonging to side branches.
     Branch,
+    /// Searches all active transcript entries across both mainline and side branches.
     AllActive,
 }
 
@@ -759,6 +809,7 @@ fn default_search_limit() -> usize {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchHit {
+    /// Engine identifies the session containing this search hit; clients navigate to it read-only.
     pub session_id: String,
     /// Engine identifies the matching transcript entry ID; clients navigate to it read-only.
     pub entry_id: String,

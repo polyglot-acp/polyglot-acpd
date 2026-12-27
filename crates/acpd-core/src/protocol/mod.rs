@@ -1,5 +1,7 @@
 //! Top-contract Polyglot Node/Hub Protocol v1 types (`spec/hub-protocol-v1.schema.json`).
 
+#![deny(missing_docs)]
+
 mod branch;
 mod command;
 mod hook;
@@ -39,13 +41,16 @@ pub(super) fn is_false(v: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Envelope<T = Value> {
+    /// Sender sets the Hub Protocol schema version (`HUB_PROTOCOL_VERSION`); receivers validate it read-only.
     pub version: u32,
+    /// Sender mints a unique message identifier per envelope; responders echo it in `correlation_id`.
     pub id: String,
     /// Sender sets this immutable wire discriminator on creation; receivers dispatch on it read-only.
     #[serde(rename = "type")]
     pub message_type: String,
     /// Sender stamps this UTC RFC 3339 emission time per message; receivers treat it as read-only.
     pub timestamp: String,
+    /// Sender or Hub stamps the owning node ID for routing; receivers treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     /// Responder copies the originating request `id` to pair replies; callers match on it read-only.
@@ -96,6 +101,7 @@ impl Envelope<Value> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AckPayload {
+    /// Engine sets this flag to `true` when the correlated command succeeded; callers treat it as read-only.
     pub ok: bool,
     /// Engine sets a short machine-readable outcome label per command; callers treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
