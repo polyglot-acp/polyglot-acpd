@@ -31,49 +31,69 @@ pub enum PromptDispatchMode {
 #[serde(rename_all = "camelCase")]
 pub struct PromptSendRequest {
     pub session_id: String,
+    /// Client supplies the user's prompt text for this turn; engine appends it as a `UserPrompt` entry and advances `updated_at`.
     pub prompt: String,
+    /// Client optionally supplies pre-built multimodal ACP content blocks; engine forwards them to the turn without persisting raw binaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<ContentBlock>,
+    /// Client supplies composer attachments for this turn; engine strips binary bytes into `PromptAttachmentSummary`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachmentInput>,
+    /// Client optionally attaches an invoked slash-skill badge label; engine stores and echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoked_skill_label: Option<String>,
+    /// Client optionally supplies a compatibility notice displayed on the user entry; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_notice: Option<String>,
+    /// Client optionally tags the workflow mode active when sending; engine preserves it on queued prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_mode_name: Option<String>,
+    /// Client selects `normal`, `steer`, or `enqueue` dispatch behavior; engine routes the prompt accordingly.
     #[serde(default)]
     pub dispatch_mode: PromptDispatchMode,
+    /// Client optionally supplies an idempotency key per send; engine echoes it read-only in acks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+    /// Client optionally identifies the sending device name; engine persists it on the `UserPrompt` entry read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_device_name: Option<String>,
+    /// Orchestration caller sets the originating node ID for cross-session dispatch; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_node_id: Option<String>,
+    /// Orchestration caller sets the originating session ID for cross-session dispatch; engine echoes it on the `UserPrompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
+    /// Orchestration caller sets the originating session title for attribution; engine echoes it on the `UserPrompt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_title: Option<String>,
+    /// Orchestration caller increments recursion depth on delegated prompts; engine enforces depth limits read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_depth: Option<u32>,
+    /// Orchestration caller appends ancestor session IDs for cycle detection; engine validates it read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
-    /// Explicit per-turn opt-in authorizing parent LLM auto-wakeup on `orchestration.child_completed`
-    /// (`TD-002a`). When `None`, inherits the session default (`false` unless explicitly opted in).
+    /// Caller optionally authorizes parent LLM auto-wakeup on `orchestration.child_completed` (`TD-002a`); engine inherits the session default when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_parent_on_complete: Option<bool>,
+    /// Host optionally refreshes per-session MCP server definitions before this turn; engine applies them on next spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
+    /// Host optionally refreshes the session system prompt before this turn; engine applies it on next spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Value>,
+    /// Host optionally refreshes environment overrides before this turn; engine applies them on next spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_overrides: Option<BTreeMap<String, String>>,
+    /// Host optionally updates permission bypass mode for this session before dispatching the turn; engine enforces it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_permissions: Option<bool>,
+    /// Client supplies temporary ACP config overrides to apply before this turn; engine applies them transiently.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_overrides: BTreeMap<String, String>,
+    /// Client supplies ACP config values to restore after this turn settles; engine applies them on settlement.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restore_config_after_turn: BTreeMap<String, String>,
+    /// Client sets this flag to hard-cancel an active turn or compaction before running this prompt; engine honors it once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_interrupt: bool,
 }
@@ -89,49 +109,53 @@ pub struct PromptSendRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendToSessionRequest {
+    /// Caller supplies its owning node ID for cross-node completion routing; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_node_id: Option<String>,
+    /// Caller supplies its session ID for parent attribution and setting inheritance; engine treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_session_id: Option<String>,
+    /// Caller optionally targets a specific remote node ID; Hub routes the dispatch read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Caller optionally specifies the workspace path when implicitly creating a target session; engine applies it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Explicit permission bypass override when creating a new target session (`ADR 0005`).
-    /// When `None`, implicit creation inherits the calling session's `bypass_permissions` flag.
+    /// Caller optionally overrides permission bypass on implicit target creation (`ADR 0005`); engine inherits caller settings when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_permissions: Option<bool>,
-    /// Explicit MCP server definitions for an implicitly created target session (`ADR 0005`).
-    /// When `None`, implicit creation inherits the local calling session's `mcp_servers`.
+    /// Caller optionally overrides MCP servers on implicit target creation (`ADR 0005`); engine inherits caller settings when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
-    /// Explicit opt-in protocol-boundary hook subscriptions for an implicitly created target
-    /// session (`ADR 0008`). When `None`, implicit creation inherits the local calling session's
-    /// `hook_subscriptions`.
+    /// Caller optionally overrides hook subscriptions on implicit target creation (`ADR 0008`); engine inherits caller settings when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_subscriptions: Option<Vec<HookSubscription>>,
+    /// Caller supplies the prompt text to dispatch into the target session; engine executes it as a turn.
     pub prompt: String,
+    /// Caller sets this flag to await target turn completion before acknowledging; engine streams the final reply when true.
     #[serde(default)]
     pub wait_for_turn: bool,
+    /// Caller optionally bounds synchronous `wait_for_turn` wait time in seconds; engine enforces it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_sec: Option<u32>,
+    /// Caller controls whether a busy target enqueues the prompt instead of failing; engine enforces it read-only.
     #[serde(default = "default_true")]
     pub queue_if_busy: bool,
+    /// Caller hints whether the UI should focus the target session; engine ignores it and hosts act on it read-only.
     #[serde(default)]
     pub select: bool,
+    /// Caller carries ancestor session IDs for cycle prevention; engine checks and forwards it read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
-    /// Explicit opt-in authorizing parent LLM auto-wakeup when the dispatched child turn settles
-    /// (`TD-002a`). Defaults to `false` so child completion emits `orchestration.child_completed`
-    /// for real-time UI/fleet updates without waking the parent LLM.
+    /// Caller explicitly opts into parent LLM auto-wakeup on child completion (`TD-002a`); engine defaults to `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify_parent_on_complete: bool,
 }
@@ -146,48 +170,59 @@ pub struct SessionCreateRequest {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Host or client sets the initial working directory for the new session; engine stores it on `SessionHeader`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Client optionally sets the preferred initial model ID; engine projects it onto config options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Client optionally sets the preferred initial reasoning effort; engine projects it onto config options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_level: Option<String>,
+    /// Client optionally sets the preferred initial ACP mode ID; engine projects it onto config options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_id: Option<String>,
+    /// Client hints whether the UI should immediately select the created session; engine ignores it.
     #[serde(default)]
     pub select: bool,
+    /// Client requests creating `workspace_path` on disk if missing; engine performs it once during creation.
     #[serde(default)]
     pub create_folder_if_missing: bool,
+    /// Host supplies initial MCP server definitions for this session; engine passes them to spawned providers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<Value>,
+    /// Host optionally supplies the initial system prompt override; engine passes it to spawned providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Value>,
+    /// Host supplies initial environment variable overrides for this session; engine injects them on spawn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_overrides: BTreeMap<String, String>,
+    /// Host sets initial auto-approve permission bypass mode; engine enforces it until updated.
     #[serde(default)]
     pub bypass_permissions: bool,
+    /// Host optionally pre-populates initial config options; engine falls back to cached agent descriptors when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_options: Vec<ConfigOption>,
+    /// Host optionally pre-populates initial slash commands; engine falls back to cached agent descriptors when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<AvailableCommand>,
-    /// Optional dual-track auto-compaction policy for this session (`ADR 0004`).
+    /// Host optionally sets the dual-track auto-compaction policy for this session (`ADR 0004`); engine enforces it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
-    /// Optional opt-in protocol-boundary blocking hook subscriptions (`ADR 0008`).
+    /// Host optionally sets protocol-boundary blocking hook subscriptions (`ADR 0008`); engine dispatches hooks from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_subscriptions: Vec<HookSubscription>,
-    /// Optional parent session ID linking this session as a child in orchestration trees (`TD-002a`).
+    /// Caller optionally links this session as a child of a parent session (`TD-002a`); engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
-    /// Optional owning node ID of the parent session for deterministic cross-node routing (`TD-002a`).
+    /// Caller optionally specifies the parent session's owning node ID (`TD-002a`); engine uses it for completion routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_node_id: Option<String>,
-    /// Explicit opt-in authorizing parent LLM auto-wakeup on child turn settlement (`TD-002a`).
-    /// Defaults to `false`.
+    /// Caller optionally authorizes parent LLM auto-wakeup on child turn settlement (`TD-002a`); engine defaults to `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify_parent_on_complete: bool,
 }
@@ -199,72 +234,94 @@ pub struct SessionHydrateRequest {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Host restores the persisted working directory path; engine loads it verbatim without advancing `updated_at`.
     #[serde(default)]
     pub workspace_path: String,
     pub agent_id: String,
     #[serde(default)]
     pub title: String,
+    /// Host restores an explicit user-assigned title; engine preserves it verbatim and blocks auto-title overwrites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
+    /// Host restores the persisted pin flag; engine loads it verbatim without advancing `updated_at`.
     #[serde(default)]
     pub pinned: bool,
+    /// Host restores persisted transcript entries; engine settles any orphaned streaming entries without advancing `updated_at`.
     #[serde(default)]
     pub entries: Vec<TranscriptEntry>,
+    /// Host restores the persisted agent plan entries; engine loads them verbatim.
     #[serde(default)]
     pub plan: Vec<PlanEntry>,
+    /// Host restores persisted ACP config options; engine refreshes header config labels from them.
     #[serde(default)]
     pub config_options: Vec<ConfigOption>,
+    /// Host restores persisted slash commands; engine loads them verbatim.
     #[serde(default)]
     pub available_commands: Vec<AvailableCommand>,
+    /// Host restores per-provider native ACP session affinities; engine uses them for cold resume.
     #[serde(default)]
     pub provider_affinities: BTreeMap<String, ProviderAffinityRecord>,
+    /// Host restores the persisted mainline reset epoch; engine continues incrementing from it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub mainline_epoch: u64,
+    /// Host restores persisted side-branch metadata; engine sanitizes orphaned running branches without advancing `updated_at`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_branches: Vec<SideBranchRecord>,
+    /// Host restores epoch-scoped side-branch ACP handles; engine uses them on branch follow-up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branch_handles: Vec<BranchHandleRecord>,
+    /// Host supplies the highest persisted delta sequence number; engine continues monotonic numbering above it.
     #[serde(default)]
     pub initial_seq: u64,
+    /// Host optionally supplies a fallback conversation summary for providers lacking native session resume; engine consumes it on cold resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_summary: Option<String>,
+    /// Host restores configured MCP servers for the hydrated session; engine applies them on next provider spawn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<Value>,
+    /// Host restores the session system prompt override; engine applies it on next provider spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Value>,
+    /// Host restores environment variable overrides; engine applies them on next provider spawn.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_overrides: BTreeMap<String, String>,
+    /// Host restores permission bypass mode; engine enforces it read-only until updated.
     #[serde(default)]
     pub bypass_permissions: bool,
+    /// Host restores pending FIFO queued prompts; engine preserves them until resumed or cleared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<QueuedPromptRecord>,
+    /// Host restores whether the prompt queue is paused; engine honors it until explicitly resumed.
     #[serde(default)]
     pub is_queue_paused: bool,
+    /// Host restores the reason the prompt queue was paused; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_pause_reason: Option<String>,
+    /// Host restores the parent session link; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
-    /// Optional owning node ID of the parent session restored across cold hydration (`TD-002a`).
+    /// Host restores the parent session's owning node ID (`TD-002a`); engine uses it for completion routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_node_id: Option<String>,
-    /// Explicit session-level opt-in authorizing parent LLM auto-wakeup on child completion (`TD-002a`).
-    /// Defaults to `false`.
+    /// Host restores the parent LLM auto-wakeup opt-in (`TD-002a`); engine defaults to `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify_parent_on_complete: bool,
+    /// Host restores all provider IDs that participated in this session; engine preserves them verbatim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participating_agent_ids: Vec<String>,
+    /// Host supplies the persisted creation timestamp; engine echoes it verbatim without mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Host supplies the persisted last-activity timestamp; engine echoes it verbatim without mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
-    /// Optional dual-track auto-compaction policy restored with the session (`ADR 0004`).
+    /// Host restores the dual-track auto-compaction policy (`ADR 0004`); engine recomputes `effective_compact_limit` without mutating `updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
-    /// Optional persisted session usage snapshot restored with the session so percentage-based
-    /// compaction budgets resolve accurately before the next live `usage_update`.
+    /// Host restores persisted context usage telemetry; engine clears transient `compaction_in_progress`/`live_tps` flags on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Box<crate::hub::SessionUsage>>,
-    /// Optional opt-in protocol-boundary blocking hook subscriptions (`ADR 0008`).
+    /// Host restores opt-in blocking hook subscriptions (`ADR 0008`); engine loads them verbatim without mutating `updated_at`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_subscriptions: Vec<HookSubscription>,
 }
@@ -276,28 +333,37 @@ pub struct SessionUpdateRequest {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Host or client updates the pin flag; engine stores it while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    /// Host or client updates the working directory; engine detaches any live provider while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+    /// Host updates MCP server definitions; engine detaches any live provider while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
+    /// Host updates the system prompt override; engine detaches any live provider while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Value>,
+    /// Host updates environment overrides; engine detaches any live provider while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_overrides: Option<BTreeMap<String, String>>,
+    /// Host updates permission bypass mode; engine stores it while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_permissions: Option<bool>,
+    /// Host optionally supplies pending config overrides; engine preserves `header.updated_at`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_overrides: BTreeMap<String, String>,
+    /// Host optionally supplies post-turn restore config overrides; engine preserves `header.updated_at`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restore_config_after_turn: BTreeMap<String, String>,
+    /// Host optionally flags an immediate interrupt alongside control-plane updates; engine preserves `header.updated_at`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_interrupt: bool,
-    /// Optional updated dual-track auto-compaction policy (`ADR 0004`).
+    /// Host updates the dual-track auto-compaction policy (`ADR 0004`); engine updates `effective_compact_limit` while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
-    /// Optional updated protocol-boundary hook subscriptions (`ADR 0008`).
+    /// Host updates protocol-boundary hook subscriptions (`ADR 0008`); engine stores them while preserving `header.updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_subscriptions: Option<Vec<HookSubscription>>,
 }
@@ -318,6 +384,7 @@ pub struct SessionIdRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionDisconnectRequest {
     pub session_id: String,
+    /// Host sets this flag to remove the cold session from memory after disconnecting; engine preserves `updated_at` on idle disconnect.
     #[serde(default)]
     pub evict: bool,
 }
@@ -326,6 +393,7 @@ pub struct SessionDisconnectRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionForkRequest {
+    /// Client selects the existing session to fork from; engine reads its transcript and settings read-only.
     pub source_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -333,16 +401,21 @@ pub struct SessionForkRequest {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Client optionally overrides the forked session's workspace path; engine inherits the source workspace when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Client optionally supplies a pre-built handoff summary; engine derives one from the source transcript when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_summary: Option<String>,
+    /// Host optionally overrides MCP servers for the forked session; engine inherits source MCP servers when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<Value>,
+    /// Host optionally overrides the system prompt for the forked session; engine inherits the source prompt when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Value>,
+    /// Host optionally overrides environment variables for the forked session; engine inherits source overrides when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_overrides: BTreeMap<String, String>,
 }
@@ -352,20 +425,27 @@ pub struct SessionForkRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSwitchProviderRequest {
     pub session_id: String,
+    /// Client selects the destination provider ID; engine switches `header.agent_id` and records a `ProviderHandoff` entry.
     pub target_agent_id: String,
+    /// Client optionally supplies the destination provider's display name for the handoff banner; engine falls back to `target_agent_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_agent_name: Option<String>,
+    /// Client optionally supplies a fallback model label for the handoff banner and header; engine replaces it once live config arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model_label: Option<String>,
+    /// Client optionally attaches a human note to the `ProviderHandoff` entry; engine persists it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_note: Option<String>,
+    /// Host optionally updates MCP servers for the destination provider; engine applies them on spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
+    /// Host optionally updates the system prompt for the destination provider; engine applies it on spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Value>,
+    /// Host optionally updates environment overrides for the destination provider; engine applies them on spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_overrides: Option<BTreeMap<String, String>>,
-    /// Optional updated dual-track auto-compaction policy for the target provider (`ADR 0004`).
+    /// Host optionally updates the dual-track auto-compaction policy for the target provider (`ADR 0004`); engine recomputes `effective_compact_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_policy: Option<CompactionPolicy>,
 }
@@ -375,10 +455,10 @@ pub struct SessionSwitchProviderRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionCompactRequest {
     pub session_id: String,
-    /// Optional focus instructions passed to `/compact <instructions>` or native RPC.
+    /// Client optionally supplies focus guidance forwarded to `/compact` or native compaction RPC; engine reads it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// Trigger classification (defaults to `Manual`).
+    /// Caller classifies whether compaction is manual, automatic, or idle; engine defaults to `Manual`.
     #[serde(default)]
     pub trigger: Option<CompactionTrigger>,
 }
@@ -388,9 +468,12 @@ pub struct SessionCompactRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionGoalControlRequest {
     pub session_id: String,
+    /// Client selects the goal control verb (e.g. `set`, `clear`, `pause`); engine forwards it to the provider.
     pub action: String,
+    /// Client optionally supplies the autonomous goal objective text; engine forwards it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
+    /// Client optionally bounds the autonomous goal token budget; engine forwards it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u64>,
 }
@@ -400,7 +483,9 @@ pub struct SessionGoalControlRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionEntryAppendRequest {
     pub session_id: String,
+    /// Host supplies the transcript entry to record; engine appends or upserts it and advances `header.updated_at`.
     pub entry: TranscriptEntry,
+    /// Host sets this flag to update an existing entry with the same `id` in place instead of appending a duplicate.
     #[serde(default)]
     pub upsert: bool,
 }
@@ -410,6 +495,7 @@ pub struct SessionEntryAppendRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionDiffsReadRequest {
     pub session_id: String,
+    /// Client optionally restricts returned diffs to one file path; engine filters read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
@@ -418,11 +504,16 @@ pub struct SessionDiffsReadRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDiffRecord {
+    /// Engine identifies the transcript `ToolCall` entry owning this diff; clients treat it as read-only.
     pub entry_id: String,
+    /// Engine identifies the ACP tool call ID that produced this diff; clients treat it as read-only.
     pub tool_call_id: String,
+    /// Engine reports the modified file path from the tool diff; clients treat it as read-only.
     pub path: String,
+    /// Engine reports the previous file content when present; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
+    /// Engine reports the updated file content from the tool diff; clients treat it as read-only.
     pub new_text: String,
 }
 
@@ -431,6 +522,7 @@ pub struct SessionDiffRecord {
 #[serde(rename_all = "camelCase")]
 pub struct SessionDiffsResult {
     pub session_id: String,
+    /// Engine returns ordered active mainline file diffs for the session; clients treat them as read-only.
     pub diffs: Vec<SessionDiffRecord>,
 }
 
@@ -439,15 +531,20 @@ pub struct SessionDiffsResult {
 #[serde(rename_all = "camelCase")]
 pub struct PromptQueueControlRequest {
     pub session_id: String,
+    /// Client selects the queue operation (`pause`, `resume`, `edit`, `remove`, `clear`, `send_now`); engine executes it.
     pub action: String,
+    /// Client identifies the target queued item ID for `edit`, `remove`, or `send_now`; engine validates it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Client optionally supplies replacement multimodal blocks when editing a queued prompt; engine stores them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<ContentBlock>>,
+    /// Client optionally updates the workflow mode label on a queued prompt; engine stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_mode_name: Option<String>,
+    /// Client optionally records a reason when pausing the prompt queue; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
 }
@@ -459,7 +556,9 @@ pub struct SessionConfigSetRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub session_id: String,
+    /// Client selects the ACP config option ID (e.g. `model`, `mode`, `thought_level`); engine applies it without advancing `updated_at`.
     pub config_id: String,
+    /// Client supplies the target option value ID; engine forwards or stages it without advancing `updated_at`.
     pub value: String,
 }
 
@@ -470,8 +569,10 @@ pub struct SessionSubscribeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub session_id: String,
+    /// Client optionally supplies its last applied delta sequence number; engine replays missed deltas or emits a full snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_seq: Option<u64>,
+    /// Client optionally hints whether thought entries are desired; engine treats it as read-only metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_thoughts: Option<bool>,
 }
@@ -489,44 +590,64 @@ pub struct SessionUnsubscribeRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshotEvent {
+    /// Engine snapshots the authoritative session header at `seq`; clients treat it as read-only.
     pub header: SessionHeader,
     pub seq: u64,
+    /// Engine snapshots the ordered transcript entries up to `seq`; clients apply subsequent deltas on top read-only.
     #[serde(default)]
     pub entries: Vec<TranscriptEntry>,
+    /// Engine snapshots the current agent plan entries; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<PlanEntry>,
+    /// Engine snapshots current context window and throughput telemetry; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SessionUsage>,
+    /// Engine snapshots the active autonomous goal when present; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalSnapshot>,
+    /// Engine snapshots live ACP config options for this session; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_options: Vec<ConfigOption>,
+    /// Engine snapshots available slash commands for this session; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_commands: Vec<AvailableCommand>,
+    /// Engine snapshots currently unresolved approval requests for this session; clients render them read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_approvals: Vec<ApprovalRequestedEvent>,
+    /// Engine exposes the active upstream ACP session ID when connected; host persists it for cold resume and clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// Engine exposes per-provider native ACP session affinities; host persists them verbatim for cold hydration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_affinities: BTreeMap<String, ProviderAffinityRecord>,
+    /// Engine snapshots the current mainline reset epoch; clients and host treat it as read-only.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub mainline_epoch: u64,
+    /// Engine snapshots all side-branch metadata records; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_branches: Vec<SideBranchRecord>,
+    /// Engine snapshots epoch-scoped side-branch ACP handles; host persists them verbatim for cold hydration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branch_handles: Vec<BranchHandleRecord>,
+    /// Engine snapshots the FIFO queued prompts awaiting execution; clients mutate them only via `prompt.queue.control`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<QueuedPromptRecord>,
+    /// Engine reports whether FIFO queue draining is paused; clients treat it as read-only.
     #[serde(default)]
     pub is_queue_paused: bool,
+    /// Engine reports why FIFO queue draining is paused when applicable; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_pause_reason: Option<String>,
+    /// Engine reports whether permission bypass mode is active for this session; clients treat it as read-only.
     #[serde(default)]
     pub bypass_permissions: bool,
+    /// Engine reports the active mid-turn steering lifecycle phase; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "SteerPhase::is_idle")]
     pub steer_phase: SteerPhase,
+    /// Engine snapshots buffered mid-turn steer prompts awaiting delivery; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steer_buffer: Vec<QueuedPromptRecord>,
+    /// Engine snapshots detached background tasks tracked outside foreground turns; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_tasks: Vec<BackgroundTaskRecord>,
 }
@@ -551,6 +672,7 @@ pub struct SessionBackgroundTaskCancelRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub session_id: String,
+    /// Client identifies the detached background task ID to stop; engine cancels only that task.
     pub task_id: String,
 }
 
@@ -613,13 +735,18 @@ pub enum SessionSearchScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchRequest {
+    /// Client supplies the case-insensitive search substring or query; engine executes it read-only.
     pub query: String,
+    /// Client optionally includes entries detached by prior mainline resets; engine defaults to `false`.
     #[serde(default)]
     pub include_detached: bool,
+    /// Client restricts search to `mainline`, `branch`, or `all_active`; engine filters read-only.
     #[serde(default)]
     pub scope: SessionSearchScope,
+    /// Client optionally scopes branch search to one side-branch ID; engine filters read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
+    /// Client bounds the maximum number of returned search hits; engine defaults to 25.
     #[serde(default = "default_search_limit")]
     pub limit: usize,
 }
@@ -633,7 +760,9 @@ fn default_search_limit() -> usize {
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchHit {
     pub session_id: String,
+    /// Engine identifies the matching transcript entry ID; clients navigate to it read-only.
     pub entry_id: String,
+    /// Engine extracts a bounded matching text excerpt; clients display it read-only.
     pub snippet: String,
 }
 
@@ -641,6 +770,8 @@ pub struct SessionSearchHit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSearchResult {
+    /// Engine echoes the executed search query string; clients correlate it read-only.
     pub query: String,
+    /// Engine returns bounded matching transcript hits; clients render them read-only.
     pub hits: Vec<SessionSearchHit>,
 }

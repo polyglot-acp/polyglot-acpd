@@ -75,9 +75,12 @@ pub enum HookAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookSubscription {
+    /// Host selects the protocol-boundary hook event to intercept; engine reads it on dispatch without mutation.
     pub event: ProtocolHookEvent,
+    /// Host optionally sets the hook wall-clock timeout in milliseconds; engine clamps it on invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Host sets fail-open or fail-closed fallback policy; engine enforces it read-only on timeout or transport loss.
     #[serde(default)]
     pub failure_policy: HookFailurePolicy,
 }
@@ -95,27 +98,38 @@ impl HookSubscription {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostHookInvokeEvent {
+    /// Engine mints a unique ID per blocking hook invocation; host echoes it verbatim in `host.hook.result`.
     pub invocation_id: String,
+    /// Engine identifies which lifecycle hook boundary triggered; host treats it as read-only.
     pub event: ProtocolHookEvent,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Engine supplies the session's current workspace path for policy evaluation; host treats it as read-only.
     #[serde(default)]
     pub workspace_path: String,
     pub agent_id: String,
+    /// Engine sets the active side-branch ID when invoked from a branch; host treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
+    /// Engine indicates whether this invocation originated on mainline or a side branch; host treats it as read-only.
     #[serde(default)]
     pub branch_scope: HookBranchScope,
+    /// Engine snapshots the current mainline epoch at hook dispatch; host treats it as read-only.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub mainline_epoch: u64,
+    /// Engine publishes the clamped wall-clock deadline in milliseconds; host treats it as read-only.
     pub timeout_ms: u64,
+    /// Engine echoes the subscription's failure policy for observability; host treats it as read-only.
     #[serde(default)]
     pub failure_policy: HookFailurePolicy,
+    /// Engine attaches the candidate prompt text for `before_prompt` hooks; host may return a rewritten value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Engine attaches candidate multimodal blocks for `before_prompt` hooks; host may return rewritten blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<ContentBlock>,
+    /// Engine attaches the pending permission request for `on_permission_request` hooks; host treats it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PendingPermissionPayload>,
 }
@@ -124,16 +138,22 @@ pub struct HostHookInvokeEvent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostHookResultRequest {
+    /// Host echoes the `invocation_id` from `host.hook.invoke`; engine matches and consumes it once.
     pub invocation_id: String,
     pub session_id: String,
+    /// Host selects the hook verdict (`continue`, `reject`, `allow`, `deny`, `ask`); engine enforces it read-only.
     #[serde(default)]
     pub action: HookAction,
+    /// Host optionally supplies a human-readable rejection or denial reason; engine surfaces it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Host optionally provides rewritten prompt text on `continue`; engine applies it only to the current turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Host optionally provides rewritten multimodal blocks on `continue`; engine applies them only to the current turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<ContentBlock>>,
+    /// Host optionally chooses a specific ACP permission option ID on `allow` or `deny`; engine forwards it verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_option_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

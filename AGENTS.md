@@ -2,12 +2,13 @@
 
 Engineering charter and mandatory conventions for human contributors and coding agents working in `polyglot-acpd`.
 
-## 1. Documentation & Entity Provenance
+## 1. Documentation, Wire Ownership & Entity Provenance
 
+- **Single-Writer Ownership Rule:** Every wire protocol field in `crates/acpd-core/src/protocol/` MUST have a single clear authoritative writer (Engine, Host, or Client). Non-owning peers MUST treat the field as read-only and never clobber it during unrelated control-plane updates or hydration (for example, the engine advances `SessionHeader.updated_at` only on initial creation or real conversational content activity; control-plane metadata updates and cold hydration preserve it verbatim).
+- **Mandatory Brief SVO Doc Comment Rule:** Every non-obvious public field on a wire protocol struct MUST carry a brief, clear Subject-Verb-Object (SVO) `///` doc comment stating who writes it, when it changes, and who treats it as read-only (only the tiny self-evident allowlist enforced by the protocol doc-gate test—`id`, `name`, `kind`, `type`, `status`, `text`, `error`, `ok`, `title`, `version`, `seq`, `node_id`, `session_id`, `agent_id`, `project_id`—is exempt; never write redundant restatements like `/// The id.`).
 - **Business-origin documentation:** Every domain entity, struct, enum variant, or public RPC type introduced for a business or product requirement MUST carry a doc comment stating:
   1. **Origin** (which requirement, ADR, or protocol section introduced it), and
   2. **Purpose / invariant** (why it exists and what guarantee it preserves).
-- **Field-level comments:** Every non-obvious field on a struct MUST document its purpose and semantics (obviously self-explanatory metadata such as `id`, `timestamp`, or `text` is exempt; never write redundant restatements like `/// The id.`).
 - **Upstream / downstream annotations:** At every module README and cross-layer boundary (FFI exports, Hub RPC dispatch entrypoints, provider adapter entrypoints, and state transition boundaries), explicitly note:
   - **Callers (upstream):** who invokes this module/entrypoint, and
   - **Callees (downstream):** what lower-level modules or external systems it delegates to.

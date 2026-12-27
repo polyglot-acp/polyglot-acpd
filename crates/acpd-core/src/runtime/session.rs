@@ -25,7 +25,7 @@ use crate::sync::ReplayDecision;
 
 use super::inventory::{
     apply_preferences_to_config_options, is_mode_config_option, is_model_config_option,
-    is_thought_config_option, project_config_options_for_model,
+    is_thought_config_option, project_config_options_for_model, sort_session_headers,
 };
 use super::{
     new_msg_id, AcpdEngine, CompactionInterrupt, LiveAgentHandle, ManagedSession, QueuedPrompt,
@@ -34,7 +34,7 @@ use super::{
 
 impl AcpdEngine {
     pub(super) async fn handle_session_list(&self, corr_id: String) {
-        let sessions: Vec<SessionHeader> = self
+        let mut sessions: Vec<SessionHeader> = self
             .inner
             .sessions
             .lock()
@@ -42,6 +42,7 @@ impl AcpdEngine {
             .values()
             .map(|s| s.state.header.clone())
             .collect();
+        sort_session_headers(&mut sessions);
         self.emit_typed(
             "session.list.result",
             Some(corr_id),
@@ -437,7 +438,8 @@ impl AcpdEngine {
             if let Some(subs) = req.hook_subscriptions {
                 sess.hook_subscriptions = subs;
             }
-            sess.state.header.updated_at = Some(now_rfc3339());
+            // Control-plane metadata updates preserve `header.updated_at`; only conversational
+            // content activity or initial creation advances it.
             self.push_ops_and_maybe_flush(sess, ops);
             if let Some(batch) = sess.coalescer.flush(&req.session_id, sess.state.next_seq()) {
                 sess.delta_ring.push(batch.clone());

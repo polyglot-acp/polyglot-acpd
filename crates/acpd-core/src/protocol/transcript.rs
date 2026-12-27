@@ -72,27 +72,39 @@ pub enum ComposerAttachmentKind {
 #[serde(rename_all = "camelCase")]
 pub struct PromptAttachmentSummary {
     pub kind: ComposerAttachmentKind,
+    /// Client sets this user-facing attachment label on send; engine persists and echoes it read-only.
     pub display_name: String,
+    /// Client supplies the referenced file or folder path when applicable; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Client supplies a human-readable size badge; engine persists and echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_label: Option<String>,
+    /// Client sets the referenced session ID for session/quote attachments; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
+    /// Client sets the primary referenced transcript entry ID for quote attachments; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_entry_id: Option<String>,
+    /// Client lists all referenced entry IDs for multi-entry quotes; engine echoes them read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_entry_ids: Vec<String>,
+    /// Client supplies the 1-based start turn number for quoted context; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_index: Option<u32>,
+    /// Client supplies the inclusive end turn number for multi-turn quotes; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_turn_index: Option<u32>,
+    /// Client supplies the quoted excerpt displayed in transcript pills; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted_text: Option<String>,
+    /// Client supplies an optional user annotation attached to a quote; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Client supplies the display name of the quoted session's project; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// Client supplies the workspace path associated with a session or quote attachment; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
 }
@@ -108,37 +120,53 @@ pub struct PromptAttachmentInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub kind: ComposerAttachmentKind,
+    /// Client supplies the display label for this attachment; engine copies it into `PromptAttachmentSummary`.
     pub display_name: String,
+    /// Client supplies the absolute local path on the owning node when available; engine uses it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Client supplies a workspace-relative fallback path; engine uses it read-only when `path` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relative_path: Option<String>,
+    /// Client supplies a formatted size badge for UI display; engine copies it into the summary read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_label: Option<String>,
+    /// Client supplies the MIME media type for inline or image attachments; engine reads it when building blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+    /// Client supplies the raw attachment byte length; engine treats it as read-only metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_size: Option<u64>,
+    /// Client supplies ephemeral base64 image data for the turn; engine strips it before transcript persistence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes_base64: Option<String>,
+    /// Client supplies the referenced session ID for cross-session quotes; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
+    /// Client supplies the primary referenced transcript entry ID; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_entry_id: Option<String>,
+    /// Client supplies all referenced entry IDs for multi-entry quotes; engine copies them into the summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_entry_ids: Vec<String>,
+    /// Client supplies the 1-based start turn number for quoted context; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_index: Option<u32>,
+    /// Client supplies the inclusive end turn number for multi-turn quotes; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_turn_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Client supplies the quoted text excerpt for prompt injection and display; engine reads it without mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted_text: Option<String>,
+    /// Client supplies an optional user note accompanying a quote; engine reads it without mutation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Client supplies the display name of the quoted project; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// Client supplies the workspace path associated with the attachment; engine copies it into the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
 }
@@ -302,52 +330,76 @@ pub struct SessionHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub title: String,
+    /// Host or user sets this explicit title via `session.create`/`session.update`/`session.hydrate`; engine never overwrites it with auto-titles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Host sets this working directory on create, hydrate, or update; engine treats it as read-only during turns.
     pub workspace_path: String,
+    /// Host or runtime surfaces the Git worktree branch label when applicable; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    /// Engine derives this flag from whether `workspace_path` is non-empty; clients treat it as read-only.
     pub has_workspace: bool,
     pub agent_id: String,
+    /// Host or user toggles this flag via `session.update` or `session.hydrate`; engine stores and echoes it without advancing `updated_at`.
     pub pinned: bool,
     pub status: SessionStatus,
+    /// Engine updates this fine-grained activity indicator during turns; clients treat it as read-only.
     #[serde(default)]
     pub activity_state: AgentActivityState,
+    /// Host or Hub marks whether this session is currently selected in UI; engine treats it as read-only.
     #[serde(default)]
     pub is_active: bool,
+    /// Engine sets this flag when an upstream ACP child connection is live; clients treat it as read-only.
     #[serde(default)]
     pub is_connected: bool,
+    /// Engine sets this true after `session.hydrate` until a live ACP connection attaches; clients treat it as read-only.
     #[serde(default)]
     pub is_cold_restored: bool,
+    /// Engine derives this count from active mainline transcript entries; clients treat it as read-only.
     pub entry_count: u64,
+    /// Engine updates this count whenever the session's FIFO prompt queue changes; clients treat it as read-only.
     #[serde(default)]
     pub queued_prompt_count: u32,
+    /// Engine toggles this flag while at least one permission approval is unresolved; clients treat it as read-only.
     #[serde(default)]
     pub has_pending_permission: bool,
+    /// Engine toggles this flag while at least one interactive question is unresolved; clients treat it as read-only.
     #[serde(default)]
     pub has_pending_question: bool,
+    /// Engine populates this provider subscription tier label from live ACP metadata; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tier_label: Option<String>,
+    /// Engine records every provider ID that participated in the transcript; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participating_agent_ids: Vec<String>,
+    /// Host sets this parent link on create, fork, or hydrate; engine echoes it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Engine updates this active model ID from config options or provider defaults; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_model_id: Option<String>,
+    /// Engine updates this human-readable model label from config options; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_model_label: Option<String>,
+    /// Engine updates this active ACP mode ID from config options or mode updates; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_mode_id: Option<String>,
+    /// Engine updates this human-readable reasoning effort label from config options; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_thought_level_label: Option<String>,
+    /// Engine increments this epoch on mainline reset/undo transitions; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub mainline_epoch: u64,
+    /// Engine derives this count from non-detached side branches; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub active_branch_count: u32,
+    /// Engine sets this creation timestamp once on creation or preserves `req.created_at` on hydrate; all peers treat it as immutable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Engine advances this timestamp only on initial creation or conversational content activity; control-plane updates and hydration preserve it, and clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -550,8 +602,10 @@ pub enum TranscriptEntry {
 pub struct SessionDelta {
     pub session_id: String,
     pub seq: u64,
+    /// Engine stamps the active coalescing window duration in milliseconds on emission; clients treat it as read-only.
     #[serde(default = "default_coalesce_window_ms")]
     pub coalesce_window_ms: u32,
+    /// Engine emits ordered transcript and state mutation ops for this sequence number; clients apply them read-only in order.
     pub ops: Vec<TranscriptDeltaOp>,
 }
 
@@ -736,6 +790,7 @@ pub enum BackgroundTaskStatus {
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTaskRecord {
     pub id: String,
+    /// Engine associates this background task with its originating ACP tool call ID when known; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     pub title: String,
@@ -743,8 +798,10 @@ pub struct BackgroundTaskRecord {
     pub kind: BackgroundTaskKind,
     #[serde(default)]
     pub status: BackgroundTaskStatus,
+    /// Engine records the UTC RFC 3339 timestamp when this task started; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// Engine records optional status or termination detail for this background task; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -755,29 +812,40 @@ pub struct BackgroundTaskRecord {
 pub struct QueuedPromptRecord {
     pub id: String,
     pub text: String,
+    /// Client supplies optional multimodal blocks on enqueue; engine preserves and dispatches them when dequeued.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<ContentBlock>,
+    /// Engine stores stripped attachment summaries for display while queued; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<PromptAttachmentSummary>,
+    /// Client supplies an optional workflow mode label for this queued prompt; engine preserves it until execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_mode_name: Option<String>,
+    /// Client supplies the originating device name on enqueue; engine preserves it onto the eventual `UserPrompt` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_device_name: Option<String>,
+    /// Caller sets the delegating session ID for cross-session queued prompts; engine preserves it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_id: Option<String>,
+    /// Caller sets the delegating session title for cross-session queued prompts; engine preserves it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session_title: Option<String>,
+    /// Caller sets the orchestration recursion depth for this queued prompt; engine preserves it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_depth: Option<u32>,
+    /// Caller sets the ancestor session ID chain for cycle prevention; engine preserves it read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
+    /// Client supplies temporary config overrides to apply before this queued turn runs; engine consumes them on dispatch.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_overrides: BTreeMap<String, String>,
+    /// Client supplies config values to restore after this queued turn settles; engine consumes them on settlement.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restore_config_after_turn: BTreeMap<String, String>,
-    /// Epoch milliseconds when this prompt was queued (`hub-protocol-v1.schema.json` `QueuedPromptItem`).
+    /// Engine or host stamps enqueue time in epoch milliseconds; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<u64>,
+    /// Engine stamps enqueue time in UTC RFC 3339 format; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
