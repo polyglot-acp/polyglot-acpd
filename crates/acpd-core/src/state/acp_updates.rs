@@ -244,7 +244,7 @@ impl SessionState {
                     text: existing,
                     completed_at,
                     ..
-                }) = self.last_active_mainline_entry_mut()
+                }) = self.last_active_streaming_entry_mut()
                 {
                     if completed_at.is_none() {
                         existing.push_str(text);
@@ -293,7 +293,7 @@ impl SessionState {
                     is_streaming,
                     message_id: existing_msg_id,
                     ..
-                }) = self.last_active_mainline_entry_mut()
+                }) = self.last_active_streaming_entry_mut()
                 {
                     let same_msg = match (existing_msg_id.as_deref(), message_id.as_deref()) {
                         (Some(a), Some(b)) => a == b,
@@ -588,6 +588,7 @@ impl SessionState {
             } => {
                 self.header.updated_at = Some(now.to_string());
                 let mut ops = self.finalize_streaming_tail(now);
+                let finalized_assistant_id = self.last_finalized_assistant_id(&ops);
                 self.turn_stop_reasons.push(*stop_reason);
                 if let Some(u) = usage {
                     self.usage.last_turn_usage = Some(u.clone());
@@ -596,18 +597,28 @@ impl SessionState {
                         usage: self.usage.clone(),
                     });
                 }
+                let target_assistant = match finalized_assistant_id.as_deref() {
+                    Some(eid) => self.find_active_mainline_assistant_by_id_mut(eid),
+                    None => self.last_active_mainline_entry_mut(),
+                };
+                let mut completed_assistant_id = None;
                 if let Some(TranscriptEntry::AssistantMessage {
+                    id,
                     turn_usage,
                     turn_duration_ms,
                     ..
-                }) = self.last_active_mainline_entry_mut()
+                }) = target_assistant
                 {
+                    completed_assistant_id = Some(id.clone());
                     if usage.is_some() {
                         *turn_usage = usage.clone();
                     }
                     if elapsed_ms.is_some() {
                         *turn_duration_ms = *elapsed_ms;
                     }
+                }
+                if completed_assistant_id.is_some() {
+                    self.last_turn_completed_assistant_id = completed_assistant_id;
                 }
                 ops
             }
@@ -645,6 +656,10 @@ impl SessionState {
         };
         let mut ops =
             self.finalize_open_entries_excluding(now, tool_terminal_status, background_tool_ids);
+        let finalized_assistant_id = self
+            .last_finalized_assistant_id(&ops)
+            .or_else(|| self.last_turn_completed_assistant_id.take());
+        self.last_turn_completed_assistant_id = None;
         self.turn_stop_reasons.push(result.stop_reason);
         if let Some(usage) = &result.usage {
             self.usage.last_turn_usage = Some(usage.clone());
@@ -653,12 +668,16 @@ impl SessionState {
                 usage: self.usage.clone(),
             });
         }
+        let target_assistant = match finalized_assistant_id.as_deref() {
+            Some(eid) => self.find_active_mainline_assistant_by_id_mut(eid),
+            None => self.last_active_mainline_entry_mut(),
+        };
         if let Some(TranscriptEntry::AssistantMessage {
             id,
             turn_usage,
             turn_duration_ms: dur,
             ..
-        }) = self.last_active_mainline_entry_mut()
+        }) = target_assistant
         {
             if result.usage.is_some() {
                 *turn_usage = result.usage.clone();
@@ -696,7 +715,7 @@ impl SessionState {
     /// Marks any open streaming thought or assistant message at the tail of active mainline complete.
     pub fn finalize_streaming_tail(&mut self, now: &str) -> Vec<TranscriptDeltaOp> {
         let mut ops = Vec::new();
-        match self.last_active_mainline_entry_mut() {
+        match self.last_active_streaming_entry_mut() {
             Some(TranscriptEntry::Thought {
                 id, completed_at, ..
             }) if completed_at.is_none() => {
@@ -740,6 +759,7 @@ impl SessionState {
         now: &str,
         tool_terminal_status: ToolCallStatus,
     ) -> Vec<TranscriptDeltaOp> {
+        self.last_turn_completed_assistant_id = None;
         let empty = std::collections::BTreeSet::new();
         self.finalize_open_entries_excluding(now, tool_terminal_status, &empty)
     }
@@ -857,6 +877,43 @@ impl SessionState {
             .iter_mut()
             .rev()
             .find(|e| !entry_is_detached(e) && entry_branch_id(e).is_none())
+    }
+
+    /// Returns the most recent active mainline entry excluding asynchronous
+    /// [`TranscriptEntry::ChildCompletion`] markers so a child settling mid-turn never
+    /// splits or orphans an actively streaming `Thought` or `AssistantMessage`.
+    fn last_active_streaming_entry_mut(&mut self) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().rev().find(|e| {
+            !entry_is_detached(e)
+                && entry_branch_id(e).is_none()
+                && !matches!(e, TranscriptEntry::ChildCompletion { .. })
+        })
+    }
+
+    fn find_active_mainline_assistant_by_id_mut(
+        &mut self,
+        target_id: &str,
+    ) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().rev().find(|e| {
+            !entry_is_detached(e)
+                && entry_branch_id(e).is_none()
+                && matches!(e, TranscriptEntry::AssistantMessage { id, .. } if id == target_id)
+        })
+    }
+
+    fn last_finalized_assistant_id(&self, ops: &[TranscriptDeltaOp]) -> Option<String> {
+        ops.iter().rev().find_map(|op| match op {
+            TranscriptDeltaOp::EntryFinalize { entry_id, .. }
+                if self.entries.iter().any(|e| {
+                    !entry_is_detached(e)
+                        && entry_branch_id(e).is_none()
+                        && matches!(e, TranscriptEntry::AssistantMessage { id, .. } if id == entry_id)
+                }) =>
+            {
+                Some(entry_id.clone())
+            }
+            _ => None,
+        })
     }
 
     fn find_tool_call_mut(&mut self, tool_call_id: &str) -> Option<&mut TranscriptEntry> {

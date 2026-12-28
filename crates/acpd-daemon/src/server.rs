@@ -172,9 +172,56 @@ fn apply_node_id_override(env: &Envelope, node_id_override: Option<&str>) -> Env
                     );
                 }
             }
+        } else if let Some(orig) = orig_node_id {
+            match cloned.message_type.as_str() {
+                "session.delta" => {
+                    if let Some(ops) = obj.get_mut("ops").and_then(|v| v.as_array_mut()) {
+                        for op in ops {
+                            if let Some(entry) = op.get_mut("entry") {
+                                rewrite_child_completion_source_node_id(entry, orig, override_id);
+                            }
+                        }
+                    }
+                }
+                "session.snapshot" => {
+                    if let Some(entries) = obj.get_mut("entries").and_then(|v| v.as_array_mut()) {
+                        for entry in entries {
+                            rewrite_child_completion_source_node_id(entry, orig, override_id);
+                        }
+                    }
+                }
+                "session.branch.peek.result" => {
+                    for field in ["mainlineDelta", "peerEntries"] {
+                        if let Some(entries) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
+                            for entry in entries {
+                                rewrite_child_completion_source_node_id(entry, orig, override_id);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     cloned
+}
+
+fn rewrite_child_completion_source_node_id(
+    entry: &mut serde_json::Value,
+    orig_node_id: &str,
+    override_id: &str,
+) {
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    if obj.get("type").and_then(|v| v.as_str()) == Some("child_completion")
+        && obj.get("sourceNodeId").and_then(|v| v.as_str()) == Some(orig_node_id)
+    {
+        obj.insert(
+            "sourceNodeId".to_string(),
+            serde_json::Value::String(override_id.to_string()),
+        );
+    }
 }
 
 async fn send_envelope(tx: &mpsc::Sender<String>, env: &Envelope) -> Result<(), ()> {
@@ -1186,6 +1233,138 @@ mod tests {
             "worker-override-9"
         );
         assert_eq!(rewritten_remote.payload["parentNodeId"], "desktop-home-1");
+
+        // `session.delta` and `session.snapshot` rewrite local `child_completion.sourceNodeId`
+        // while preserving remote child source nodes verbatim.
+        let mut delta_env = Envelope::new(
+            "msg-delta-1",
+            "session.delta",
+            "2026-12-28T09:50:00Z",
+            serde_json::json!({
+                "sessionId": "parent-1",
+                "seq": 1,
+                "ops": [
+                    {
+                        "op": "entry_append",
+                        "entry": {
+                            "type": "child_completion",
+                            "id": "cc-local",
+                            "timestamp": "2026-12-28T09:50:00Z",
+                            "childSessionId": "child-1",
+                            "sourceNodeId": "acpd-local",
+                            "status": "completed"
+                        }
+                    },
+                    {
+                        "op": "entry_append",
+                        "entry": {
+                            "type": "child_completion",
+                            "id": "cc-remote",
+                            "timestamp": "2026-12-28T09:50:01Z",
+                            "childSessionId": "child-2",
+                            "sourceNodeId": "desktop-home-1",
+                            "status": "completed"
+                        }
+                    }
+                ]
+            }),
+        );
+        delta_env.node_id = Some("acpd-local".to_string());
+        let rewritten_delta = apply_node_id_override(&delta_env, Some("worker-override-9"));
+        assert_eq!(
+            rewritten_delta.payload["ops"][0]["entry"]["sourceNodeId"],
+            "worker-override-9"
+        );
+        assert_eq!(
+            rewritten_delta.payload["ops"][1]["entry"]["sourceNodeId"],
+            "desktop-home-1"
+        );
+
+        let mut snap_env = Envelope::new(
+            "msg-snap-1",
+            "session.snapshot",
+            "2026-12-28T09:50:02Z",
+            serde_json::json!({
+                "entries": [
+                    {
+                        "type": "child_completion",
+                        "id": "cc-local",
+                        "timestamp": "2026-12-28T09:50:00Z",
+                        "childSessionId": "child-1",
+                        "sourceNodeId": "acpd-local",
+                        "status": "completed"
+                    },
+                    {
+                        "type": "child_completion",
+                        "id": "cc-remote",
+                        "timestamp": "2026-12-28T09:50:01Z",
+                        "childSessionId": "child-2",
+                        "sourceNodeId": "desktop-home-1",
+                        "status": "completed"
+                    }
+                ]
+            }),
+        );
+        snap_env.node_id = Some("acpd-local".to_string());
+        let rewritten_snap = apply_node_id_override(&snap_env, Some("worker-override-9"));
+        assert_eq!(
+            rewritten_snap.payload["entries"][0]["sourceNodeId"],
+            "worker-override-9"
+        );
+        assert_eq!(
+            rewritten_snap.payload["entries"][1]["sourceNodeId"],
+            "desktop-home-1"
+        );
+
+        let mut peek_env = Envelope::new(
+            "msg-peek-1",
+            "session.branch.peek.result",
+            "2026-12-28T09:50:03Z",
+            serde_json::json!({
+                "mainlineDelta": [
+                    {
+                        "type": "child_completion",
+                        "id": "cc-peek-local",
+                        "timestamp": "2026-12-28T09:50:00Z",
+                        "childSessionId": "child-1",
+                        "sourceNodeId": "acpd-local",
+                        "status": "completed"
+                    },
+                    {
+                        "type": "child_completion",
+                        "id": "cc-peek-remote",
+                        "timestamp": "2026-12-28T09:50:01Z",
+                        "childSessionId": "child-2",
+                        "sourceNodeId": "desktop-home-1",
+                        "status": "completed"
+                    }
+                ],
+                "peerEntries": [
+                    {
+                        "type": "child_completion",
+                        "id": "cc-peer-local",
+                        "timestamp": "2026-12-28T09:50:02Z",
+                        "childSessionId": "child-3",
+                        "sourceNodeId": "acpd-local",
+                        "status": "completed"
+                    }
+                ]
+            }),
+        );
+        peek_env.node_id = Some("acpd-local".to_string());
+        let rewritten_peek = apply_node_id_override(&peek_env, Some("worker-override-9"));
+        assert_eq!(
+            rewritten_peek.payload["mainlineDelta"][0]["sourceNodeId"],
+            "worker-override-9"
+        );
+        assert_eq!(
+            rewritten_peek.payload["mainlineDelta"][1]["sourceNodeId"],
+            "desktop-home-1"
+        );
+        assert_eq!(
+            rewritten_peek.payload["peerEntries"][0]["sourceNodeId"],
+            "worker-override-9"
+        );
     }
 
     #[test]

@@ -8,8 +8,9 @@
 
 use crate::acp::ToolCallContent;
 use crate::hub::{
-    sanitize_entry_raw_input, AgentActivityState, PromptAttachmentSummary, SessionDiffRecord,
-    SessionHeader, SessionStatus, SessionUsage, TranscriptDeltaOp, TranscriptEntry,
+    sanitize_entry_raw_input, AgentActivityState, ChildCompletionStatus, PromptAttachmentSummary,
+    SessionDiffRecord, SessionHeader, SessionStatus, SessionUsage, TranscriptDeltaOp,
+    TranscriptEntry,
 };
 
 use super::{entry_branch_id, entry_id_of, entry_is_detached, SessionState};
@@ -76,6 +77,7 @@ impl SessionState {
             unknown_updates_ignored: Vec::new(),
             turn_stop_reasons: Vec::new(),
             last_reset_undo: None,
+            last_turn_completed_assistant_id: None,
             entry_counter: 0,
         }
     }
@@ -90,6 +92,12 @@ impl SessionState {
     pub fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// Clears the transient assistant ID remembered from an early `TurnCompleted` update
+    /// when starting a suppressed-user-entry turn or settling a turn error on a live peer.
+    pub fn clear_turn_completed_assistant_id(&mut self) {
+        self.last_turn_completed_assistant_id = None;
     }
 
     /// Appends a user prompt and transitions the session to `Running` / `Thinking`.
@@ -132,6 +140,7 @@ impl SessionState {
         sender_device_name: Option<String>,
     ) -> Vec<TranscriptDeltaOp> {
         let mut ops = self.finalize_streaming_tail(now);
+        self.last_turn_completed_assistant_id = None;
         let prompt_text: String = text.into();
         let id = self.next_entry_id("user");
         let entry = TranscriptEntry::UserPrompt {
@@ -196,6 +205,40 @@ impl SessionState {
             }
         }
         self.entries.push(entry.clone());
+        self.refresh_branch_header_fields();
+        vec![TranscriptDeltaOp::EntryAppend { entry }]
+    }
+
+    /// Appends a structured [`TranscriptEntry::ChildCompletion`] onto active canonical mainline,
+    /// advances `header.updated_at` and `header.entry_count`, and emits `EntryAppend` (`TD-002a`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_child_completion(
+        &mut self,
+        child_session_id: String,
+        child_title: Option<String>,
+        source_node_id: String,
+        status: ChildCompletionStatus,
+        summary: Option<String>,
+        error: Option<String>,
+        entry_timestamp: &str,
+        updated_at: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        let id = self.next_entry_id("child_completion");
+        let entry = TranscriptEntry::ChildCompletion {
+            id,
+            timestamp: entry_timestamp.to_string(),
+            child_session_id,
+            child_title,
+            source_node_id,
+            status,
+            summary,
+            error,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+        };
+        self.entries.push(entry.clone());
+        self.header.updated_at = Some(updated_at.to_string());
         self.refresh_branch_header_fields();
         vec![TranscriptDeltaOp::EntryAppend { entry }]
     }

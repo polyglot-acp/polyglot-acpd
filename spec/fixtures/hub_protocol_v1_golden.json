@@ -169,6 +169,14 @@
                 "id": "q-2",
                 "text": "Second queued prompt",
                 "createdAtMs": 1797314420000
+              },
+              {
+                "id": "q-3",
+                "text": "[Child session child-golden-1 (node-worker-1) completed]\nFinished benchmark run.",
+                "sourceSessionId": "child-golden-1",
+                "sourceSessionTitle": "Benchmark Worker",
+                "isChildCompletionNotification": true,
+                "createdAtMs": 1797314425000
               }
             ],
             "isPaused": true,
@@ -1135,12 +1143,53 @@
         "parentNodeId": "node-desktop-1",
         "parentSessionId": "sess-golden-1",
         "childSessionId": "sess-child-100",
+        "childTitle": "Acme Utils CI Audit",
         "sourceNodeId": "node-worker-2",
         "sourceSessionId": "sess-child-100",
         "status": "failed",
         "summary": "Build failed: missing lockfile entry for acme-utils.",
         "completedAt": "2026-12-26T01:06:00Z",
         "notifyParentOnComplete": true
+      }
+    },
+    "session_delta_child_completion": {
+      "version": 1,
+      "id": "msg-golden-child-completion-delta-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-28T09:30:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 211,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "entry_append",
+            "entry": {
+              "type": "child_completion",
+              "id": "child_completion_1",
+              "timestamp": "2026-12-28T09:30:00Z",
+              "childSessionId": "sess-child-99",
+              "childTitle": "Integration Audit Worker",
+              "sourceNodeId": "node-worker-2",
+              "status": "completed",
+              "summary": "All 14 integration checks passed with zero regressions."
+            }
+          },
+          {
+            "op": "entry_append",
+            "entry": {
+              "type": "child_completion",
+              "id": "child_completion_2",
+              "timestamp": "2026-12-28T09:31:00Z",
+              "childSessionId": "sess-child-100",
+              "childTitle": "Acme Utils CI Audit",
+              "sourceNodeId": "node-worker-2",
+              "status": "failed",
+              "error": "Build failed: missing lockfile entry for acme-utils."
+            }
+          }
+        ]
       }
     },
     "session_evicted": {

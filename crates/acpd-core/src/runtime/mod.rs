@@ -201,6 +201,9 @@ pub(super) struct QueuedPrompt {
     pub(super) notify_parent_on_complete: Option<bool>,
     /// Anti-loop marker set on synthetic parent wakeup turns generated from `orchestration.child_completed`.
     pub(super) is_child_completion_notification: bool,
+    /// Transcript entry ID of the persisted [`TranscriptEntry::ChildCompletion`] paired with this
+    /// wakeup turn, excluded from `ensure_connected` handoff summaries to prevent double-injection.
+    pub(super) child_completion_entry_id: Option<String>,
     pub(super) config_overrides: BTreeMap<String, String>,
     pub(super) restore_config_after_turn: BTreeMap<String, String>,
     pub(super) created_at: String,
@@ -235,6 +238,7 @@ impl QueuedPrompt {
             restore_config_after_turn: self.restore_config_after_turn.clone(),
             created_at_ms,
             created_at: Some(self.created_at.clone()),
+            is_child_completion_notification: self.is_child_completion_notification,
         }
     }
 
@@ -248,6 +252,7 @@ impl QueuedPrompt {
                 })
             })
             .unwrap_or_else(now_rfc3339);
+        let is_child_notif = rec.is_child_completion_notification;
         Self {
             id: rec.id,
             prompt: rec.text,
@@ -262,12 +267,13 @@ impl QueuedPrompt {
             source_session_title: rec.source_session_title,
             delegation_depth: rec.delegation_depth,
             delegation_chain: rec.delegation_chain,
-            notify_parent_on_complete: None,
-            is_child_completion_notification: false,
+            notify_parent_on_complete: is_child_notif.then_some(false),
+            is_child_completion_notification: is_child_notif,
+            child_completion_entry_id: None,
             config_overrides: rec.config_overrides,
             restore_config_after_turn: rec.restore_config_after_turn,
             created_at,
-            suppress_user_entry: false,
+            suppress_user_entry: is_child_notif,
             before_prompt_evaluated: false,
         }
     }
@@ -291,6 +297,7 @@ impl QueuedPrompt {
             delegation_chain: Vec::new(),
             notify_parent_on_complete: None,
             is_child_completion_notification: false,
+            child_completion_entry_id: None,
             config_overrides: BTreeMap::new(),
             restore_config_after_turn: BTreeMap::new(),
             created_at: now_rfc3339(),

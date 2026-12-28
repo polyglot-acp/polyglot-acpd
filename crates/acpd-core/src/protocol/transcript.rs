@@ -12,8 +12,8 @@ use crate::acp::{
 };
 
 use super::{
-    default_true, is_false, is_zero_u32, is_zero_u64, BranchHandleRecord, ProviderAffinityRecord,
-    SideBranchRecord,
+    default_true, is_false, is_zero_u32, is_zero_u64, BranchHandleRecord, ChildCompletionStatus,
+    ProviderAffinityRecord, SideBranchRecord,
 };
 
 /// High-level lifecycle status of a chat session.
@@ -715,6 +715,41 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
     },
+    /// Structured asynchronous child-session completion record persisted in the parent transcript (`TD-002a`).
+    ///
+    /// Origin: Hub Protocol v1 (`spec/hub-protocol-v1.schema.json`, `TD-002a`).
+    /// Invariant: Replaces synthetic `UserPrompt` wakeup bubbles with a first-class structured
+    /// timeline entry while the parent LLM still receives the compact wakeup prompt text.
+    ChildCompletion {
+        /// Engine mints this unique transcript entry ID; clients index and reference it read-only.
+        id: String,
+        /// Engine stamps the UTC RFC 3339 completion timestamp; clients treat it as read-only.
+        timestamp: String,
+        /// Engine records the settled child session ID; clients use it for navigation read-only.
+        child_session_id: String,
+        /// Engine records the child session display title when available; clients render it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_title: Option<String>,
+        /// Engine records the originating node ID where the child session executed; clients render it read-only.
+        source_node_id: String,
+        /// Engine stamps the terminal settlement status (`completed`, `failed`, or `cancelled`); clients render it read-only.
+        status: ChildCompletionStatus,
+        /// Engine stores the bounded compact child reply summary (`None` when empty or error-only); clients render it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Engine stores the bounded error detail when the child session failed; clients render it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// Engine sets the owning side-branch ID when recorded inside a branch; clients filter by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
+        #[serde(default, skip_serializing_if = "is_false")]
+        detached: bool,
+        /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detached_at_epoch: Option<u64>,
+    },
 }
 
 /// 16 ms coalesced transcript/session delta batch (`session.delta`).
@@ -1069,6 +1104,9 @@ pub struct QueuedPromptRecord {
     /// Engine stamps enqueue time in UTC RFC 3339 format; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Engine marks this true for synthetic child-completion wakeups so cold hydration restores `suppress_user_entry` and anti-loop guards; clients treat it as read-only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_child_completion_notification: bool,
 }
 
 /// Hard ceiling (4 KiB serialized UTF-8 JSON) on `TranscriptEntry::ToolCall.raw_input` and

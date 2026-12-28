@@ -51,6 +51,7 @@ impl AcpdEngine {
         &self,
         session_id: &str,
         owner: ConnectOwner,
+        exclude_entry_id: Option<&str>,
     ) -> Result<(AcpClient, String)> {
         let (
             agent_id,
@@ -73,10 +74,17 @@ impl AcpdEngine {
                     "connection attempt superseded".to_string(),
                 ));
             }
-            // Build active canonical mainline history strictly excluding detached entries,
-            // side-branch entries, and the current turn's just-appended UserPrompt so the
-            // active prompt never echoes itself (even when a side branch streams concurrently).
-            let mut prior_mainline: Vec<TranscriptEntry> = sess
+            // Build active canonical mainline history strictly excluding detached and side-branch
+            // entries. Keep the unfiltered active mainline slice when locating sync watermarks
+            // (`live_synced_up_to_entry_id` / `synced_up_to_entry_id`) so excluding the active
+            // turn's own entry or still-queued child-completion entries can never collapse
+            // `position()` to `None => 0` and re-inject full history.
+            let pending_queued_cc_ids: std::collections::HashSet<&str> = sess
+                .queued_prompts
+                .iter()
+                .filter_map(|q| q.child_completion_entry_id.as_deref())
+                .collect();
+            let active_mainline: Vec<TranscriptEntry> = sess
                 .state
                 .entries
                 .iter()
@@ -86,12 +94,10 @@ impl AcpdEngine {
                 })
                 .cloned()
                 .collect();
-            if matches!(
-                prior_mainline.last(),
-                Some(TranscriptEntry::UserPrompt { .. })
-            ) {
-                prior_mainline.pop();
-            }
+            let is_excluded = |e: &TranscriptEntry| {
+                let eid = crate::reducer::entry_id_of(e);
+                exclude_entry_id == Some(eid) || pending_queued_cc_ids.contains(eid)
+            };
 
             if let (Some(live), Some(acp_sid)) = (&sess.live, &sess.state.acp_session_id) {
                 if !live.client.peer().is_closed() {
@@ -100,9 +106,9 @@ impl AcpdEngine {
                     // replies — including branches that landed mid-turn while mainline was busy)
                     // into `pending_handoff_context` so a hot mainline agent is never blind
                     // to landed side branches (ADR 0007 P0-01).
-                    if sess.pending_handoff_context.is_none() && !prior_mainline.is_empty() {
+                    if sess.pending_handoff_context.is_none() && !active_mainline.is_empty() {
                         let tail_start = match sess.live_synced_up_to_entry_id.as_deref() {
-                            Some(synced_id) => prior_mainline
+                            Some(synced_id) => active_mainline
                                 .iter()
                                 .position(|e| crate::reducer::entry_id_of(e) == synced_id)
                                 .map(|pos| pos + 1)
@@ -114,12 +120,13 @@ impl AcpdEngine {
                             .iter()
                             .map(String::as_str)
                             .collect();
-                        let delta_entries: Vec<TranscriptEntry> = prior_mainline
+                        let delta_entries: Vec<TranscriptEntry> = active_mainline
                             .iter()
                             .enumerate()
                             .filter(|(idx, e)| {
-                                *idx >= tail_start
-                                    || unseen_set.contains(crate::reducer::entry_id_of(e))
+                                !is_excluded(e)
+                                    && (*idx >= tail_start
+                                        || unseen_set.contains(crate::reducer::entry_id_of(e)))
                             })
                             .map(|(_, e)| e.clone())
                             .collect();
@@ -145,12 +152,16 @@ impl AcpdEngine {
                 .filter(|a| !a.invalidated && a.mainline_epoch == current_epoch)
                 .cloned();
             let policy = &self.inner.config.host_policy;
-            let full_summary =
-                build_handoff_summary(&prior_mainline, false, policy).or_else(|| {
-                    sess.hydrated_fallback_summary
-                        .clone()
-                        .map(|raw| policy.wrap_handoff_context(&raw))
-                });
+            let full_mainline: Vec<TranscriptEntry> = active_mainline
+                .iter()
+                .filter(|e| !is_excluded(e))
+                .cloned()
+                .collect();
+            let full_summary = build_handoff_summary(&full_mainline, false, policy).or_else(|| {
+                sess.hydrated_fallback_summary
+                    .clone()
+                    .map(|raw| policy.wrap_handoff_context(&raw))
+            });
             let unseen_set: std::collections::HashSet<&str> = sess
                 .unseen_mainline_entry_ids
                 .iter()
@@ -158,18 +169,20 @@ impl AcpdEngine {
                 .collect();
             let delta_summary = aff.as_ref().and_then(|record| {
                 let tail_start = match record.synced_up_to_entry_id.as_deref() {
-                    Some(synced_id) => prior_mainline
+                    Some(synced_id) => active_mainline
                         .iter()
                         .position(|e| crate::reducer::entry_id_of(e) == synced_id)
                         .map(|pos| pos + 1)
                         .unwrap_or(0),
-                    None => (record.synced_entry_count as usize).min(prior_mainline.len()),
+                    None => (record.synced_entry_count as usize).min(active_mainline.len()),
                 };
-                let delta_entries: Vec<TranscriptEntry> = prior_mainline
+                let delta_entries: Vec<TranscriptEntry> = active_mainline
                     .iter()
                     .enumerate()
                     .filter(|(idx, e)| {
-                        *idx >= tail_start || unseen_set.contains(crate::reducer::entry_id_of(e))
+                        !is_excluded(e)
+                            && (*idx >= tail_start
+                                || unseen_set.contains(crate::reducer::entry_id_of(e)))
                     })
                     .map(|(_, e)| e.clone())
                     .collect();
