@@ -178,13 +178,27 @@ fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
                 serde_json::from_value(payload).expect("decode SessionBranchPeekResult");
             serde_json::to_value(&typed).expect("encode SessionBranchPeekResult")
         }
+        "session.evicted" => {
+            let typed: SessionEvictedEvent =
+                serde_json::from_value(payload).expect("decode SessionEvictedEvent");
+            serde_json::to_value(&typed).expect("encode SessionEvictedEvent")
+        }
+        "provider.auth.stderr" => {
+            let typed: ProviderAuthStderrEvent =
+                serde_json::from_value(payload).expect("decode ProviderAuthStderrEvent");
+            serde_json::to_value(&typed).expect("encode ProviderAuthStderrEvent")
+        }
         _ => {
             let cmd = InboundCommand::parse(msg_type, payload)
                 .unwrap_or_else(|err| panic!("failed to parse inbound `{msg_type}`: {err:?}"));
             match cmd {
                 InboundCommand::SessionCreate(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::SessionSubscribe(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::SessionGoalControl(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::PromptSend(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::PromptQueueControl(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::ProviderAuthCancel(r) => serde_json::to_value(&r).unwrap(),
+                InboundCommand::ProviderQuery(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::SendToSession(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::ApprovalDecide(r) => serde_json::to_value(&r).unwrap(),
                 InboundCommand::NodeFileTransferInit(r) => serde_json::to_value(&r).unwrap(),
@@ -228,6 +242,12 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
     let mut saw_host_hook_invoke = false;
     let mut saw_child_completed = false;
     let mut saw_bg_task_cancel = false;
+    let mut saw_session_evicted = false;
+    let mut saw_provider_auth_stderr = false;
+    let mut saw_provider_auth_cancel = false;
+    let mut saw_provider_query = false;
+    let mut saw_goal_control = false;
+    let mut saw_queue_control = false;
 
     let mut mismatches = Vec::new();
     for (name, env_val) in &cases {
@@ -255,6 +275,24 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
         }
         if env.message_type == "session.background_task.cancel" {
             saw_bg_task_cancel = true;
+        }
+        if env.message_type == "session.evicted" {
+            saw_session_evicted = true;
+        }
+        if env.message_type == "provider.auth.stderr" {
+            saw_provider_auth_stderr = true;
+        }
+        if env.message_type == "provider.auth.cancel" {
+            saw_provider_auth_cancel = true;
+        }
+        if env.message_type == "provider.query" {
+            saw_provider_query = true;
+        }
+        if env.message_type == "session.goal.control" {
+            saw_goal_control = true;
+        }
+        if env.message_type == "prompt.queue.control" {
+            saw_queue_control = true;
         }
         if reencoded_payload
             .get("mcpServers")
@@ -318,6 +356,27 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
     assert!(
         saw_bg_task_cancel,
         "golden suite must cover session.background_task.cancel"
+    );
+    assert!(
+        saw_session_evicted,
+        "golden suite must cover session.evicted"
+    );
+    assert!(
+        saw_provider_auth_stderr,
+        "golden suite must cover provider.auth.stderr"
+    );
+    assert!(
+        saw_provider_auth_cancel,
+        "golden suite must cover provider.auth.cancel"
+    );
+    assert!(saw_provider_query, "golden suite must cover provider.query");
+    assert!(
+        saw_goal_control,
+        "golden suite must cover session.goal.control"
+    );
+    assert!(
+        saw_queue_control,
+        "golden suite must cover prompt.queue.control"
     );
 
     // Explicit wire default check: omitting `notifyParentOnComplete` must decode as `false`.
@@ -844,5 +903,324 @@ fn tool_call_raw_input_satisfies_schema_and_enforces_4kib_memory_bound() {
     state.sync_entry_counter_from_hydrated();
     if let Some(TranscriptEntry::ToolCall { raw_input, .. }) = state.entries.last() {
         check_cap(raw_input.as_ref().expect("sanitized"));
+    }
+}
+
+const GROK_MANIFEST_YAML: &str = include_str!("../../../spec/providers/grok.yaml");
+
+struct GrokProbeMockTransportFactory {
+    stderr_lines: Vec<String>,
+    fail_extension_rpc: bool,
+}
+
+impl AgentTransportFactory for GrokProbeMockTransportFactory {
+    fn connect<'a>(
+        &'a self,
+        _manifest: &'a ProviderManifest,
+        _working_dir: &'a str,
+        _env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = acpd_core::error::Result<ConnectedTransport>> + Send + 'a>>
+    {
+        let stderr_lines = self.stderr_lines.clone();
+        let fail_extension_rpc = self.fail_extension_rpc;
+        Box::pin(async move {
+            let (client_read, mut agent_write) = tokio::io::duplex(64 * 1024);
+            let (mut agent_read, client_write) = tokio::io::duplex(64 * 1024);
+            let (stderr_tx, stderr_rx) = tokio::sync::mpsc::channel(16);
+            for line in stderr_lines {
+                let _ = stderr_tx.send(line).await;
+            }
+            drop(stderr_tx);
+
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(&mut agent_read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let frame: JsonRpcFrame = serde_json::from_str(&line).expect("json-rpc frame");
+                    let Some(method) = frame.method.as_deref() else {
+                        continue;
+                    };
+                    let id = frame.id.clone().map(|v| json!(v)).unwrap_or(json!(0));
+                    let resp = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {},
+                                "agentInfo": { "name": "mock-grok", "version": "1.0.0" }
+                            }
+                        }),
+                        "session/new" => {
+                            let alias_notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "_x.ai/session/update",
+                                "params": {
+                                    "sessionId": "acp-grok-1",
+                                    "update": {
+                                        "sessionUpdate": "available_commands_update",
+                                        "availableCommands": [
+                                            { "name": "billing", "description": "Inspect Grok usage" }
+                                        ]
+                                    }
+                                }
+                            });
+                            let _ = agent_write
+                                .write_all(format!("{alias_notif}\n").as_bytes())
+                                .await;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "acp-grok-1",
+                                    "_meta": {
+                                        "tier": { "name": "SuperGrok" }
+                                    }
+                                }
+                            })
+                        }
+                        "_x.ai/billing" if fail_extension_rpc => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32603,
+                                "message": "Missing required field authorityNodeId"
+                            }
+                        }),
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+                    let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            });
+
+            let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+            Ok(ConnectedTransport {
+                peer,
+                events,
+                child: None,
+                stderr: Some(stderr_rx),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn provider_probe_collects_grok_aliased_session_update_commands() {
+    let manifest =
+        load_provider_manifest_str(GROK_MANIFEST_YAML, "grok.yaml").expect("load grok manifest");
+    let factory = Arc::new(GrokProbeMockTransportFactory {
+        stderr_lines: Vec::new(),
+        fail_extension_rpc: false,
+    });
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-grok-probe".to_string(),
+            node_name: "Grok Probe Test".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        factory,
+    )
+    .await
+    .expect("create engine");
+
+    let mut rx = engine.subscribe_events();
+    engine
+        .handle_envelope(Envelope::new(
+            "probe-grok-1",
+            "provider.probe",
+            "2026-12-28T04:35:00Z",
+            json!({
+                "providerId": "grok",
+                "workingDirectory": "/repo",
+                "includeSessionProbe": true,
+                "includeModelConfigProbe": false
+            }),
+        ))
+        .await;
+
+    let mut probed_ack = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            if ev.correlation_id.as_deref() == Some("probe-grok-1") && ev.message_type == "ack" {
+                probed_ack = Some(ev);
+                break;
+            }
+        }
+    }
+
+    let ack = probed_ack.expect("must receive provider.probe ack");
+    assert_eq!(ack.payload["tierName"], "SuperGrok");
+    let commands = ack.payload["commands"].as_array().expect("commands array");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["name"], "billing");
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_query_uses_manifest_stderr_auth_without_false_positive_on_authority_node_id() {
+    let manifest =
+        load_provider_manifest_str(GROK_MANIFEST_YAML, "grok.yaml").expect("load grok manifest");
+
+    // 1. Benign stderr mentioning `authorityNodeId` must NOT map to `auth_required`.
+    let benign_engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-query-benign".to_string(),
+            node_name: "Query Benign".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest.clone()],
+            ..EngineConfig::default()
+        },
+        Arc::new(GrokProbeMockTransportFactory {
+            stderr_lines: vec!["WARN authorityNodeId missing in local cache".to_string()],
+            fail_extension_rpc: true,
+        }),
+    )
+    .await
+    .expect("create benign engine");
+    let mut rx_benign = benign_engine.subscribe_events();
+    benign_engine
+        .handle_envelope(Envelope::new(
+            "query-benign-1",
+            "provider.query",
+            "2026-12-28T04:36:00Z",
+            json!({
+                "providerId": "grok",
+                "extensionMethods": ["_x.ai/billing"]
+            }),
+        ))
+        .await;
+    let mut benign_err = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx_benign.recv()).await
+        {
+            if ev.correlation_id.as_deref() == Some("query-benign-1") && ev.message_type == "error"
+            {
+                benign_err = Some(ev);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        benign_err.expect("benign query error").payload["code"],
+        "provider_query_failed"
+    );
+    benign_engine.shutdown().await;
+
+    // 2. Real auth stderr (`401 Unauthorized`) maps to `auth_required` via ProviderManifest.
+    let auth_engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-query-auth".to_string(),
+            node_name: "Query Auth".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest],
+            ..EngineConfig::default()
+        },
+        Arc::new(GrokProbeMockTransportFactory {
+            stderr_lines: vec!["HTTP 401 Unauthorized: API key expired".to_string()],
+            fail_extension_rpc: true,
+        }),
+    )
+    .await
+    .expect("create auth engine");
+    let mut rx_auth = auth_engine.subscribe_events();
+    auth_engine
+        .handle_envelope(Envelope::new(
+            "query-auth-1",
+            "provider.query",
+            "2026-12-28T04:36:05Z",
+            json!({
+                "providerId": "grok",
+                "extensionMethods": ["_x.ai/billing"]
+            }),
+        ))
+        .await;
+    let mut auth_err = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx_auth.recv()).await {
+            if ev.correlation_id.as_deref() == Some("query-auth-1") && ev.message_type == "error" {
+                auth_err = Some(ev);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        auth_err.expect("auth query error").payload["code"],
+        "auth_required"
+    );
+    auth_engine.shutdown().await;
+}
+
+#[test]
+fn closed_protocol_enums_roundtrip_and_reject_unknown_values() {
+    use acpd_core::hub::{
+        FileTransferDirection, FileTransferTargetScope, FileTransferTransport, GoalControlAction,
+        NodeFileTransferInitRequest, PromptQueueControlAction, PromptQueueControlRequest,
+        SessionGoalControlRequest,
+    };
+
+    let goal: SessionGoalControlRequest = serde_json::from_value(json!({
+        "sessionId": "s1",
+        "action": "pause"
+    }))
+    .expect("decode valid GoalControlAction");
+    assert_eq!(goal.action, GoalControlAction::Pause);
+    assert_eq!(serde_json::to_value(&goal).unwrap()["action"], "pause");
+    assert!(serde_json::from_value::<SessionGoalControlRequest>(json!({
+        "sessionId": "s1",
+        "action": "destroy"
+    }))
+    .is_err());
+
+    let queue: PromptQueueControlRequest = serde_json::from_value(json!({
+        "sessionId": "s1",
+        "action": "resume"
+    }))
+    .expect("decode valid PromptQueueControlAction");
+    assert_eq!(queue.action, PromptQueueControlAction::Resume);
+    assert_eq!(serde_json::to_value(&queue).unwrap()["action"], "resume");
+    assert!(serde_json::from_value::<PromptQueueControlRequest>(json!({
+        "sessionId": "s1",
+        "action": "send_now"
+    }))
+    .is_err());
+
+    let xfer: NodeFileTransferInitRequest = serde_json::from_value(json!({
+        "transferId": "tx1",
+        "filename": "a.txt",
+        "byteSize": 5,
+        "direction": "upload",
+        "targetScope": "workspace",
+        "preferredTransport": "relay_chunked"
+    }))
+    .expect("decode valid NodeFileTransferInitRequest enums");
+    assert_eq!(xfer.direction, Some(FileTransferDirection::Upload));
+    assert_eq!(xfer.target_scope, Some(FileTransferTargetScope::Workspace));
+    assert_eq!(
+        xfer.preferred_transport,
+        Some(FileTransferTransport::RelayChunked)
+    );
+    let xfer_val = serde_json::to_value(&xfer).unwrap();
+    assert_eq!(xfer_val["direction"], "upload");
+    assert_eq!(xfer_val["targetScope"], "workspace");
+    assert_eq!(xfer_val["preferredTransport"], "relay_chunked");
+
+    for bad_payload in [
+        json!({"transferId": "tx1", "filename": "a.txt", "byteSize": 5, "direction": "download"}),
+        json!({"transferId": "tx1", "filename": "a.txt", "byteSize": 5, "targetScope": "root"}),
+        json!({"transferId": "tx1", "filename": "a.txt", "byteSize": 5, "preferredTransport": "s3_direct"}),
+    ] {
+        assert!(
+            serde_json::from_value::<NodeFileTransferInitRequest>(bad_payload).is_err(),
+            "unknown closed enum variant must be rejected"
+        );
     }
 }

@@ -7,6 +7,7 @@ use crate::acp::{
 use crate::hub::{
     bound_tool_raw_input, AgentActivityState, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
 };
+use crate::provider::{AgentConfigSlot, ConfigSlotsConfig, ProviderManifest};
 
 use super::telemetry::{compute_cache_breakdown, SettledTurnTelemetry};
 use super::{
@@ -15,12 +16,27 @@ use super::{
 };
 
 impl SessionState {
-    /// Applies a `session/new`, `session/resume`, or `session/load` result.
+    /// Applies a `session/new`, `session/resume`, or `session/load` result using default slot and
+    /// tier lookup rules.
     pub fn apply_session_new(
         &mut self,
         result: &SessionNewResult,
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
+        self.apply_session_new_with_manifest(result, None, now)
+    }
+
+    /// Applies a `session/new`, `session/resume`, or `session/load` result using the provider's
+    /// [`ProviderManifest`] for tier metadata extraction and config-slot resolution.
+    pub fn apply_session_new_with_manifest(
+        &mut self,
+        result: &SessionNewResult,
+        manifest: Option<&ProviderManifest>,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        let slots = manifest
+            .map(|m| &m.config_slots)
+            .unwrap_or_else(|| ConfigSlotsConfig::standard_defaults());
         let mut ops = Vec::new();
         if !result.session_id.is_empty() {
             self.acp_session_id = Some(result.session_id.clone());
@@ -30,16 +46,16 @@ impl SessionState {
         if self.header.updated_at.is_none() {
             self.header.updated_at = Some(now.to_string());
         }
-        if let Some(tier) = result.tier_name() {
+        let tier = manifest.map_or_else(|| result.tier_name(), |m| m.extract_tier_name(result));
+        if let Some(tier) = tier {
             self.header.active_tier_label = Some(tier);
         }
         let mut has_model_config_option = false;
         if !result.config_options.is_empty() {
-            has_model_config_option = result
-                .config_options
-                .iter()
-                .any(|opt| opt.category.as_deref() == Some("model") || opt.id == "model");
-            self.merge_config_options(&result.config_options);
+            has_model_config_option = slots
+                .find_option(&result.config_options, AgentConfigSlot::Model)
+                .is_some();
+            self.merge_config_options_with_slots(&result.config_options, slots);
             ops.push(TranscriptDeltaOp::ConfigOptionsReplace {
                 config_options: self.config_options.clone(),
             });
@@ -93,6 +109,16 @@ impl SessionState {
     pub fn apply_update(
         &mut self,
         update: &ParsedSessionUpdate,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        self.apply_update_with_slots(update, ConfigSlotsConfig::standard_defaults(), now)
+    }
+
+    /// Applies one parsed ACP update using provider-declared config slot matchers.
+    pub fn apply_update_with_slots(
+        &mut self,
+        update: &ParsedSessionUpdate,
+        slots: &ConfigSlotsConfig,
         now: &str,
     ) -> Vec<TranscriptDeltaOp> {
         // Only conversational content updates advance `header.updated_at`; control-plane
@@ -515,7 +541,7 @@ impl SessionState {
                 }]
             }
             ParsedSessionUpdate::ConfigOptionUpdate { config_options } => {
-                self.merge_config_options(config_options);
+                self.merge_config_options_with_slots(config_options, slots);
                 vec![TranscriptDeltaOp::ConfigOptionsReplace {
                     config_options: self.config_options.clone(),
                 }]
@@ -523,7 +549,7 @@ impl SessionState {
             ParsedSessionUpdate::CurrentModeUpdate { current_mode_id } => {
                 self.header.current_mode_id = Some(current_mode_id.clone());
                 for opt in &mut self.config_options {
-                    if opt.category.as_deref() == Some("mode") || opt.id == "mode" {
+                    if slots.matches_option(opt, AgentConfigSlot::Mode) {
                         opt.current_value = current_mode_id.clone();
                     }
                 }
@@ -847,7 +873,11 @@ impl SessionState {
         })
     }
 
-    fn merge_config_options(&mut self, incoming: &[ConfigOption]) {
+    fn merge_config_options_with_slots(
+        &mut self,
+        incoming: &[ConfigOption],
+        slots: &ConfigSlotsConfig,
+    ) {
         for opt in incoming {
             if let Some(existing) = self.config_options.iter_mut().find(|o| o.id == opt.id) {
                 *existing = opt.clone();
@@ -855,13 +885,16 @@ impl SessionState {
                 self.config_options.push(opt.clone());
             }
         }
-        self.refresh_header_config_fields();
+        self.refresh_header_config_fields_with_slots(slots);
     }
 
     pub fn refresh_header_config_fields(&mut self) {
+        self.refresh_header_config_fields_with_slots(ConfigSlotsConfig::standard_defaults());
+    }
+
+    pub fn refresh_header_config_fields_with_slots(&mut self, slots: &ConfigSlotsConfig) {
         for opt in &self.config_options {
-            let cat = opt.category.as_deref().unwrap_or("");
-            if cat == "model" || opt.id == "model" {
+            if slots.matches_option(opt, AgentConfigSlot::Model) {
                 self.header.current_model_id = Some(opt.current_value.clone());
                 self.header.current_model_label = opt
                     .options
@@ -869,14 +902,9 @@ impl SessionState {
                     .find(|c| c.value == opt.current_value)
                     .map(|c| c.name.clone())
                     .or_else(|| Some(opt.current_value.clone()));
-            } else if cat == "thought_level"
-                || matches!(
-                    opt.id.as_str(),
-                    "thought_level" | "reasoning_effort" | "thinking_level"
-                )
-            {
+            } else if slots.matches_option(opt, AgentConfigSlot::ThoughtLevel) {
                 self.header.current_thought_level_label = Some(opt.current_value.clone());
-            } else if cat == "mode" || opt.id == "mode" {
+            } else if slots.matches_option(opt, AgentConfigSlot::Mode) {
                 self.header.current_mode_id = Some(opt.current_value.clone());
             }
         }

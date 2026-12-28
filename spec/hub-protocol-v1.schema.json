@@ -145,6 +145,10 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDeleteRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "session.evicted" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEvictedEvent" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "session.compact" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionCompactRequest" } } }
     },
@@ -357,6 +361,18 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/HostHookResultRequest" } } }
     },
     {
+      "if": { "properties": { "type": { "const": "provider.auth.cancel" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProviderAuthCancelRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "provider.auth.stderr" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProviderAuthStderrEvent" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "provider.query" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/ProviderQueryRequest" } } }
+    },
+    {
       "if": { "properties": { "type": { "const": "engine.lagged" } } },
       "then": { "properties": { "payload": { "$ref": "#/$defs/EngineLaggedEvent" } } }
     }
@@ -401,6 +417,7 @@
         "session.update",
         "session.delete",
         "session.disconnect",
+        "session.evicted",
         "session.fork",
         "session.switch_provider",
         "session.compact",
@@ -450,7 +467,10 @@
         "providers.remove",
         "provider.probe",
         "provider.auth",
+        "provider.auth.cancel",
+        "provider.auth.stderr",
         "provider.logout",
+        "provider.query",
         "orchestration.send_to_session",
         "orchestration.send_to_session.result",
         "orchestration.child_completed",
@@ -2957,6 +2977,58 @@
       "additionalProperties": false,
       "properties": {
         "skipped": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionEvictedEvent": {
+      "description": "Emitted when the acpd idle reaper evicts a cold session from in-memory state.",
+      "type": "object",
+      "required": ["sessionId", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ProviderAuthCancelRequest": {
+      "description": "Aborts an in-flight `provider.auth` subprocess for the target provider.",
+      "type": "object",
+      "required": ["providerId"],
+      "additionalProperties": false,
+      "properties": {
+        "providerId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ProviderAuthStderrEvent": {
+      "description": "Diagnostic stderr line streamed during an interactive `provider.auth` flow.",
+      "type": "object",
+      "required": ["providerId", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "providerId": { "type": "string", "minLength": 1 },
+        "line": { "type": "string" }
+      }
+    },
+    "ProviderQueryRequest": {
+      "description": "Runs a short-lived ACP provider query (extension RPCs and/or one-shot status prompt).",
+      "type": "object",
+      "required": ["providerId"],
+      "additionalProperties": false,
+      "properties": {
+        "providerId": { "type": "string", "minLength": 1 },
+        "workingDirectory": { "type": ["string", "null"] },
+        "extensionMethods": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "optionalExtensionMethods": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "promptText": { "type": ["string", "null"] },
+        "envOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
       }
     },
     "NodeFileTransferInitRequest": {

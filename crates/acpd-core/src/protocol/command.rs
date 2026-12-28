@@ -6,9 +6,9 @@ use super::{
     ApprovalDecideRequest, ChildCompletedEvent, HostHookResultRequest,
     NodeFileTransferAbortRequest, NodeFileTransferChunkRequest, NodeFileTransferCommitRequest,
     NodeFileTransferInitRequest, ProjectAddRequest, ProjectRemoveRequest, ProjectUpdateRequest,
-    PromptCancelRequest, PromptQueueControlRequest, PromptSendRequest, ProviderAuthCancelRequest,
-    ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest,
-    ProviderRemoveRequest, ProviderUpsertRequest, SendToSessionRequest,
+    PromptCancelRequest, PromptQueueControlAction, PromptQueueControlRequest, PromptSendRequest,
+    ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest,
+    ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest, SendToSessionRequest,
     SessionBackgroundTaskCancelRequest, SessionBranchBroadcastRequest, SessionBranchCancelRequest,
     SessionBranchDisposeRequest, SessionBranchForkRequest, SessionBranchLandBatchRequest,
     SessionBranchLandRequest, SessionBranchPeekRequest, SessionBranchPruneRequest,
@@ -213,7 +213,7 @@ impl InboundCommand {
             // Queue edits/pause/remove/clear are safe during compaction; `resume` must NOT drain
             // a live turn concurrently while compaction holds the session lock.
             Self::PromptQueueControl(req) => {
-                if req.action.eq_ignore_ascii_case("resume") {
+                if req.action == PromptQueueControlAction::Resume {
                     CompactionLockPolicy::RequireNotCompacting {
                         session_id: &req.session_id,
                         error_code: "session_busy",

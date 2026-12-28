@@ -409,8 +409,19 @@ pub struct SessionNewResult {
 impl SessionNewResult {
     /// Extracts the account/subscription tier label from `_meta` using standard lookup paths.
     pub fn tier_name(&self) -> Option<String> {
+        let default_paths = ["antigravity.tier.name", "tier.name", "tier"];
+        self.extract_tier_from_paths(default_paths.iter().copied())
+    }
+
+    /// Extracts the account/subscription tier label from `_meta` using explicit manifest-declared
+    /// dotted lookup paths.
+    pub fn tier_name_with_paths(&self, paths: &[String]) -> Option<String> {
+        self.extract_tier_from_paths(paths.iter().map(String::as_str))
+    }
+
+    fn extract_tier_from_paths<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Option<String> {
         let meta = self.meta.as_ref()?;
-        for path in ["antigravity.tier.name", "tier.name", "tier"] {
+        for path in paths {
             let mut cur = meta;
             let mut found = true;
             for seg in path.split('.') {

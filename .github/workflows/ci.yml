@@ -30,21 +30,18 @@ jobs:
           python-version: "3.12"
 
       - name: Install schema validators
-        run: python -m pip install --upgrade pip pyyaml jsonschema
+        run: python -m pip install --upgrade pip jsonschema
 
-      - name: Validate JSON Schemas, YAML provider manifests, and NDJSON fixtures
+      - name: Validate JSON Schemas and golden/NDJSON fixtures
         run: |
           python - <<'PY'
           import json
           import pathlib
-          import yaml
           from jsonschema import Draft202012Validator
 
           root = pathlib.Path(".")
-          schema_paths = [
-              root / "spec/hub-protocol-v1.schema.json",
-              root / "spec/acp-extensions.schema.json",
-          ]
+          schema_paths = sorted((root / "spec").glob("*.schema.json"))
+          assert schema_paths, "no spec/*.schema.json files found"
           for path in schema_paths:
               data = json.loads(path.read_text(encoding="utf-8"))
               Draft202012Validator.check_schema(data)
@@ -54,6 +51,8 @@ jobs:
           acp_validator = Draft202012Validator(acp_schema)
           hub_schema = json.loads((root / "spec/hub-protocol-v1.schema.json").read_text(encoding="utf-8"))
           hub_validator = Draft202012Validator(hub_schema)
+          kb_schema = json.loads((root / "spec/knowledge-v1.schema.json").read_text(encoding="utf-8"))
+          kb_validator = Draft202012Validator(kb_schema)
 
           for ndjson_path in sorted((root / "spec/fixtures").glob("*.ndjson")):
               lines = [l for l in ndjson_path.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -70,18 +69,23 @@ jobs:
               hub_validator.validate(envelope)
               print(f"OK hub golden fixture: {case_name}")
 
+          golden_kb_path = root / "spec/fixtures/knowledge_v1_golden.json"
+          golden_kb = json.loads(golden_kb_path.read_text(encoding="utf-8"))
+          assert isinstance(golden_kb.get("envelopes"), list) and golden_kb["envelopes"], "empty golden knowledge fixtures"
+          for idx, envelope in enumerate(golden_kb["envelopes"]):
+              kb_validator.validate(envelope)
+              print(f"OK knowledge golden fixture[{idx}]: {envelope.get('type')}")
+
           for expected_path in sorted((root / "spec/fixtures").glob("*.expected.json")):
               json.loads(expected_path.read_text(encoding="utf-8"))
               print(f"OK expected json: {expected_path}")
 
-          required_provider_keys = {"schema_version", "id", "name", "provider_kind", "launch", "config_slots", "extensions", "auth"}
-          for yaml_path in sorted((root / "spec/providers").glob("*.yaml")):
-              manifest = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-              assert isinstance(manifest, dict), f"manifest must be a mapping: {yaml_path}"
-              missing = required_provider_keys - set(manifest.keys())
-              assert not missing, f"{yaml_path} missing keys: {missing}"
-              assert manifest["schema_version"] == 1, f"{yaml_path} schema_version must be 1"
-              print(f"OK provider manifest: {yaml_path}")
+          # Provider manifests (`spec/providers/*.yaml`) are authoritatively validated by
+          # the real Rust `ProviderManifest` loader/validator via `cargo run -p acpd-daemon -- --check`
+          # and `cargo test --workspace` (no duplicated Python key enumeration).
+          provider_yamls = sorted((root / "spec/providers").glob("*.yaml"))
+          assert provider_yamls, "no spec/providers/*.yaml manifests found"
+          print(f"OK provider manifest count: {len(provider_yamls)} (validated by Rust acpd-daemon --check)")
           PY
 
   rust-workspace:

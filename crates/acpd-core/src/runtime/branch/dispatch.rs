@@ -533,6 +533,7 @@ impl AcpdEngine {
             session_id.clone(),
             branch_id.clone(),
             agent_id.clone(),
+            manifest.clone(),
             read_only,
             Arc::clone(&fork_sinks),
             connected.events,
@@ -1070,11 +1071,13 @@ impl AcpdEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_branch_event_pump(
         &self,
         session_id: String,
         branch_id: String,
         agent_id: String,
+        manifest: crate::provider::ProviderManifest,
         read_only: bool,
         fork_sinks: ForkTextSinks,
         mut events: mpsc::Receiver<PeerEvent>,
@@ -1084,7 +1087,7 @@ impl AcpdEngine {
             while let Some(event) = events.recv().await {
                 match event {
                     PeerEvent::Notification { method, params } => {
-                        if !crate::providers::is_session_update_notification(&method) {
+                        if !manifest.is_session_update_notification(&method) {
                             continue;
                         }
                         let Some(val) = params else { continue };

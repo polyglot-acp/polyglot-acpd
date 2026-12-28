@@ -17,6 +17,11 @@ use crate::hub::AgentProviderKind;
 use crate::providers::acp::wire::InitializeResult;
 use crate::providers::manifest::ProviderManifest;
 
+/// Default ordered ACP goal-control RPC methods when a provider manifest omits
+/// `extensions.goal_control_methods`.
+pub(crate) const DEFAULT_GOAL_CONTROL_METHODS: &[&str] =
+    &["_session/goal", codex::LEGACY_GOAL_CONTROL_METHOD];
+
 /// Returns `true` when an ACP connection to `manifest` should forward HTTP/SSE MCP servers,
 /// accounting for both `initialize` capabilities and per-vendor quirks (`ADR 0003 §1`).
 pub fn supports_http_mcp_for_provider(
@@ -32,12 +37,6 @@ pub fn supports_http_mcp_for_provider(
         AgentProviderKind::Grok => grok::FORCE_HTTP_MCP,
         AgentProviderKind::Custom => deepseek::FORCE_HTTP_MCP,
     }
-}
-
-/// Returns `true` if `method` is a standard or vendor-aliased ACP session-update notification
-/// (`session/update`, `_x.ai/session/update`, `_x.ai/session_notification`).
-pub fn is_session_update_notification(method: &str) -> bool {
-    method == "session/update" || grok::is_session_update_method(method)
 }
 
 /// Returns `true` if `method` is an interactive user-question RPC that side branches must suppress
@@ -58,12 +57,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn provider_notification_and_question_classifiers_isolate_vendor_methods() {
-        assert!(is_session_update_notification("session/update"));
-        assert!(is_session_update_notification("_x.ai/session/update"));
-        assert!(is_session_update_notification("_x.ai/session_notification"));
-        assert!(!is_session_update_notification("session/cancel"));
-
+    fn provider_question_classifier_isolates_vendor_methods() {
         assert!(is_interactive_question_rpc("elicitation/create"));
         assert!(is_interactive_question_rpc("_x.ai/ask_user_question"));
         assert!(!is_interactive_question_rpc("session/request_permission"));

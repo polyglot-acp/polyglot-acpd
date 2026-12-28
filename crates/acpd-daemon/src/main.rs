@@ -164,6 +164,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = DaemonArgs::parse();
     let manifests = if args.providers_dir.exists() {
         load_providers_from_dir(&args.providers_dir)?
+    } else if args.check {
+        return Err(format!(
+            "Providers directory does not exist: {}",
+            args.providers_dir.display()
+        )
+        .into());
     } else {
         warn!(
             dir = %args.providers_dir.display(),
@@ -173,6 +179,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.check {
+        if manifests.is_empty() {
+            return Err(format!(
+                "No provider manifests (*.yaml) found in {}",
+                args.providers_dir.display()
+            )
+            .into());
+        }
         let registration = build_node_register(&args, &manifests);
         println!("{}", serde_json::to_string_pretty(&registration)?);
         return Ok(());

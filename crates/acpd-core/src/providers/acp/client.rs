@@ -6,7 +6,7 @@ use crate::acp::{
     parse_goal_snapshot, ContentBlock, GoalControlResult, InitializeResult, SessionNewResult,
     SessionPromptResult, SetConfigOptionResult,
 };
-use crate::error::Result;
+use crate::error::{AcpdError, Result};
 use crate::transport::JsonRpcPeer;
 use crate::ACP_PROTOCOL_VERSION;
 
@@ -381,6 +381,20 @@ impl AcpClient {
         objective: Option<&str>,
         token_budget: Option<u64>,
     ) -> Result<GoalControlResult> {
+        self.control_goal_with_methods(session_id, action, objective, token_budget, &[])
+            .await
+    }
+
+    /// Sends a structured goal control action using an ordered list of provider-declared RPC
+    /// methods (from `ProviderManifest::goal_control_methods`), advancing on `-32601 Method not found`.
+    pub async fn control_goal_with_methods(
+        &self,
+        session_id: &str,
+        action: &str,
+        objective: Option<&str>,
+        token_budget: Option<u64>,
+        methods: &[&str],
+    ) -> Result<GoalControlResult> {
         let mut params = json!({
             "sessionId": session_id,
             "action": action,
@@ -391,21 +405,32 @@ impl AcpClient {
         if let Some(budget) = token_budget {
             params["tokenBudget"] = json!(budget);
         }
-        let raw = match self
-            .peer
-            .send_request("_session/goal", Some(params.clone()))
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if err.is_method_not_found() => {
-                self.peer
-                    .send_request(
-                        crate::providers::codex::LEGACY_GOAL_CONTROL_METHOD,
-                        Some(params),
-                    )
-                    .await?
+        let candidates = if methods.is_empty() {
+            crate::providers::DEFAULT_GOAL_CONTROL_METHODS
+        } else {
+            methods
+        };
+        let mut last_err = None;
+        let mut raw_opt = None;
+        for method in candidates {
+            match self.peer.send_request(method, Some(params.clone())).await {
+                Ok(v) => {
+                    raw_opt = Some(v);
+                    break;
+                }
+                Err(err) if err.is_method_not_found() => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
+        }
+        let raw = match raw_opt {
+            Some(v) => v,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    AcpdError::Protocol("no goal control RPC methods configured".to_string())
+                }));
+            }
         };
         let has_snapshot = raw.get("goal").is_some_and(Value::is_object)
             || raw.get("status").is_some()

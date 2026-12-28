@@ -1,7 +1,7 @@
 //! Provider manifest runtime upsert/remove, capability probing, authentication, logout, and queries.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +14,14 @@ use crate::acp::{
 use crate::client::AcpClient;
 use crate::error::{AcpdError, Result};
 use crate::hub::{
-    Envelope, ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest,
-    ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest,
+    Envelope, ProviderAuthCancelRequest, ProviderAuthRequest, ProviderAuthStderrEvent,
+    ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest,
+    ProviderUpsertRequest,
 };
 use crate::now_rfc3339;
 use crate::provider::{
-    ConfigSlotsConfig, LaunchConfig, PlatformSearchPaths, ProviderAuthConfig, ProviderCapabilities,
-    ProviderExtensions, ProviderManifest,
+    AgentConfigSlot, ConfigSlotsConfig, LaunchConfig, PlatformSearchPaths, ProviderAuthConfig,
+    ProviderCapabilities, ProviderExtensions, ProviderManifest,
 };
 use crate::transport::PeerEvent;
 
@@ -134,11 +135,12 @@ impl AcpdEngine {
         // Collect available_commands_update notifications emitted right after session/new.
         let collected_commands = Arc::new(Mutex::new(Vec::<crate::acp::AvailableCommand>::new()));
         let cmd_sink = Arc::clone(&collected_commands);
+        let probe_manifest = manifest.clone();
         let mut events = connected.events;
         let pump = tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
                 if let PeerEvent::Notification { method, params } = ev {
-                    if method == "session/update" {
+                    if probe_manifest.is_session_update_notification(&method) {
                         if let Some(val) = params {
                             if let Ok(notif) =
                                 serde_json::from_value::<SessionUpdateNotification>(val)
@@ -199,15 +201,14 @@ impl AcpdEngine {
                             .await
                     {
                         extra.insert("configOptions".to_string(), json!(sess.config_options));
-                        let tier_name = sess.tier_name();
+                        let tier_name = manifest.extract_tier_name(&sess);
                         extra.insert("tierName".to_string(), json!(tier_name));
 
                         let mut by_model_typed: Option<BTreeMap<String, Vec<ConfigOption>>> = None;
                         if req.include_model_config_probe {
-                            if let Some(model_opt) = sess.config_options.iter().find(|opt| {
-                                opt.category.as_deref() == Some("model")
-                                    || opt.id.eq_ignore_ascii_case("model")
-                            }) {
+                            if let Some(model_opt) = manifest
+                                .find_option_for_slot(&sess.config_options, AgentConfigSlot::Model)
+                            {
                                 let mut by_model = serde_json::Map::new();
                                 let mut typed = BTreeMap::new();
                                 by_model.insert(
@@ -328,21 +329,26 @@ impl AcpdEngine {
         let mut child = connected.child;
         let client = AcpClient::new(connected.peer);
         let auth_sid = format!("provider_auth:{}", manifest.id);
-        self.spawn_peer_event_pump(auth_sid.clone(), None, connected.events);
+        self.spawn_peer_event_pump(auth_sid.clone(), None, manifest.clone(), connected.events);
 
         let stderr_pump = connected.stderr.map(|mut rx| {
             let engine = self.clone();
             let provider_id = manifest.id.clone();
             tokio::spawn(async move {
                 while let Some(line) = rx.recv().await {
-                    let mut env = Envelope::new(
+                    let payload = ProviderAuthStderrEvent {
+                        provider_id: provider_id.clone(),
+                        line,
+                    };
+                    if let Ok(mut env) = Envelope::from_typed(
                         new_msg_id(),
                         "provider.auth.stderr",
                         now_rfc3339(),
-                        json!({ "providerId": provider_id, "line": line }),
-                    );
-                    env.node_id = Some(engine.inner.config.node_id.clone());
-                    engine.emit(env);
+                        &payload,
+                    ) {
+                        env.node_id = Some(engine.inner.config.node_id.clone());
+                        engine.emit(env);
+                    }
                 }
             })
         });
@@ -487,6 +493,7 @@ impl AcpdEngine {
             .prompt_text
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
+        let query_manifest = manifest.clone();
         let mut events = connected.events;
         let collector_buf = Arc::clone(&collected_text);
         let collector = tokio::spawn(async move {
@@ -499,7 +506,7 @@ impl AcpdEngine {
                     params: Some(params),
                 } = ev
                 {
-                    if !crate::providers::is_session_update_notification(&method) {
+                    if !query_manifest.is_session_update_notification(&method) {
                         continue;
                     }
                     if let Ok(notif) = serde_json::from_value::<SessionUpdateNotification>(params) {
@@ -511,6 +518,18 @@ impl AcpdEngine {
                     }
                 }
             }
+        });
+        let saw_unauth_stderr = Arc::new(AtomicBool::new(false));
+        let stderr_watch = connected.stderr.map(|mut rx| {
+            let unauth_re = manifest.unauthenticated_stderr_regex_set();
+            let unauth_flag = Arc::clone(&saw_unauth_stderr);
+            tokio::spawn(async move {
+                while let Some(line) = rx.recv().await {
+                    if unauth_re.as_ref().is_some_and(|re| re.is_match(&line)) {
+                        unauth_flag.store(true, Ordering::Release);
+                    }
+                }
+            })
         });
 
         let client_meta = if manifest.capabilities.client_initialize_meta.is_null() {
@@ -580,6 +599,9 @@ impl AcpdEngine {
         if let Some(mut c) = child.take() {
             c.kill_tree().await;
         }
+        if let Some(watch) = stderr_watch {
+            let _ = tokio::time::timeout(Duration::from_millis(50), watch).await;
+        }
         if want_prompt {
             let _ = tokio::time::timeout(timeouts.provider_query_drain, collector).await;
             let text = collected_text.lock().await.clone();
@@ -591,7 +613,7 @@ impl AcpdEngine {
         match res {
             Ok(()) => self.emit_ack_extra(corr_id, Some("queried".to_string()), None, extra),
             Err(err) => {
-                let code = if err.is_auth_required() {
+                let code = if err.is_auth_required() || saw_unauth_stderr.load(Ordering::Acquire) {
                     "auth_required"
                 } else {
                     "provider_query_failed"

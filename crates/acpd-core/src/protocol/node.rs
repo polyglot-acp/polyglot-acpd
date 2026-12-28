@@ -530,6 +530,16 @@ pub struct ProviderAuthCancelRequest {
     pub provider_id: String,
 }
 
+/// `provider.auth.stderr` event payload streaming diagnostic stderr lines during `provider.auth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthStderrEvent {
+    /// Engine identifies the provider whose auth subprocess emitted `line`; clients display it read-only.
+    pub provider_id: String,
+    /// Engine forwards one sanitized stderr line from the auth subprocess; clients display it read-only.
+    pub line: String,
+}
+
 /// `provider.logout` request payload (runs ACP `logout`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -616,6 +626,35 @@ pub struct ProjectRemoveRequest {
     pub project_id: String,
 }
 
+/// Closed transfer direction enum for `node.file.transfer.init` (`spec/hub-protocol-v1.schema.json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferDirection {
+    /// Client uploads a file into node-local staging storage.
+    #[default]
+    Upload,
+}
+
+/// Closed staging destination scope enum for `node.file.transfer.init` (`spec/hub-protocol-v1.schema.json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferTargetScope {
+    /// Engine stages the uploaded file under the isolated node staging root.
+    #[default]
+    Staging,
+    /// Client requests direct workspace placement when enabled by the target node.
+    Workspace,
+}
+
+/// Closed preferred transport enum for `node.file.transfer.init` (`spec/hub-protocol-v1.schema.json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTransferTransport {
+    /// Client streams base64 chunks through the Hub/Node WebSocket relay channel.
+    #[default]
+    RelayChunked,
+}
+
 /// `node.file.transfer.init` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -625,9 +664,9 @@ pub struct NodeFileTransferInitRequest {
     pub node_id: Option<String>,
     /// Client mints a unique transfer ID for chunk correlation; engine tracks staged transfer state under it.
     pub transfer_id: String,
-    /// Client optionally declares transfer direction (`upload`/`download`); engine validates it read-only.
+    /// Client optionally declares the closed transfer direction; engine defaults to `Upload`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direction: Option<String>,
+    pub direction: Option<FileTransferDirection>,
     /// Client optionally associates this staged transfer with a session ID; engine scopes staging metadata to it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -644,12 +683,12 @@ pub struct NodeFileTransferInitRequest {
     /// Client optionally declares the expected hex SHA-256 digest; engine verifies it before commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// Client optionally selects the staging destination scope; engine resolves the staging root from it read-only.
+    /// Client optionally selects the closed staging destination scope; engine defaults to `Staging`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_scope: Option<String>,
-    /// Client optionally hints the preferred transfer transport; engine treats it as read-only metadata.
+    pub target_scope: Option<FileTransferTargetScope>,
+    /// Client optionally hints the closed preferred transfer transport; engine treats it as read-only metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_transport: Option<String>,
+    pub preferred_transport: Option<FileTransferTransport>,
 }
 
 /// `node.file.transfer.chunk` request payload.

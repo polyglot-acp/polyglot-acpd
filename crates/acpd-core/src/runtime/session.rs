@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::config::HostPolicy;
 use crate::error::AcpdError;
 use crate::hub::{
-    AgentActivityState, ApprovalRequestedEvent, ChildCompletionStatus, Envelope,
+    AgentActivityState, ApprovalRequestedEvent, ChildCompletionStatus, Envelope, GoalControlAction,
     SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest, SessionDiffsResult,
     SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
     SessionGoalControlRequest, SessionHeader, SessionHydrateRequest, SessionIdRequest,
@@ -18,14 +18,14 @@ use crate::hub::{
     TranscriptEntry,
 };
 use crate::now_rfc3339;
+use crate::provider::{AgentConfigSlot, ConfigSlotsConfig};
 use crate::reducer::{
     entry_branch_id, entry_id_of, entry_is_detached, entry_searchable_text, SessionState,
 };
 use crate::sync::ReplayDecision;
 
 use super::inventory::{
-    apply_preferences_to_config_options, is_mode_config_option, is_model_config_option,
-    is_thought_config_option, project_config_options_for_model, sort_session_headers,
+    apply_preferences_to_config_options, project_config_options_for_model, sort_session_headers,
 };
 use super::{
     new_msg_id, AcpdEngine, CompactionInterrupt, LiveAgentHandle, ManagedSession, QueuedPrompt,
@@ -125,6 +125,11 @@ impl AcpdEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let config_slots = self
+            .find_manifest(&agent_id)
+            .await
+            .map(|m| m.config_slots)
+            .unwrap_or_default();
         if !req.config_options.is_empty() {
             state.config_options = req.config_options;
         } else {
@@ -138,6 +143,7 @@ impl AcpdEngine {
                         &agent.config_options,
                         &agent.model_config_options,
                         preferred_model_id.as_deref(),
+                        &config_slots,
                     );
                 }
                 if req.available_commands.is_empty() && !agent.available_commands.is_empty() {
@@ -153,9 +159,10 @@ impl AcpdEngine {
             preferred_model_id.as_deref(),
             preferred_thought_level.as_deref(),
             preferred_mode_id.as_deref(),
+            &config_slots,
         );
         if !state.config_options.is_empty() {
-            state.refresh_header_config_fields();
+            state.refresh_header_config_fields_with_slots(&config_slots);
         }
         if let Some(ref m) = preferred_model_id {
             state.header.current_model_id = Some(m.clone());
@@ -242,9 +249,14 @@ impl AcpdEngine {
         sanitize_cold_restored_branches(&mut state, &now);
         state.branch_handles = req.branch_handles;
         state.refresh_branch_header_fields();
+        let hydrate_manifest = self.find_manifest(&req.agent_id).await;
+        let hydrate_slots = hydrate_manifest
+            .as_ref()
+            .map(|m| &m.config_slots)
+            .unwrap_or_else(|| ConfigSlotsConfig::standard_defaults());
         state.plan = req.plan;
         state.config_options = req.config_options;
-        state.refresh_header_config_fields();
+        state.refresh_header_config_fields_with_slots(hydrate_slots);
         state.available_commands = req.available_commands;
         if let Some(usage) = req.usage {
             let mut usage = *usage;
@@ -287,7 +299,7 @@ impl AcpdEngine {
             .map(str::to_string);
         managed.notify_parent_on_complete = req.notify_parent_on_complete;
         managed.state.header.queued_prompt_count = managed.queued_prompts.len() as u32;
-        if let Some(manifest) = self.find_manifest(&req.agent_id).await {
+        if let Some(manifest) = hydrate_manifest {
             managed
                 .semantic
                 .set_background_tool_names(manifest.extensions.background_tool_names);
@@ -758,10 +770,14 @@ impl AcpdEngine {
             let agents = self.inner.agents.lock().await;
             agents.iter().find(|a| a.id == req.target_agent_id).cloned()
         };
-        let target_manifest_bg_tools = self
-            .find_manifest(&req.target_agent_id)
-            .await
-            .map(|m| m.extensions.background_tool_names)
+        let target_manifest = self.find_manifest(&req.target_agent_id).await;
+        let target_manifest_bg_tools = target_manifest
+            .as_ref()
+            .map(|m| m.extensions.background_tool_names.clone())
+            .unwrap_or_default();
+        let target_slots = target_manifest
+            .as_ref()
+            .map(|m| m.config_slots.clone())
             .unwrap_or_default();
         let (header, old_live, snapshot_to_emit, superseded_child) = {
             let mut map = self.inner.sessions.lock().await;
@@ -844,7 +860,8 @@ impl AcpdEngine {
             if let Some(agent) = &cached_target_agent {
                 if !agent.config_options.is_empty() {
                     sess.state.config_options = agent.config_options.clone();
-                    sess.state.refresh_header_config_fields();
+                    sess.state
+                        .refresh_header_config_fields_with_slots(&target_slots);
                 }
                 if agent.tier_label.is_some() {
                     sess.state.header.active_tier_label = agent.tier_label.clone();
@@ -1061,7 +1078,7 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionGoalControlRequest,
     ) {
-        let (client_opt, acp_sid_opt) = {
+        let (client_opt, acp_sid_opt, agent_id) = {
             let map = self.inner.sessions.lock().await;
             let Some(sess) = map.get(&req.session_id) else {
                 self.emit_error(
@@ -1074,18 +1091,25 @@ impl AcpdEngine {
             (
                 sess.live.as_ref().map(|l| l.client.clone()),
                 sess.state.acp_session_id.clone(),
+                sess.state.header.agent_id.clone(),
             )
         };
 
         if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
+            let manifest = self.find_manifest(&agent_id).await;
+            let methods = manifest
+                .as_ref()
+                .map(crate::provider::ProviderManifest::goal_control_methods)
+                .unwrap_or_default();
             let rpc_timeout = self.inner.config.runtime.timeouts.control_rpc;
             let goal_res = match tokio::time::timeout(
                 rpc_timeout,
-                client.control_goal(
+                client.control_goal_with_methods(
                     &acp_sid,
-                    &req.action,
+                    req.action.as_str(),
                     req.objective.as_deref(),
                     req.token_budget,
+                    &methods,
                 ),
             )
             .await
@@ -1105,7 +1129,7 @@ impl AcpdEngine {
                                 sess,
                                 vec![TranscriptDeltaOp::GoalUpdate { goal: Some(snap) }],
                             );
-                        } else if req.action == "clear" {
+                        } else if req.action == GoalControlAction::Clear {
                             sess.state.goal = None;
                             self.push_ops_and_maybe_flush(
                                 sess,
@@ -1119,7 +1143,7 @@ impl AcpdEngine {
             }
         } else {
             // Cold session: allow clearing goal locally cleanly.
-            if req.action == "clear" {
+            if req.action == GoalControlAction::Clear {
                 let mut map = self.inner.sessions.lock().await;
                 if let Some(sess) = map.get_mut(&req.session_id) {
                     sess.state.goal = None;
@@ -1366,6 +1390,24 @@ impl AcpdEngine {
         corr_id: String,
         req: SessionConfigSetRequest,
     ) {
+        let agent_id = {
+            let map = self.inner.sessions.lock().await;
+            let Some(sess) = map.get(&req.session_id) else {
+                self.emit_error(
+                    corr_id,
+                    "session_not_found",
+                    format!("session \"{}\" not found", req.session_id),
+                );
+                return;
+            };
+            sess.state.header.agent_id.clone()
+        };
+        let config_slots = self
+            .find_manifest(&agent_id)
+            .await
+            .map(|m| m.config_slots)
+            .unwrap_or_default();
+
         // Intercept the host's configured bypass-permissions virtual mode cleanly.
         let bypass_mode_id = self
             .inner
@@ -1373,7 +1415,8 @@ impl AcpdEngine {
             .host_policy
             .bypass_permissions_mode_id
             .as_str();
-        if req.config_id == "mode" && req.value == bypass_mode_id {
+        let is_mode_id = config_slots.matches_id(&req.config_id, AgentConfigSlot::Mode);
+        if is_mode_id && req.value == bypass_mode_id {
             let header = {
                 let mut map = self.inner.sessions.lock().await;
                 let Some(sess) = map.get_mut(&req.session_id) else {
@@ -1389,7 +1432,7 @@ impl AcpdEngine {
                 sess.preferred_mode_id = Some(bypass_mode_id.to_string());
                 sess.state.header.current_mode_id = Some(bypass_mode_id.to_string());
                 for opt in &mut sess.state.config_options {
-                    if is_mode_config_option(opt) {
+                    if config_slots.matches_option(opt, AgentConfigSlot::Mode) {
                         opt.current_value = bypass_mode_id.to_string();
                     }
                 }
@@ -1414,7 +1457,7 @@ impl AcpdEngine {
                 );
                 return;
             };
-            if req.config_id == "mode" {
+            if is_mode_id {
                 sess.bypass_permissions = false;
             }
             sess.touch_activity();
@@ -1460,10 +1503,11 @@ impl AcpdEngine {
                         let mut map = self.inner.sessions.lock().await;
                         if let Some(sess) = map.get_mut(&req.session_id) {
                             let now = now_rfc3339();
-                            let ops = sess.state.apply_update(
+                            let ops = sess.state.apply_update_with_slots(
                                 &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
                                     config_options: res.config_options,
                                 },
+                                &config_slots,
                                 &now,
                             );
                             self.push_ops_and_maybe_flush(sess, ops);
@@ -1479,33 +1523,34 @@ impl AcpdEngine {
                         }
                     }
                     Err(err) if err.is_method_not_found() => {
-                        let legacy = if req.config_id == "model" {
-                            match tokio::time::timeout(
-                                rpc_timeout,
-                                client.set_model(&acp_sid, &req.value),
-                            )
-                            .await
-                            {
-                                Ok(r) => r,
-                                Err(_) => Err(AcpdError::Timeout(
-                                    "session/set_model timed out".to_string(),
-                                )),
-                            }
-                        } else if req.config_id == "mode" {
-                            match tokio::time::timeout(
-                                rpc_timeout,
-                                client.set_mode(&acp_sid, &req.value),
-                            )
-                            .await
-                            {
-                                Ok(r) => r,
-                                Err(_) => Err(AcpdError::Timeout(
-                                    "session/set_mode timed out".to_string(),
-                                )),
-                            }
-                        } else {
-                            Err(err)
-                        };
+                        let legacy =
+                            if config_slots.matches_id(&req.config_id, AgentConfigSlot::Model) {
+                                match tokio::time::timeout(
+                                    rpc_timeout,
+                                    client.set_model(&acp_sid, &req.value),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => Err(AcpdError::Timeout(
+                                        "session/set_model timed out".to_string(),
+                                    )),
+                                }
+                            } else if is_mode_id {
+                                match tokio::time::timeout(
+                                    rpc_timeout,
+                                    client.set_mode(&acp_sid, &req.value),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => Err(AcpdError::Timeout(
+                                        "session/set_mode timed out".to_string(),
+                                    )),
+                                }
+                            } else {
+                                Err(err)
+                            };
                         if let Err(lerr) = legacy {
                             self.emit_error(corr_id, "config_update_failed", lerr.to_string());
                             return;
@@ -1522,34 +1567,34 @@ impl AcpdEngine {
         // Update local config choice cleanly (cold session or legacy set_model/set_mode).
         let mut map = self.inner.sessions.lock().await;
         if let Some(sess) = map.get_mut(&req.session_id) {
-            let mut matched_slot = None;
+            let mut matched_slot: Option<AgentConfigSlot> = None;
             for opt in &mut sess.state.config_options {
                 if opt.id == req.config_id {
                     opt.current_value = req.value.clone();
-                    if is_model_config_option(opt) {
-                        matched_slot = Some("model");
-                    } else if is_thought_config_option(opt) {
-                        matched_slot = Some("thought");
-                    } else if is_mode_config_option(opt) {
-                        matched_slot = Some("mode");
+                    if config_slots.matches_option(opt, AgentConfigSlot::Model) {
+                        matched_slot = Some(AgentConfigSlot::Model);
+                    } else if config_slots.matches_option(opt, AgentConfigSlot::ThoughtLevel) {
+                        matched_slot = Some(AgentConfigSlot::ThoughtLevel);
+                    } else if config_slots.matches_option(opt, AgentConfigSlot::Mode) {
+                        matched_slot = Some(AgentConfigSlot::Mode);
                     }
                 }
             }
-            let lower_id = req.config_id.to_ascii_lowercase();
-            if matched_slot == Some("model") || lower_id == "model" {
+            if matched_slot == Some(AgentConfigSlot::Model)
+                || config_slots.matches_id(&req.config_id, AgentConfigSlot::Model)
+            {
                 sess.preferred_model_id = Some(req.value.clone());
                 sess.state.header.current_model_id = Some(req.value.clone());
-            } else if matched_slot == Some("thought")
-                || lower_id == "thought_level"
-                || lower_id == "reasoning_effort"
-                || lower_id == "thinking_level"
+            } else if matched_slot == Some(AgentConfigSlot::ThoughtLevel)
+                || config_slots.matches_id(&req.config_id, AgentConfigSlot::ThoughtLevel)
             {
                 sess.preferred_thought_level = Some(req.value.clone());
-            } else if matched_slot == Some("mode") || lower_id == "mode" {
+            } else if matched_slot == Some(AgentConfigSlot::Mode) || is_mode_id {
                 sess.preferred_mode_id = Some(req.value.clone());
                 sess.state.header.current_mode_id = Some(req.value.clone());
             }
-            sess.state.refresh_header_config_fields();
+            sess.state
+                .refresh_header_config_fields_with_slots(&config_slots);
             let ops = vec![TranscriptDeltaOp::ConfigOptionsReplace {
                 config_options: sess.state.config_options.clone(),
             }];
