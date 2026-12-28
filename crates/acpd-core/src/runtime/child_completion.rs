@@ -372,9 +372,16 @@ impl AcpdEngine {
             return;
         }
 
-        let child_title = map
-            .get(&ev.child_session_id)
-            .map(|c| c.state.header.title.clone());
+        let child_title = ev
+            .child_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                map.get(&ev.child_session_id)
+                    .and_then(resolve_session_title)
+            });
         let Some(parent) = map.get_mut(&ev.parent_session_id) else {
             return;
         };
@@ -398,15 +405,64 @@ impl AcpdEngine {
                 ChildCompletionStatus::Cancelled => "cancelled",
             };
             let summary_trimmed = ev.summary.trim();
+            let (entry_summary, entry_error) = match ev.status {
+                ChildCompletionStatus::Failed => (
+                    None,
+                    (!summary_trimmed.is_empty()).then(|| summary_trimmed.to_string()),
+                ),
+                ChildCompletionStatus::Completed | ChildCompletionStatus::Cancelled => (
+                    (!summary_trimmed.is_empty()).then(|| summary_trimmed.to_string()),
+                    None,
+                ),
+            };
+            let source_node_id = {
+                let trimmed = ev.source_node_id.trim();
+                if trimmed.is_empty() {
+                    self.inner.config.node_id.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let source_session_id = {
+                let trimmed = ev.source_session_id.trim();
+                if trimmed.is_empty() {
+                    ev.child_session_id.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let now = now_rfc3339();
+            let entry_timestamp = if ev.completed_at.trim().is_empty() {
+                now.as_str()
+            } else {
+                ev.completed_at.trim()
+            };
+            let cc_ops = parent.state.append_child_completion(
+                ev.child_session_id.clone(),
+                child_title.clone(),
+                source_node_id.clone(),
+                ev.status,
+                entry_summary,
+                entry_error,
+                entry_timestamp,
+                &now,
+            );
+            let child_completion_entry_id = cc_ops.first().and_then(|op| match op {
+                TranscriptDeltaOp::EntryAppend { entry } => {
+                    Some(crate::reducer::entry_id_of(entry).to_string())
+                }
+                _ => None,
+            });
+            ops.extend(cc_ops);
             let notification_text = if summary_trimmed.is_empty() {
                 format!(
                     "[Child session {} ({}) {}]",
-                    ev.child_session_id, ev.source_node_id, status_label
+                    ev.child_session_id, source_node_id, status_label
                 )
             } else {
                 format!(
                     "[Child session {} ({}) {}]\n{}",
-                    ev.child_session_id, ev.source_node_id, status_label, summary_trimmed
+                    ev.child_session_id, source_node_id, status_label, summary_trimmed
                 )
             };
             let item = QueuedPrompt {
@@ -418,17 +474,18 @@ impl AcpdEngine {
                 compat_notice: None,
                 workflow_mode_name: None,
                 sender_device_name: None,
-                source_node_id: Some(ev.source_node_id.clone()),
-                source_session_id: Some(ev.source_session_id.clone()),
+                source_node_id: Some(source_node_id),
+                source_session_id: Some(source_session_id),
                 source_session_title: child_title,
                 delegation_depth: None,
                 delegation_chain: Vec::new(),
                 notify_parent_on_complete: Some(false),
                 is_child_completion_notification: true,
+                child_completion_entry_id,
                 config_overrides: BTreeMap::new(),
                 restore_config_after_turn: BTreeMap::new(),
-                created_at: ev.completed_at.clone(),
-                suppress_user_entry: false,
+                created_at: entry_timestamp.to_string(),
+                suppress_user_entry: true,
                 before_prompt_evaluated: false,
             };
             if let Some(reserved_gen) = (!parent.is_queue_paused
@@ -438,7 +495,7 @@ impl AcpdEngine {
             {
                 // Preserve any unsettled parent target if this parent is itself a soft-yielded
                 // middle-tier child orchestrator waking on a grandchild completion.
-                let _ = self.install_turn_parent_target(parent, &item, &ev.completed_at);
+                let _ = self.install_turn_parent_target(parent, &item, entry_timestamp);
                 Some((ev.parent_session_id.clone(), item, reserved_gen))
             } else {
                 parent.queued_prompts.push_back(item);
@@ -583,10 +640,12 @@ pub(super) fn build_child_completed_event(
         .unwrap_or_default();
     let summary = truncate_compact_summary(&raw_summary, max_summary_chars);
     let child_id = sess.state.header.id.clone();
+    let child_title = resolve_session_title(sess);
     ChildCompletedEvent {
         parent_node_id: target.parent_node_id,
         parent_session_id: target.parent_session_id,
         child_session_id: child_id.clone(),
+        child_title,
         source_node_id: source_node_id.to_string(),
         source_session_id: child_id,
         status,
@@ -594,6 +653,20 @@ pub(super) fn build_child_completed_event(
         completed_at: completed_at.to_string(),
         notify_parent_on_complete: target.notify_parent_on_complete,
     }
+}
+
+fn resolve_session_title(sess: &ManagedSession) -> Option<String> {
+    sess.state
+        .header
+        .custom_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = sess.state.header.title.trim();
+            (!t.is_empty()).then_some(t)
+        })
+        .map(str::to_string)
 }
 
 /// Returns the latest non-empty mainline assistant message produced within the CURRENT turn

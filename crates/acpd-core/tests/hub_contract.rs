@@ -241,6 +241,7 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
     let mut saw_hook_subscriptions = false;
     let mut saw_host_hook_invoke = false;
     let mut saw_child_completed = false;
+    let mut saw_child_completion_entry = false;
     let mut saw_bg_task_cancel = false;
     let mut saw_session_evicted = false;
     let mut saw_provider_auth_stderr = false;
@@ -272,6 +273,20 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
         }
         if env.message_type == "orchestration.child_completed" {
             saw_child_completed = true;
+        }
+        if env.message_type == "session.delta" {
+            let delta: acpd_core::hub::SessionDelta =
+                serde_json::from_value(reencoded_payload.clone()).expect("redecode delta");
+            if delta.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    acpd_core::hub::TranscriptDeltaOp::EntryAppend {
+                        entry: acpd_core::hub::TranscriptEntry::ChildCompletion { .. }
+                    }
+                )
+            }) {
+                saw_child_completion_entry = true;
+            }
         }
         if env.message_type == "session.background_task.cancel" {
             saw_bg_task_cancel = true;
@@ -352,6 +367,10 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
     assert!(
         saw_child_completed,
         "golden suite must cover orchestration.child_completed"
+    );
+    assert!(
+        saw_child_completion_entry,
+        "golden suite must cover TranscriptEntry::ChildCompletion"
     );
     assert!(
         saw_bg_task_cancel,

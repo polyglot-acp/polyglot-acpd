@@ -805,6 +805,9 @@ pub struct ChildCompletedEvent {
     pub parent_session_id: String,
     /// Child session ID whose turn settled.
     pub child_session_id: String,
+    /// Engine optionally stamps the child session display title for cross-node attribution; clients treat it as read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_title: Option<String>,
     /// Originating node ID where the child session executed.
     pub source_node_id: String,
     /// Explicit child session ID for cross-node routing parity with `childSessionId`.

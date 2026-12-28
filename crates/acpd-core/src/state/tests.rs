@@ -1105,3 +1105,331 @@ fn finalize_open_entries_settles_lingering_in_progress_compaction() {
         |op| matches!(op, TranscriptDeltaOp::UsageUpdate { usage } if !usage.compaction_in_progress)
     ));
 }
+
+#[test]
+fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_undo() {
+    use crate::acp::{ParsedSessionUpdate, SessionPromptResult, StopReason, TokenUsage};
+    use crate::hub::ChildCompletionStatus;
+
+    let t0 = "2026-12-28T09:00:00Z";
+    let t1 = "2026-12-28T09:00:01Z";
+    let t2 = "2026-12-28T09:00:02Z";
+    let t3 = "2026-12-28T09:00:03Z";
+    let t4 = "2026-12-28T09:00:04Z";
+
+    let mut state = SessionState::new(
+        "parent-state-1",
+        Some("node-1".to_string()),
+        None,
+        "/tmp/acme/demo-app",
+        "agy",
+        "Parent State",
+        t0,
+    );
+
+    // 1. Start Turn 1 and stream part 1 of the assistant reply.
+    state.apply_user_prompt("Work on Turn 1", t0, false, None, None, None);
+    let user_anchor_id = entry_id_of(&state.entries[0]).to_string();
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Part A ".to_string(),
+            message_id: Some("m1".to_string()),
+            phase: None,
+        },
+        t1,
+    );
+
+    // 2. Async ChildCompletion arrives mid-stream: appends structured entry, updates header,
+    //    and MUST NOT split the active streaming AssistantMessage.
+    let cc_ops = state.append_child_completion(
+        "child-99".to_string(),
+        Some("Audit Worker".to_string()),
+        "node-worker-2".to_string(),
+        ChildCompletionStatus::Completed,
+        Some("All checks green.".to_string()),
+        None,
+        t2,
+        t2,
+    );
+    assert_eq!(cc_ops.len(), 1);
+    assert!(matches!(
+        &cc_ops[0],
+        TranscriptDeltaOp::EntryAppend {
+            entry: TranscriptEntry::ChildCompletion {
+                child_session_id,
+                child_title,
+                source_node_id,
+                status: ChildCompletionStatus::Completed,
+                summary,
+                error: None,
+                ..
+            }
+        } if child_session_id == "child-99"
+            && child_title.as_deref() == Some("Audit Worker")
+            && source_node_id == "node-worker-2"
+            && summary.as_deref() == Some("All checks green.")
+    ));
+    assert_eq!(state.header.updated_at.as_deref(), Some(t2));
+    assert_eq!(state.header.entry_count, 3);
+
+    // 3. Part B of Turn 1 continues into the SAME streaming AssistantMessage via TextAppend.
+    let cont_ops = state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Part B".to_string(),
+            message_id: Some("m1".to_string()),
+            phase: None,
+        },
+        t2,
+    );
+    assert!(matches!(
+        cont_ops.as_slice(),
+        [TranscriptDeltaOp::TextAppend { delta, .. }] if delta == "Part B"
+    ));
+
+    // 4. Turn 1 settles: AssistantMessage finalizes and receives Turn 1 usage & duration.
+    let turn1_usage = TokenUsage {
+        input_tokens: Some(100),
+        output_tokens: Some(40),
+        thought_tokens: Some(0),
+        cached_read_tokens: Some(0),
+        cached_write_tokens: Some(0),
+        total_tokens: Some(140),
+    };
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(turn1_usage.clone()),
+            meta: None,
+        },
+        t3,
+        Some(1200),
+    );
+    let assistants: Vec<&TranscriptEntry> = state
+        .entries
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::AssistantMessage { .. }))
+        .collect();
+    assert_eq!(
+        assistants.len(),
+        1,
+        "mid-turn ChildCompletion must not split streaming reply"
+    );
+    assert!(matches!(
+        assistants[0],
+        TranscriptEntry::AssistantMessage {
+            text,
+            is_streaming: false,
+            turn_usage: Some(u),
+            turn_duration_ms: Some(1200),
+            ..
+        } if text == "Part A Part B" && u == &turn1_usage
+    ));
+
+    // 5. A subsequent empty wakeup turn settling right after ChildCompletion must NOT clobber
+    //    Turn 1's already-settled AssistantMessage usage/duration.
+    let empty_turn_usage = TokenUsage {
+        input_tokens: Some(5),
+        output_tokens: Some(0),
+        thought_tokens: Some(0),
+        cached_read_tokens: Some(0),
+        cached_write_tokens: Some(0),
+        total_tokens: Some(5),
+    };
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(empty_turn_usage),
+            meta: None,
+        },
+        t4,
+        Some(50),
+    );
+    assert!(matches!(
+        state.entries[1],
+        TranscriptEntry::AssistantMessage {
+            turn_usage: Some(ref u),
+            turn_duration_ms: Some(1200),
+            ..
+        } if u == &turn1_usage
+    ));
+
+    // 6. Searchable text & mainline reset / undo cover ChildCompletion cleanly.
+    let search = entry_searchable_text(&state.entries[2]);
+    assert!(search.contains("Audit Worker"));
+    assert!(search.contains("child-99"));
+    assert!(search.contains("All checks green."));
+
+    let reset = state
+        .try_reset_mainline(&user_anchor_id, false, t4)
+        .expect("reset mainline");
+    assert!(!reset.no_op);
+    assert!(entry_is_detached(&state.entries[2]));
+    assert_eq!(state.header.entry_count, 1);
+
+    let undo = state.undo_mainline_reset(t4).expect("undo reset");
+    assert!(!undo.restored_entry_ids.is_empty());
+    assert!(!entry_is_detached(&state.entries[2]));
+    assert_eq!(state.header.entry_count, 3);
+
+    // 7. Early `TurnCompleted` followed by `apply_turn_result` with a mid-turn `ChildCompletion`
+    //    sitting at the end of `entries` still stamps `turn_duration_ms` / `result.usage` and
+    //    emits `EntryFinalize` on the Turn 2 assistant message.
+    let t5 = "2026-12-28T09:44:00Z";
+    let t6 = "2026-12-28T09:44:01Z";
+    state.apply_user_prompt("Turn 2 prompt", t5, false, None, None, None);
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Early completed reply".into(),
+            message_id: None,
+            phase: None,
+        },
+        t5,
+    );
+    state.append_child_completion(
+        "child-100".into(),
+        Some("Side Worker".into()),
+        "node-worker-2".into(),
+        ChildCompletionStatus::Completed,
+        Some("Done.".into()),
+        None,
+        t5,
+        t5,
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            elapsed_ms: None,
+            usage: None,
+            prompt_id: None,
+        },
+        t6,
+    );
+    let turn2_usage = TokenUsage {
+        input_tokens: Some(40),
+        output_tokens: Some(15),
+        thought_tokens: Some(0),
+        cached_read_tokens: Some(0),
+        cached_write_tokens: Some(0),
+        total_tokens: Some(55),
+    };
+    let settle_ops = state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(turn2_usage.clone()),
+            meta: None,
+        },
+        t6,
+        Some(888),
+    );
+    assert!(
+        settle_ops.iter().any(|op| matches!(
+            op,
+            TranscriptDeltaOp::EntryFinalize {
+                turn_duration_ms: Some(888),
+                turn_usage: Some(u),
+                ..
+            } if u == &turn2_usage
+        )),
+        "apply_turn_result must emit EntryFinalize telemetry after early TurnCompleted + mid-turn ChildCompletion: {settle_ops:?}"
+    );
+    let turn2_assistant = state
+        .entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e, TranscriptEntry::AssistantMessage { .. }))
+        .expect("turn 2 assistant");
+    assert!(matches!(
+        turn2_assistant,
+        TranscriptEntry::AssistantMessage {
+            text,
+            turn_usage: Some(u),
+            turn_duration_ms: Some(888),
+            ..
+        } if text == "Early completed reply" && u == &turn2_usage
+    ));
+
+    // 8. Early `TurnCompleted` followed by a live-peer turn error (`finalize_open_entries_excluding`
+    //    + `clear_turn_completed_assistant_id`) must NOT leak the stale assistant ID into a
+    //    subsequent empty suppressed-user-entry wakeup turn.
+    let t7 = "2026-12-28T09:45:00Z";
+    let t8 = "2026-12-28T09:45:01Z";
+    state.apply_user_prompt("Turn 3 prompt", t7, false, None, None, None);
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Errored turn partial reply".into(),
+            message_id: None,
+            phase: None,
+        },
+        t7,
+    );
+    let turn3_usage = TokenUsage {
+        input_tokens: Some(60),
+        output_tokens: Some(20),
+        thought_tokens: Some(0),
+        cached_read_tokens: Some(0),
+        cached_write_tokens: Some(0),
+        total_tokens: Some(80),
+    };
+    state.apply_update(
+        &ParsedSessionUpdate::TurnCompleted {
+            stop_reason: StopReason::EndTurn,
+            elapsed_ms: Some(777),
+            usage: Some(turn3_usage.clone()),
+            prompt_id: None,
+        },
+        t7,
+    );
+    let empty_bg = std::collections::BTreeSet::new();
+    let _ = state.finalize_open_entries_excluding(t7, ToolCallStatus::Failed, &empty_bg);
+    state.clear_turn_completed_assistant_id();
+    // Next suppressed wakeup appends ChildCompletion and finishes empty without clobbering Turn 3.
+    state.append_child_completion(
+        "child-101".into(),
+        Some("After Error Worker".into()),
+        "node-worker-2".into(),
+        ChildCompletionStatus::Completed,
+        Some("Done.".into()),
+        None,
+        t8,
+        t8,
+    );
+    state.clear_turn_completed_assistant_id();
+    let stale_usage = TokenUsage {
+        input_tokens: Some(9),
+        output_tokens: Some(0),
+        thought_tokens: Some(0),
+        cached_read_tokens: Some(0),
+        cached_write_tokens: Some(0),
+        total_tokens: Some(9),
+    };
+    let empty_ops = state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(stale_usage),
+            meta: None,
+        },
+        t8,
+        Some(12),
+    );
+    assert!(
+        !empty_ops
+            .iter()
+            .any(|op| matches!(op, TranscriptDeltaOp::EntryFinalize { .. })),
+        "empty wakeup after cleared TurnCompleted must not emit spurious EntryFinalize: {empty_ops:?}"
+    );
+    let turn3_assistant = state
+        .entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e, TranscriptEntry::AssistantMessage { .. }))
+        .expect("turn 3 assistant");
+    assert!(matches!(
+        turn3_assistant,
+        TranscriptEntry::AssistantMessage {
+            text,
+            turn_usage: Some(u),
+            turn_duration_ms: Some(777),
+            ..
+        } if text == "Errored turn partial reply" && u == &turn3_usage
+    ));
+}

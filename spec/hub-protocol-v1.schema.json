@@ -1111,7 +1111,8 @@
         },
         "senderDeviceName": { "type": ["string", "null"] },
         "createdAt": { "type": ["string", "null"], "format": "date-time" },
-        "createdAtMs": { "type": "integer", "minimum": 0 }
+        "createdAtMs": { "type": "integer", "minimum": 0 },
+        "isChildCompletionNotification": { "type": "boolean", "default": false }
       }
     },
     "SteerPhase": {
@@ -1225,7 +1226,8 @@
         { "$ref": "#/$defs/ThoughtEntry" },
         { "$ref": "#/$defs/AssistantMessageEntry" },
         { "$ref": "#/$defs/ToolCallEntry" },
-        { "$ref": "#/$defs/CompactionEntry" }
+        { "$ref": "#/$defs/CompactionEntry" },
+        { "$ref": "#/$defs/ChildCompletionEntry" }
       ]
     },
     "UserPromptEntry": {
@@ -1390,6 +1392,26 @@
         "summary": { "type": ["string", "null"] },
         "tokensBefore": { "type": ["integer", "null"], "minimum": 0 },
         "tokensAfter": { "type": ["integer", "null"], "minimum": 0 },
+        "error": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "ChildCompletionEntry": {
+      "description": "First-class structured child-session completion record persisted in the parent transcript instead of a synthetic UserPrompt bubble (TD-002a).",
+      "type": "object",
+      "required": ["type", "id", "timestamp", "childSessionId", "sourceNodeId", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "child_completion" },
+        "id": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "childSessionId": { "type": "string", "minLength": 1 },
+        "childTitle": { "type": ["string", "null"] },
+        "sourceNodeId": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/ChildCompletionStatus" },
+        "summary": { "type": ["string", "null"] },
         "error": { "type": ["string", "null"] },
         "branchId": { "type": ["string", "null"] },
         "detached": { "type": "boolean", "default": false },
@@ -2841,6 +2863,7 @@
         "parentNodeId": { "type": ["string", "null"] },
         "parentSessionId": { "type": "string", "minLength": 1 },
         "childSessionId": { "type": "string", "minLength": 1 },
+        "childTitle": { "type": ["string", "null"] },
         "sourceNodeId": { "type": "string", "minLength": 1 },
         "sourceSessionId": { "type": "string", "minLength": 1 },
         "status": { "$ref": "#/$defs/ChildCompletionStatus" },

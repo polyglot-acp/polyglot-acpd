@@ -282,6 +282,36 @@ impl AcpdEngine {
             .into_iter()
             .map(QueuedPrompt::from_record)
             .collect();
+        // Pair cold-hydrated child-completion wakeups 1:1 backward against active mainline
+        // `TranscriptEntry::ChildCompletion` entries so multi-item queues never prematurely
+        // inject still-queued completions into earlier turns' handoff summaries.
+        {
+            let mut claimed_cc_ids = std::collections::HashSet::new();
+            for q in managed.queued_prompts.iter_mut().rev() {
+                if !q.is_child_completion_notification || q.child_completion_entry_id.is_some() {
+                    continue;
+                }
+                let target_child_id = q.source_session_id.as_deref();
+                if let Some(matched_id) = managed.state.entries.iter().rev().find_map(|e| match e {
+                    TranscriptEntry::ChildCompletion {
+                        id,
+                        child_session_id,
+                        branch_id: None,
+                        detached: false,
+                        ..
+                    } if !claimed_cc_ids.contains(id.as_str())
+                        && (target_child_id.is_none()
+                            || target_child_id == Some(child_session_id.as_str())) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                }) {
+                    claimed_cc_ids.insert(matched_id.clone());
+                    q.child_completion_entry_id = Some(matched_id);
+                }
+            }
+        }
         managed.is_queue_paused = req.is_queue_paused;
         managed.queue_pause_reason = req.queue_pause_reason;
         if let Some(policy) = req.compaction_policy {
@@ -1717,6 +1747,42 @@ pub(super) fn build_handoff_summary_for_branch(
                     snippet.push_str(&format!(": {}", truncate_chars(out, 240)));
                 }
                 dialogue.push(snippet);
+            }
+            TranscriptEntry::ChildCompletion {
+                child_session_id,
+                child_title,
+                source_node_id,
+                status,
+                summary,
+                error,
+                ..
+            } => {
+                let status_label = match status {
+                    ChildCompletionStatus::Completed => "completed",
+                    ChildCompletionStatus::Failed => "failed",
+                    ChildCompletionStatus::Cancelled => "cancelled",
+                };
+                let label = child_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("{t} ({child_session_id})"))
+                    .unwrap_or_else(|| child_session_id.clone());
+                let detail = summary
+                    .as_deref()
+                    .or(error.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let line = match detail {
+                    Some(d) => format!(
+                        "- Child Completion ({label} on {source_node_id}, {status_label}): {}",
+                        truncate_chars(d, 800)
+                    ),
+                    None => {
+                        format!("- Child Completion ({label} on {source_node_id}, {status_label})")
+                    }
+                };
+                dialogue.push(line);
             }
             TranscriptEntry::ToolCall {
                 locations, content, ..

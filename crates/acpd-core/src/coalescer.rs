@@ -67,7 +67,9 @@ impl DeltaCoalescer {
         let urgent = matches!(
             op,
             TranscriptDeltaOp::EntryAppend {
-                entry: TranscriptEntry::AssistantMessage { .. } | TranscriptEntry::Thought { .. },
+                entry: TranscriptEntry::AssistantMessage { .. }
+                    | TranscriptEntry::Thought { .. }
+                    | TranscriptEntry::ChildCompletion { .. },
             } | TranscriptDeltaOp::EntryFinalize { .. }
                 | TranscriptDeltaOp::EntryUpdate { .. }
                 | TranscriptDeltaOp::StatusUpdate { .. }

@@ -159,6 +159,7 @@ impl AcpdEngine {
             delegation_chain: req.delegation_chain,
             notify_parent_on_complete: req.notify_parent_on_complete,
             is_child_completion_notification: false,
+            child_completion_entry_id: None,
             config_overrides: staged_config_snapshot,
             restore_config_after_turn: req.restore_config_after_turn,
             created_at: now_rfc3339(),
@@ -1675,6 +1676,7 @@ impl AcpdEngine {
             delegation_chain: req.delegation_chain,
             notify_parent_on_complete: Some(req.notify_parent_on_complete),
             is_child_completion_notification: false,
+            child_completion_entry_id: None,
             config_overrides: BTreeMap::new(),
             restore_config_after_turn: BTreeMap::new(),
             created_at: now_rfc3339(),
@@ -1963,7 +1965,7 @@ impl AcpdEngine {
 
                 // 1. Apply user prompt into state, register out-of-band turn cancel handle,
                 //    and emit delta.
-                let (my_gen, mut turn_cancel_rx) = {
+                let (my_gen, mut turn_cancel_rx, exclude_handoff_entry_id) = {
                     let mut map = self.inner.sessions.lock().await;
                     let Some(sess) = map.get_mut(&session_id) else {
                         drop(map);
@@ -2063,7 +2065,29 @@ impl AcpdEngine {
                     sess.foreground_yield_tx = None;
                     sess.last_step_turn_usage = None;
                     sess.semantic.on_turn_started();
-                    let ops = if item.suppress_user_entry {
+                    let (ops, exclude_handoff_entry_id) = if item.suppress_user_entry {
+                        sess.state.clear_turn_completed_assistant_id();
+                        let exclude_id = if item.is_child_completion_notification {
+                            item.child_completion_entry_id.clone().or_else(|| {
+                                let target_child_id = item.source_session_id.as_deref();
+                                sess.state.entries.iter().rev().find_map(|e| match e {
+                                    TranscriptEntry::ChildCompletion {
+                                        id,
+                                        child_session_id,
+                                        branch_id: None,
+                                        detached: false,
+                                        ..
+                                    } if target_child_id.is_none()
+                                        || target_child_id == Some(child_session_id.as_str()) =>
+                                    {
+                                        Some(id.clone())
+                                    }
+                                    _ => None,
+                                })
+                            })
+                        } else {
+                            None
+                        };
                         let next_status = if sess.live.is_some() {
                             SessionStatus::Running
                         } else {
@@ -2072,14 +2096,17 @@ impl AcpdEngine {
                         sess.state.header.status = next_status;
                         sess.state.header.activity_state = AgentActivityState::Thinking;
                         sess.state.header.updated_at = Some(now_rfc3339());
-                        vec![TranscriptDeltaOp::StatusUpdate {
-                            status: next_status,
-                            activity_state: AgentActivityState::Thinking,
-                            detail: None,
-                            last_stop_reason: None,
-                        }]
+                        (
+                            vec![TranscriptDeltaOp::StatusUpdate {
+                                status: next_status,
+                                activity_state: AgentActivityState::Thinking,
+                                detail: None,
+                                last_stop_reason: None,
+                            }],
+                            exclude_id,
+                        )
                     } else {
-                        sess.state.apply_user_prompt_rich(
+                        let ops = sess.state.apply_user_prompt_rich(
                             item.prompt.clone(),
                             &now_rfc3339(),
                             false,
@@ -2090,10 +2117,17 @@ impl AcpdEngine {
                             item.source_session_title,
                             item.delegation_depth,
                             item.sender_device_name,
-                        )
+                        );
+                        let appended_user_id = ops.iter().find_map(|op| match op {
+                            TranscriptDeltaOp::EntryAppend { entry } => {
+                                Some(crate::reducer::entry_id_of(entry).to_string())
+                            }
+                            _ => None,
+                        });
+                        (ops, appended_user_id)
                     };
                     self.push_ops_and_maybe_flush(sess, ops);
-                    (g, cancel_rx)
+                    (g, cancel_rx, exclude_handoff_entry_id)
                 };
 
                 // 2. Ensure live ACP connection via 3-tier cold resume (interruptible by cancel/close).
@@ -2107,8 +2141,11 @@ impl AcpdEngine {
                     EarlyInterrupt(TurnInterrupt),
                 }
                 let step2 = {
-                    let connect_fut =
-                        self.ensure_connected(&session_id, ConnectOwner::Turn(my_gen));
+                    let connect_fut = self.ensure_connected(
+                        &session_id,
+                        ConnectOwner::Turn(my_gen),
+                        exclude_handoff_entry_id.as_deref(),
+                    );
                     tokio::pin!(connect_fut);
                     tokio::select! {
                         res = &mut connect_fut => match res {
@@ -3121,6 +3158,14 @@ impl AcpdEngine {
             }
             if let Some(aid) = sess.state.acp_session_id.clone() {
                 let agent_id = sess.state.header.agent_id.clone();
+                // Exclude still-queued child-completion entries whose wakeup turns have not
+                // yet run on this provider, so the sync watermark never advances past unseen
+                // mid-turn `ChildCompletion` entries.
+                let pending_queued_cc_ids: std::collections::HashSet<&str> = sess
+                    .queued_prompts
+                    .iter()
+                    .filter_map(|q| q.child_completion_entry_id.as_deref())
+                    .collect();
                 let entry_count = sess
                     .state
                     .entries
@@ -3128,6 +3173,7 @@ impl AcpdEngine {
                     .filter(|e| {
                         !crate::reducer::entry_is_detached(e)
                             && crate::reducer::entry_branch_id(e).is_none()
+                            && !pending_queued_cc_ids.contains(crate::reducer::entry_id_of(e))
                     })
                     .count() as u64;
                 let last_entry_id = sess
@@ -3138,6 +3184,7 @@ impl AcpdEngine {
                     .find(|e| {
                         !crate::reducer::entry_is_detached(e)
                             && crate::reducer::entry_branch_id(e).is_none()
+                            && !pending_queued_cc_ids.contains(crate::reducer::entry_id_of(e))
                     })
                     .map(|e| crate::reducer::entry_id_of(e).to_string());
                 sess.live_synced_up_to_entry_id = last_entry_id.clone();
@@ -3837,7 +3884,7 @@ impl AcpdEngine {
         }
         let connect_phase = {
             let connect_fut =
-                self.ensure_connected(session_id, ConnectOwner::Compaction(my_compact_gen));
+                self.ensure_connected(session_id, ConnectOwner::Compaction(my_compact_gen), None);
             tokio::pin!(connect_fut);
             let connect_res = tokio::select! {
                 res = &mut connect_fut => Some(res),
@@ -4618,6 +4665,7 @@ impl AcpdEngine {
                 crate::acp::ToolCallStatus::Failed,
                 &bg_ids,
             );
+            sess.state.clear_turn_completed_assistant_id();
             let _ = sess
                 .semantic
                 .on_turn_settled(crate::acp::StopReason::Cancelled);

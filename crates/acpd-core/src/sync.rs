@@ -91,6 +91,22 @@ fn estimate_entry_bytes(entry: &TranscriptEntry) -> usize {
                 + summary.as_ref().map_or(0, String::len)
                 + error.as_ref().map_or(0, String::len)
         }
+        TranscriptEntry::ChildCompletion {
+            id,
+            child_session_id,
+            child_title,
+            source_node_id,
+            summary,
+            error,
+            ..
+        } => {
+            112 + id.len()
+                + child_session_id.len()
+                + child_title.as_ref().map_or(0, String::len)
+                + source_node_id.len()
+                + summary.as_ref().map_or(0, String::len)
+                + error.as_ref().map_or(0, String::len)
+        }
     }
 }
 

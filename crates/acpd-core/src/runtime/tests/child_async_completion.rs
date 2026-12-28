@@ -32,6 +32,12 @@ enum PromptScript {
         started_tx: Option<oneshot::Sender<()>>,
         release_rx: oneshot::Receiver<()>,
     },
+    StreamThenBlock {
+        first_chunk: String,
+        second_chunk: String,
+        started_tx: Option<oneshot::Sender<()>>,
+        release_rx: oneshot::Receiver<()>,
+    },
 }
 
 struct ScriptedAcpFactory {
@@ -91,6 +97,23 @@ impl ScriptedAcpFactory {
     ) {
         let s = PromptScript::Blocked {
             reply: reply.into(),
+            started_tx,
+            release_rx,
+        };
+        self.push(acp_sid, s).await;
+    }
+
+    async fn push_stream_then_block(
+        &self,
+        acp_sid: &str,
+        first_chunk: &str,
+        second_chunk: &str,
+        started_tx: Option<oneshot::Sender<()>>,
+        release_rx: oneshot::Receiver<()>,
+    ) {
+        let s = PromptScript::StreamThenBlock {
+            first_chunk: first_chunk.into(),
+            second_chunk: second_chunk.into(),
             started_tx,
             release_rx,
         };
@@ -287,6 +310,22 @@ impl AgentTransportFactory for ScriptedAcpFactory {
                                         }
                                         let stop = tokio::select! {
                                             _ = release_rx => { write_frames(&w, &[text_chunk(&sid, &reply)]).await; "end_turn" }
+                                            _ = &mut c_rx => "cancelled",
+                                        };
+                                        write_frames(&w, &[prompt_result(&fid, stop)]).await;
+                                    }
+                                    PromptScript::StreamThenBlock {
+                                        first_chunk,
+                                        second_chunk,
+                                        started_tx,
+                                        release_rx,
+                                    } => {
+                                        write_frames(&w, &[text_chunk(&sid, &first_chunk)]).await;
+                                        if let Some(tx) = started_tx {
+                                            let _ = tx.send(());
+                                        }
+                                        let stop = tokio::select! {
+                                            _ = release_rx => { write_frames(&w, &[text_chunk(&sid, &second_chunk)]).await; "end_turn" }
                                             _ = &mut c_rx => "cancelled",
                                         };
                                         write_frames(&w, &[prompt_result(&fid, stop)]).await;
@@ -542,6 +581,10 @@ async fn child_completed_default_emits_push_event_without_waking_parent_llm() {
         .push_blocked("acp-1", &"A".repeat(700), Some(started_tx), release_rx)
         .await;
     cx.hydrate("parent-1", "Parent").await;
+    let initial_updated_at = cx.snapshot("sub-init", "parent-1").await.payload["header"]
+        ["updatedAt"]
+        .as_str()
+        .map(str::to_string);
 
     let child_id = cx
         .dispatch_child("disp-1", "parent-1", "Run audit", None)
@@ -555,6 +598,7 @@ async fn child_completed_default_emits_push_event_without_waking_parent_llm() {
     let ev = cx.wait_child_completed(&child_id).await;
     assert_eq!(ev.payload["parentNodeId"], "node-desktop-1");
     assert_eq!(ev.payload["parentSessionId"], "parent-1");
+    assert_eq!(ev.payload["childTitle"], "Child Worker");
     assert_eq!(ev.payload["sourceNodeId"], "node-desktop-1");
     assert_eq!(ev.payload["sourceSessionId"], child_id);
     assert_eq!(ev.payload["status"], "completed");
@@ -565,6 +609,11 @@ async fn child_completed_default_emits_push_event_without_waking_parent_llm() {
     cx.wait_bg_empty("parent-1").await;
     let after = cx.snapshot("sub-after", "parent-1").await;
     assert_eq!(after.payload["header"]["status"], "idle");
+    assert_eq!(
+        after.payload["header"]["updatedAt"].as_str(),
+        initial_updated_at.as_deref(),
+        "default UI-only child completion must preserve parent updated_at"
+    );
     assert_eq!(arr_len(&after.payload["entries"]), 0);
     assert_eq!(arr_len(&after.payload["queuedPrompts"]), 0);
     assert_eq!(cx.factory.recorded_prompts.lock().await.len(), 1);
@@ -620,12 +669,29 @@ async fn child_completed_opt_in_handles_idle_busy_and_paused_parent_fifo() {
         idle_prompts[0].contains(&idle_child)
             && idle_prompts[0].contains("Audit passed: 0 warnings.")
     );
+    let idle_snap = cx.snapshot("sub-idle-after", "parent-idle").await;
+    let idle_entries = idle_snap.payload["entries"].as_array().unwrap();
+    assert!(
+        !idle_entries.iter().any(|e| e["type"] == "user_prompt"),
+        "opt-in idle wakeup must never persist synthetic UserPrompt bubble: {idle_entries:?}"
+    );
+    let idle_cc: Vec<&Value> = idle_entries
+        .iter()
+        .filter(|e| e["type"] == "child_completion")
+        .collect();
+    assert_eq!(idle_cc.len(), 1, "expected exactly 1 ChildCompletion entry");
+    assert_eq!(idle_cc[0]["childSessionId"], idle_child);
+    assert_eq!(idle_cc[0]["childTitle"], "Child Worker");
+    assert_eq!(idle_cc[0]["sourceNodeId"], "node-desktop-1");
+    assert_eq!(idle_cc[0]["status"], "completed");
+    assert_eq!(idle_cc[0]["summary"], "Audit passed: 0 warnings.");
+    assert!(idle_cc[0].get("error").is_none());
 
     // 2. Busy parent enqueues completion without interrupting active turn.
     cx.hydrate("parent-busy", "Busy Parent").await;
     cx.prompt("pb-1", "parent-busy", "Long task").await;
     b_start_rx.await.expect("busy parent started");
-    let _ = cx
+    let busy_child = cx
         .dispatch_child("disp-busy", "parent-busy", "Quick check", Some(true))
         .await;
     let q_delta = cx.wait_queue_len("parent-busy", 1).await;
@@ -647,6 +713,31 @@ async fn child_completed_opt_in_handles_idle_busy_and_paused_parent_fifo() {
     assert_eq!(busy_prompts[0], "Long task");
     assert!(busy_prompts[1].contains("Child done while busy."));
     assert_eq!(cx.factory.cancels_for("acp-3").await, 0);
+    let busy_snap = cx.snapshot("sub-busy-after", "parent-busy").await;
+    let busy_entries = busy_snap.payload["entries"].as_array().unwrap();
+    let busy_user_prompts: Vec<&Value> = busy_entries
+        .iter()
+        .filter(|e| e["type"] == "user_prompt")
+        .collect();
+    assert_eq!(
+        busy_user_prompts.len(),
+        1,
+        "busy parent must only have the real user prompt, never a synthetic [Child session] bubble"
+    );
+    assert_eq!(busy_user_prompts[0]["text"], "Long task");
+    let busy_cc: Vec<&Value> = busy_entries
+        .iter()
+        .filter(|e| e["type"] == "child_completion")
+        .collect();
+    assert_eq!(
+        busy_cc.len(),
+        1,
+        "busy queued child completion must produce exactly 1 ChildCompletion entry (no dupes)"
+    );
+    assert_eq!(busy_cc[0]["childSessionId"], busy_child);
+    assert_eq!(busy_cc[0]["childTitle"], "Child Worker");
+    assert_eq!(busy_cc[0]["status"], "completed");
+    assert_eq!(busy_cc[0]["summary"], "Child done while busy.");
 
     // 3. Paused queue (post-cancel E-Stop) stays paused and preserves FIFO order on resume.
     cx.hydrate("parent-paused", "Paused Parent").await;
@@ -988,4 +1079,535 @@ async fn soft_yielded_child_skips_post_turn_auto_compact_and_settles_pending_com
     cx_b.wait_bg_empty("parent-pc").await;
     assert_eq!(cx_b.bg_count("sub-pc-end", "parent-pc").await, 0);
     cx_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn child_completion_cross_node_title_priority_empty_summary_and_cold_hydrate_roundtrip() {
+    let mut cx = Cx::new(None).await;
+    cx.factory.push_imm("acp-1", "Ack failed remote.").await;
+    cx.factory.push_imm("acp-1", "Ack fallback local.").await;
+    cx.factory.push_imm("acp-1", "Ack empty summary.").await;
+
+    let historical_updated = "2026-12-20T01:00:00Z";
+    cx.send(
+        "hyd-parent",
+        "session.hydrate",
+        json!({
+            "sessionId": "parent-rt",
+            "title": "Roundtrip Parent",
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "createdAt": historical_updated,
+            "updatedAt": historical_updated
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("hyd-parent").await;
+
+    // Seed a local child session to verify title priority (event childTitle wins; absent falls back to local map).
+    cx.send(
+        "hyd-local-child",
+        "session.hydrate",
+        json!({
+            "sessionId": "child-local-fallback",
+            "title": "Local Map Fallback Title",
+            "workspacePath": "/repo",
+            "agentId": "agy"
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("hyd-local-child").await;
+
+    // 1. Cross-node failed child carrying explicit `childTitle` (not present in local map).
+    cx.send(
+        "inb-1",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-rt",
+            "childSessionId": "child-remote-fail",
+            "childTitle": "Remote CI Runner",
+            "sourceNodeId": "node-worker-9",
+            "sourceSessionId": "child-remote-fail",
+            "status": "failed",
+            "summary": "Build failed: exit status 101",
+            "completedAt": "2026-12-28T09:40:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let delta_1 = next_matching(&mut cx.rx, |e| {
+        has_delta_op(e, "parent-rt", |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "child_completion"
+        })
+    })
+    .await;
+    let appended_1 = delta_1.payload["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["op"] == "entry_append")
+        .unwrap()["entry"]
+        .clone();
+    assert_eq!(appended_1["childSessionId"], "child-remote-fail");
+    assert_eq!(appended_1["childTitle"], "Remote CI Runner");
+    assert_eq!(appended_1["sourceNodeId"], "node-worker-9");
+    assert_eq!(appended_1["status"], "failed");
+    assert!(appended_1.get("summary").is_none());
+    assert_eq!(appended_1["error"], "Build failed: exit status 101");
+    cx.wait_idle("parent-rt").await;
+
+    // 2. Event omitting `childTitle` falls back to local session map.
+    cx.send(
+        "inb-2",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-rt",
+            "childSessionId": "child-local-fallback",
+            "sourceNodeId": "node-desktop-1",
+            "sourceSessionId": "child-local-fallback",
+            "status": "completed",
+            "summary": "Fallback title verified.",
+            "completedAt": "2026-12-28T09:41:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    cx.wait_idle("parent-rt").await;
+
+    // 3. Cancelled event with whitespace-only summary serializes `summary: None` (omitted) and `error: None`.
+    cx.send(
+        "inb-3",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-rt",
+            "childSessionId": "child-empty-sum",
+            "childTitle": "Silent Worker",
+            "sourceNodeId": "node-worker-9",
+            "sourceSessionId": "child-empty-sum",
+            "status": "cancelled",
+            "summary": "   \n  ",
+            "completedAt": "2026-12-28T09:42:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    cx.wait_idle("parent-rt").await;
+
+    // Verify snapshot entries, zero fake UserPrompts, and advanced `updatedAt`.
+    let snap = cx.snapshot("sub-rt-before", "parent-rt").await;
+    assert_ne!(
+        snap.payload["header"]["updatedAt"].as_str(),
+        Some(historical_updated),
+        "opt-in child completion must advance parent updated_at"
+    );
+    let entries_before = snap.payload["entries"].as_array().unwrap().clone();
+    assert!(
+        !entries_before.iter().any(|e| e["type"] == "user_prompt"),
+        "must contain zero synthetic UserPrompt entries: {entries_before:?}"
+    );
+    let cc_before: Vec<&Value> = entries_before
+        .iter()
+        .filter(|e| e["type"] == "child_completion")
+        .collect();
+    assert_eq!(cc_before.len(), 3);
+    assert_eq!(cc_before[0]["childTitle"], "Remote CI Runner");
+    assert_eq!(cc_before[0]["status"], "failed");
+    assert_eq!(cc_before[0]["error"], "Build failed: exit status 101");
+    assert!(cc_before[0].get("summary").is_none());
+
+    assert_eq!(cc_before[1]["childSessionId"], "child-local-fallback");
+    assert_eq!(cc_before[1]["childTitle"], "Local Map Fallback Title");
+    assert_eq!(cc_before[1]["status"], "completed");
+    assert_eq!(cc_before[1]["summary"], "Fallback title verified.");
+    assert!(cc_before[1].get("error").is_none());
+
+    assert_eq!(cc_before[2]["childSessionId"], "child-empty-sum");
+    assert_eq!(cc_before[2]["childTitle"], "Silent Worker");
+    assert_eq!(cc_before[2]["status"], "cancelled");
+    assert!(cc_before[2].get("summary").is_none());
+    assert!(cc_before[2].get("error").is_none());
+
+    // 4. Cold-reload via `session.hydrate` preserves every ChildCompletion entry verbatim!
+    let saved_updated_at = snap.payload["header"]["updatedAt"].clone();
+    cx.send(
+        "rehydrate-parent",
+        "session.hydrate",
+        json!({
+            "sessionId": "parent-rt",
+            "title": "Roundtrip Parent",
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "createdAt": historical_updated,
+            "updatedAt": saved_updated_at,
+            "entries": entries_before
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("rehydrate-parent").await;
+
+    let snap_after = cx.snapshot("sub-rt-after", "parent-rt").await;
+    assert_eq!(snap_after.payload["entries"], json!(entries_before));
+    assert_eq!(snap_after.payload["header"]["updatedAt"], saved_updated_at);
+    assert_eq!(
+        snap_after.payload["header"]["entryCount"].as_u64(),
+        Some(entries_before.len() as u64)
+    );
+    cx.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_hydrated_paused_child_completion_wakeup_preserves_suppression_anti_loop_and_dedup() {
+    let mut cx = Cx::new(None).await;
+    let (started_tx, started_rx) = oneshot::channel();
+    let (_release_tx, release_rx) = oneshot::channel();
+    cx.factory
+        .push_blocked("acp-1", "Blocked parent turn", Some(started_tx), release_rx)
+        .await;
+
+    // 1. Start a busy parent turn, deliver an opt-in child completion while busy so it queues,
+    // then trigger E-Stop (`prompt.cancel`) so the queued child wakeup stays paused in `queuedPrompts`.
+    cx.hydrate("parent-cold", "Cold Paused Parent").await;
+    cx.prompt("p-busy", "parent-cold", "Busy foreground work")
+        .await;
+    let _ = cx.wait_ack("p-busy").await;
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("blocked turn did not start")
+        .expect("started_tx dropped");
+
+    cx.send(
+        "inb-cold",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-cold",
+            "childSessionId": "child-paused-1",
+            "childTitle": "Paused Child Worker",
+            "sourceNodeId": "node-worker-7",
+            "sourceSessionId": "child-paused-1",
+            "status": "completed",
+            "summary": "Cold-hydrated wakeup payload.",
+            "completedAt": "2026-12-28T09:55:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let q_env = cx.wait_queue_len("parent-cold", 1).await;
+    let q_op = q_env.payload["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["op"] == "queue_replace")
+        .unwrap();
+    assert_eq!(
+        q_op["queuedPrompts"][0]["isChildCompletionNotification"],
+        json!(true),
+        "queued child wakeup must serialize isChildCompletionNotification=true"
+    );
+
+    // Enqueue a SECOND opt-in child completion while still busy so cold-hydration covers
+    // multi-item `[q_child1, q_child2]` pairing without prematurely injecting `q_child2`
+    // into `q_child1`'s `<polyglot_handoff_context>`.
+    cx.send(
+        "inb-cold-2",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-cold",
+            "childSessionId": "child-paused-2",
+            "childTitle": "Second Paused Child",
+            "sourceNodeId": "node-worker-8",
+            "sourceSessionId": "child-paused-2",
+            "status": "completed",
+            "summary": "Second queued child payload.",
+            "completedAt": "2026-12-28T09:55:05Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let _ = cx.wait_queue_len("parent-cold", 2).await;
+
+    // E-Stop cancel pauses the queue with both child completion wakeups preserved.
+    cx.send(
+        "estop-cold",
+        "prompt.cancel",
+        json!({ "sessionId": "parent-cold" }),
+    )
+    .await;
+    let _ = cx.wait_ack("estop-cold").await;
+    cx.wait_idle("parent-cold").await;
+
+    // Snapshot state prior to simulated daemon restart.
+    let snap_before = cx.snapshot("sub-cold-before", "parent-cold").await;
+    let saved_entries = snap_before.payload["entries"].clone();
+    let saved_queue = snap_before.payload["queuedPrompts"].clone();
+    assert_eq!(snap_before.payload["isQueuePaused"], json!(true));
+    assert_eq!(saved_queue[0]["isChildCompletionNotification"], json!(true));
+    assert_eq!(saved_queue[1]["isChildCompletionNotification"], json!(true));
+    cx.shutdown().await;
+
+    // 2. Fresh engine cold-hydrates the persisted paused session + both queued child wakeups.
+    let mut cx2 = Cx::new(None).await;
+    cx2.factory
+        .push_imm("acp-1", "Parent acknowledged first cold child.")
+        .await;
+    cx2.factory
+        .push_imm("acp-1", "Parent acknowledged second cold child.")
+        .await;
+    cx2.send(
+        "rehydrate-cold",
+        "session.hydrate",
+        json!({
+            "sessionId": "parent-cold",
+            "title": "Cold Paused Parent",
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "entries": saved_entries,
+            "queuedPrompts": saved_queue,
+            "isQueuePaused": true,
+            "queuePauseReason": "cancelled"
+        }),
+    )
+    .await;
+    let _ = cx2.wait_ack("rehydrate-cold").await;
+
+    // Resume the queue; both wakeups must execute without emitting fake UserPrompts or bouncing
+    // `orchestration.child_completed`, must preserve prior UserPrompt context ("Busy foreground
+    // work") in handoff, and must not double-inject either active or still-queued ChildCompletion.
+    cx2.send(
+        "resume-p",
+        "prompt.queue.control",
+        json!({ "sessionId": "parent-cold", "action": "resume" }),
+    )
+    .await;
+    let _ = cx2.wait_ack("resume-p").await;
+
+    let mut bounced_child_events = 0usize;
+    let mut idle_seen = 0usize;
+    loop {
+        let env = tokio::time::timeout(Duration::from_secs(5), cx2.rx.recv())
+            .await
+            .expect("timed out waiting for resumed parent idle")
+            .expect("broadcast closed");
+        if env.message_type == "orchestration.child_completed" {
+            bounced_child_events += 1;
+        }
+        if is_idle_delta(&env, "parent-cold") {
+            idle_seen += 1;
+            if idle_seen == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        bounced_child_events, 0,
+        "cold-hydrated child completion wakeups must preserve anti-loop guard"
+    );
+
+    let prompts = cx2.factory.prompts_for("acp-1").await;
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("[Child session child-paused-1 (node-worker-7) completed]"));
+    assert!(prompts[0].contains("Cold-hydrated wakeup payload."));
+    // Prior user turn ("Busy foreground work") MUST be preserved in cold handoff context (P1-2).
+    assert!(
+        prompts[0].contains("<polyglot_handoff_context>")
+            && prompts[0].contains("Busy foreground work"),
+        "cold wakeup must preserve prior UserPrompt context in handoff: {}",
+        prompts[0]
+    );
+    // Active wakeup's own ChildCompletion must appear exactly once, and the still-queued
+    // second child completion must NOT leak into Turn 1's handoff (P2-1).
+    assert_eq!(
+        prompts[0].matches("Cold-hydrated wakeup payload.").count(),
+        1,
+        "active cold-hydrated wakeup must not double-inject its own ChildCompletion entry: {}",
+        prompts[0]
+    );
+    assert!(
+        !prompts[0].contains("Second queued child payload."),
+        "still-queued second ChildCompletion must not leak into Turn 1 handoff: {}",
+        prompts[0]
+    );
+    assert!(prompts[1].contains("[Child session child-paused-2 (node-worker-8) completed]"));
+    assert!(prompts[1].contains("Second queued child payload."));
+    assert!(
+        !prompts[1].contains("<polyglot_handoff_context>"),
+        "hot Turn 2 wakeup must not inject spurious handoff context: {}",
+        prompts[1]
+    );
+
+    let snap_after = cx2.snapshot("sub-cold-after", "parent-cold").await;
+    let entries_after = snap_after.payload["entries"].as_array().unwrap();
+    let user_prompts: Vec<&Value> = entries_after
+        .iter()
+        .filter(|e| e["type"] == "user_prompt")
+        .collect();
+    assert_eq!(
+        user_prompts.len(),
+        1,
+        "only the original foreground UserPrompt may exist (zero synthetic wakeup bubble): {entries_after:?}"
+    );
+    assert_eq!(user_prompts[0]["text"], "Busy foreground work");
+    assert_eq!(
+        entries_after
+            .iter()
+            .filter(|e| e["type"] == "child_completion")
+            .count(),
+        2
+    );
+    cx2.shutdown().await;
+}
+
+#[tokio::test]
+async fn mid_turn_child_completion_after_streaming_chunk_does_not_poison_sync_watermark() {
+    let mut cx = Cx::new(None).await;
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    cx.factory
+        .push_stream_then_block("acp-1", "Part A ", "Part B", Some(started_tx), release_rx)
+        .await;
+    cx.factory
+        .push_imm(
+            "acp-1",
+            "Parent handled mid-turn child without handoff echo.",
+        )
+        .await;
+
+    cx.hydrate("parent-stream-cc", "Streaming Parent").await;
+    cx.prompt("p1", "parent-stream-cc", "Stream initial answer")
+        .await;
+    let _ = cx.wait_ack("p1").await;
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("streaming turn did not emit first chunk")
+        .expect("started_tx dropped");
+    // Wait until the engine reducer actually appends the streaming AssistantMessage so the
+    // subsequent ChildCompletion lands strictly AFTER `msg_1` in `entries`.
+    let _ = next_matching(&mut cx.rx, |e| {
+        has_delta_op(e, "parent-stream-cc", |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "assistant_message"
+        })
+    })
+    .await;
+
+    // Opt-in child finishes mid-stream (`entries = [u1, msg_1, child_completion_3]`).
+    cx.send(
+        "inb-mid-stream",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-stream-cc",
+            "childSessionId": "child-mid-1",
+            "childTitle": "Mid-Stream Worker",
+            "sourceNodeId": "node-worker-5",
+            "sourceSessionId": "child-mid-1",
+            "status": "completed",
+            "summary": "Mid-stream finding.",
+            "completedAt": "2026-12-28T10:05:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let _ = cx.wait_queue_len("parent-stream-cc", 1).await;
+
+    // Release Turn 1 to emit "Part B" into `msg_1` and settle, then auto-drain Turn 2 wakeup.
+    let _ = release_tx.send(());
+    cx.wait_idle("parent-stream-cc").await;
+    cx.wait_idle("parent-stream-cc").await;
+
+    let prompts = cx.factory.prompts_for("acp-1").await;
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0], "Stream initial answer");
+    assert!(prompts[1].contains("[Child session child-mid-1 (node-worker-5) completed]"));
+    assert!(prompts[1].contains("Mid-stream finding."));
+    assert!(
+        !prompts[1].contains("<polyglot_handoff_context>") && !prompts[1].contains("Part A"),
+        "hot Turn 2 wakeup must not re-inject prior history from poisoned sync watermark: {}",
+        prompts[1]
+    );
+    cx.shutdown().await;
+}
+
+#[tokio::test]
+async fn child_completion_included_in_handoff_summary_without_double_injecting_active_wakeup() {
+    let mut cx = Cx::new(None).await;
+    // Parent turn 1 (hot agy), turn 2 (hot agy child wakeup), turn 3 (codex after switch).
+    cx.factory.push_imm("acp-1", "Parent initial ack.").await;
+    cx.factory
+        .push_imm("acp-1", "Parent absorbed child finding.")
+        .await;
+    cx.factory
+        .push_imm("acp-2", "Codex saw historical child completion.")
+        .await;
+
+    cx.hydrate("parent-handoff", "Handoff Parent").await;
+    cx.prompt("p1", "parent-handoff", "Kick off work").await;
+    let _ = cx.wait_ack("p1").await;
+    cx.wait_idle("parent-handoff").await;
+
+    // Deliver opt-in child completion while parent is idle and hot on `acp-1`.
+    cx.send(
+        "inb-handoff",
+        "orchestration.child_completed",
+        json!({
+            "parentNodeId": "node-desktop-1",
+            "parentSessionId": "parent-handoff",
+            "childSessionId": "child-research-1",
+            "childTitle": "Benchmark Worker",
+            "sourceNodeId": "node-worker-3",
+            "sourceSessionId": "child-research-1",
+            "status": "completed",
+            "summary": "Latency dropped from 120ms to 18ms.",
+            "completedAt": "2026-12-28T10:00:00Z",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    cx.wait_idle("parent-handoff").await;
+
+    let agy_prompts = cx.factory.prompts_for("acp-1").await;
+    assert_eq!(agy_prompts.len(), 2);
+    assert!(agy_prompts[1].contains("Latency dropped from 120ms to 18ms."));
+    assert!(
+        !agy_prompts[1].contains("<polyglot_handoff_context>"),
+        "hot wakeup must not duplicate ChildCompletion in handoff context: {}",
+        agy_prompts[1]
+    );
+
+    // Switch provider to `codex` and send a normal follow-up; handoff summary must carry
+    // the historical ChildCompletion finding across provider boundaries.
+    cx.send(
+        "sw-codex",
+        "session.switch_provider",
+        json!({ "sessionId": "parent-handoff", "targetAgentId": "codex" }),
+    )
+    .await;
+    let _ = cx.wait_ack("sw-codex").await;
+
+    cx.prompt("p2", "parent-handoff", "Summarize benchmark results")
+        .await;
+    let _ = cx.wait_ack("p2").await;
+    cx.wait_idle("parent-handoff").await;
+
+    let codex_prompts = cx.factory.prompts_for("acp-2").await;
+    assert_eq!(codex_prompts.len(), 1);
+    assert!(
+        codex_prompts[0].contains("<polyglot_handoff_context>"),
+        "provider switch must inject handoff context: {}",
+        codex_prompts[0]
+    );
+    assert!(
+        codex_prompts[0].contains("Benchmark Worker"),
+        "handoff summary must preserve historical ChildCompletion title: {}",
+        codex_prompts[0]
+    );
+    assert!(
+        codex_prompts[0].contains("Latency dropped from 120ms to 18ms."),
+        "handoff summary must preserve historical ChildCompletion summary: {}",
+        codex_prompts[0]
+    );
+    cx.shutdown().await;
 }

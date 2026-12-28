@@ -91,6 +91,11 @@ pub struct SessionState {
     /// Retained single-level undo snapshot for lossless `session.mainline.undo_reset`.
     #[serde(skip)]
     pub last_reset_undo: Option<MainlineResetUndoSnapshot>,
+    /// Transient assistant entry ID finalized by an early `TurnCompleted` update so the
+    /// subsequent `apply_turn_result_with_background` still stamps `turn_duration_ms` /
+    /// `result.usage` even when an async `ChildCompletion` was appended after the assistant.
+    #[serde(skip)]
+    pub(super) last_turn_completed_assistant_id: Option<String>,
     /// Internal monotonic suffix counter used by `next_entry_id`.
     #[serde(skip)]
     pub(super) entry_counter: u64,
@@ -105,7 +110,8 @@ pub fn entry_id_of(entry: &TranscriptEntry) -> &str {
         | TranscriptEntry::Thought { id, .. }
         | TranscriptEntry::AssistantMessage { id, .. }
         | TranscriptEntry::ToolCall { id, .. }
-        | TranscriptEntry::Compaction { id, .. } => id,
+        | TranscriptEntry::Compaction { id, .. }
+        | TranscriptEntry::ChildCompletion { id, .. } => id,
     }
 }
 
@@ -118,7 +124,8 @@ pub fn entry_is_detached(entry: &TranscriptEntry) -> bool {
         | TranscriptEntry::Thought { detached, .. }
         | TranscriptEntry::AssistantMessage { detached, .. }
         | TranscriptEntry::ToolCall { detached, .. }
-        | TranscriptEntry::Compaction { detached, .. } => *detached,
+        | TranscriptEntry::Compaction { detached, .. }
+        | TranscriptEntry::ChildCompletion { detached, .. } => *detached,
     }
 }
 
@@ -131,7 +138,8 @@ pub fn entry_branch_id(entry: &TranscriptEntry) -> Option<&str> {
         | TranscriptEntry::Thought { branch_id, .. }
         | TranscriptEntry::AssistantMessage { branch_id, .. }
         | TranscriptEntry::ToolCall { branch_id, .. }
-        | TranscriptEntry::Compaction { branch_id, .. } => branch_id.as_deref(),
+        | TranscriptEntry::Compaction { branch_id, .. }
+        | TranscriptEntry::ChildCompletion { branch_id, .. } => branch_id.as_deref(),
     }
 }
 
@@ -172,6 +180,11 @@ pub fn set_entry_detached(entry: &mut TranscriptEntry, is_detached: bool, at_epo
             detached,
             detached_at_epoch,
             ..
+        }
+        | TranscriptEntry::ChildCompletion {
+            detached,
+            detached_at_epoch,
+            ..
         } => {
             *detached = is_detached;
             *detached_at_epoch = at_epoch;
@@ -201,6 +214,26 @@ pub fn entry_searchable_text(entry: &TranscriptEntry) -> String {
             summary.as_deref().unwrap_or(""),
             error.as_deref().unwrap_or("")
         ),
+        TranscriptEntry::ChildCompletion {
+            child_session_id,
+            child_title,
+            source_node_id,
+            summary,
+            error,
+            ..
+        } => [
+            child_title.as_deref(),
+            Some(child_session_id.as_str()),
+            Some(source_node_id.as_str()),
+            summary.as_deref(),
+            error.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" "),
         TranscriptEntry::ToolCall { title, content, .. } => {
             let mut out = title.clone();
             for item in content {
