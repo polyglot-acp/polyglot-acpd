@@ -620,6 +620,7 @@ impl AcpdEngine {
                 sess.pending_compaction = None;
                 sess.compacting = false;
                 sess.compaction_started = false;
+                sess.compaction_interrupted = None;
                 sess.active_compaction_gen = None;
                 sess.compaction_summary_buf.clear();
                 sess.compaction_tokens_before = None;
@@ -668,6 +669,14 @@ impl AcpdEngine {
                 }
                 if steer_was_active {
                     ops.push(sess.steer_state_update_op());
+                }
+                if (was_busy || was_compacting)
+                    && !sess.queued_prompts.is_empty()
+                    && !sess.is_queue_paused
+                {
+                    sess.is_queue_paused = true;
+                    sess.queue_pause_reason = Some("cancelled".to_string());
+                    ops.push(sess.queue_replace_op());
                 }
                 if !ops.is_empty() {
                     self.push_ops_and_maybe_flush(sess, ops);

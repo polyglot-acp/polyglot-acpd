@@ -27,12 +27,26 @@ use super::{
     PendingBoundaryCompaction, QueuedPrompt, TurnInterrupt,
 };
 
+/// Settlement disposition returned by [`AcpdEngine::execute_session_compaction`], explicitly
+/// distinguishing local settlement eligible to drain queued/steered prompts from external
+/// cancellation, disconnect, or unexpected EOF where callers must stop without respawning.
+pub(super) enum CompactionExit {
+    /// Mid-turn auto-compaction atomically reserved a silent continuation turn.
+    AutoContinue(Box<QueuedPrompt>, u64),
+    /// Compaction settled locally; caller may pop buffered steer or unpaused queued prompts.
+    PopNext,
+    /// Compaction was superseded externally (`Disconnected`, `PeerClosed`, generation mismatch,
+    /// missing session), hit unexpected EOF, or was explicitly cancelled by the user; caller
+    /// must not drain queued prompts or respawn.
+    Stop,
+}
+
 impl AcpdEngine {
     pub(super) async fn handle_prompt_send(&self, corr_id: String, req: PromptSendRequest) {
         let cmid = req.client_message_id.clone();
         let mut disconnect_live: Option<LiveAgentHandle> = None;
 
-        let (is_running, is_compacting, staged_config_snapshot) = {
+        let (is_running, staged_config_snapshot) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -103,8 +117,7 @@ impl AcpdEngine {
             // and marks the session active for the backstop idle reaper.
             sess.mid_turn_auto_compact_streak = 0;
             sess.touch_activity();
-            let is_compacting = sess.compacting;
-            let running = is_compacting
+            let running = sess.compacting
                 || matches!(
                     sess.state.header.status,
                     SessionStatus::Running
@@ -117,7 +130,7 @@ impl AcpdEngine {
             for (k, v) in &req.config_overrides {
                 merged_overrides.insert(k.clone(), v.clone());
             }
-            (running, is_compacting, merged_overrides)
+            (running, merged_overrides)
         };
 
         if let Some(mut live) = disconnect_live {
@@ -159,6 +172,7 @@ impl AcpdEngine {
             delegation_chain: req.delegation_chain,
             notify_parent_on_complete: req.notify_parent_on_complete,
             is_child_completion_notification: false,
+            is_compaction_auto_continue: false,
             child_completion_entry_id: None,
             config_overrides: staged_config_snapshot,
             restore_config_after_turn: req.restore_config_after_turn,
@@ -175,213 +189,6 @@ impl AcpdEngine {
             || !item.attachments.is_empty();
 
         if is_running {
-            // While a compaction pass is active on `acp_sid`, never dispatch a concurrent
-            // `session/prompt` or Tier-1 `_session/steering` onto the same upstream session.
-            // Queue normal/steer follow-ups FIFO to execute immediately after compaction settles;
-            // only explicit `force_interrupt` cancels the in-flight compaction pass.
-            if is_compacting {
-                if !has_prompt_content {
-                    self.emit_ack(corr_id, Some("ignored_empty".to_string()), None);
-                    return;
-                }
-                if req.dispatch_mode == PromptDispatchMode::Steer && req.force_interrupt {
-                    enum CompactSteerAction {
-                        Interrupt {
-                            client_opt: Option<crate::client::AcpClient>,
-                            acp_sid_opt: Option<String>,
-                            compact_cancel_tx: Option<oneshot::Sender<CompactionInterrupt>>,
-                            snap_turn_gen: u64,
-                            snap_compact_gen: u64,
-                            drained_approvals: Vec<super::PendingApprovalEntry>,
-                        },
-                        DispatchNow(u64),
-                        Queued,
-                        NotFound,
-                    }
-                    let action = {
-                        let mut map = self.inner.sessions.lock().await;
-                        let mut reserved_fx = None;
-                        let action = match map.get_mut(&req.session_id) {
-                            None => CompactSteerAction::NotFound,
-                            Some(sess) if sess.compacting => {
-                                let compact_tx = sess.active_compaction_cancel.take();
-                                // If compaction was pre-reserved by `handle_session_compact` before
-                                // `execute_session_compaction` started (`!sess.compaction_started`),
-                                // release it immediately so `force_interrupt` steer executes right
-                                // away while the stale compaction task sees mismatched gen and exits.
-                                if !sess.compaction_started {
-                                    if let Some(tx) = compact_tx {
-                                        let _ = tx.send(CompactionInterrupt::ForceSteer);
-                                    }
-                                    sess.compacting = false;
-                                    sess.compaction_started = false;
-                                    sess.active_compaction_gen = None;
-                                    if let Some((reserved_gen, fx)) =
-                                        self.reserve_turn_on_session(sess, &item)
-                                    {
-                                        reserved_fx = Some(fx);
-                                        CompactSteerAction::DispatchNow(reserved_gen)
-                                    } else {
-                                        sess.queued_prompts.push_back(item.clone());
-                                        sess.state.header.queued_prompt_count =
-                                            sess.queued_prompts.len() as u32;
-                                        let qop = sess.queue_replace_op();
-                                        self.push_ops_and_maybe_flush(sess, vec![qop]);
-                                        CompactSteerAction::Queued
-                                    }
-                                } else {
-                                    sess.steer_buffer.push_back(item.clone());
-                                    sess.steer_phase = SteerPhase::Cancelling;
-                                    let mut ops = vec![sess.steer_state_update_op()];
-                                    let drained_approvals = self
-                                        .drain_approvals_for_interrupt_under_sessions_lock(
-                                            &req.session_id,
-                                            sess,
-                                            &mut ops,
-                                        )
-                                        .await;
-                                    self.push_ops_and_maybe_flush(sess, ops);
-                                    CompactSteerAction::Interrupt {
-                                        client_opt: sess.live.as_ref().map(|l| l.client.clone()),
-                                        acp_sid_opt: sess.state.acp_session_id.clone(),
-                                        compact_cancel_tx: compact_tx,
-                                        snap_turn_gen: sess.active_turn_gen,
-                                        snap_compact_gen: sess.compaction_gen,
-                                        drained_approvals,
-                                    }
-                                }
-                            }
-                            Some(sess) => {
-                                if let Some((reserved_gen, fx)) =
-                                    self.reserve_turn_on_session(sess, &item)
-                                {
-                                    reserved_fx = Some(fx);
-                                    CompactSteerAction::DispatchNow(reserved_gen)
-                                } else {
-                                    sess.queued_prompts.push_back(item.clone());
-                                    sess.state.header.queued_prompt_count =
-                                        sess.queued_prompts.len() as u32;
-                                    let qop = sess.queue_replace_op();
-                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
-                                    CompactSteerAction::Queued
-                                }
-                            }
-                        };
-                        if let Some(fx) = reserved_fx {
-                            self.apply_reserved_turn_effects_locked(&mut map, &req.session_id, fx);
-                        }
-                        action
-                    };
-                    match action {
-                        CompactSteerAction::NotFound => {
-                            self.emit_error(
-                                corr_id,
-                                "session_not_found",
-                                format!("session \"{}\" not found", req.session_id),
-                            );
-                            return;
-                        }
-                        CompactSteerAction::DispatchNow(reserved_gen) => {
-                            let mut extra = BTreeMap::new();
-                            if let Some(id) = cmid {
-                                extra.insert("clientMessageId".to_string(), json!(id));
-                            }
-                            self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
-                            let engine = self.clone();
-                            let session_id = req.session_id;
-                            tokio::spawn(async move {
-                                engine.run_prompt_turn(session_id, item, reserved_gen).await;
-                            });
-                            return;
-                        }
-                        CompactSteerAction::Queued => {
-                            let mut extra = BTreeMap::new();
-                            if let Some(id) = cmid {
-                                extra.insert("clientMessageId".to_string(), json!(id));
-                            }
-                            self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
-                            return;
-                        }
-                        CompactSteerAction::Interrupt {
-                            client_opt,
-                            acp_sid_opt,
-                            compact_cancel_tx,
-                            snap_turn_gen,
-                            snap_compact_gen,
-                            drained_approvals,
-                        } => {
-                            if !drained_approvals.is_empty() {
-                                self.finish_cancelled_approvals(drained_approvals).await;
-                            }
-                            let cancel_grace = self.inner.config.runtime.timeouts.cancel_grace;
-                            if let (Some(client), Some(acp_sid)) = (client_opt, acp_sid_opt) {
-                                let _ = tokio::time::timeout(cancel_grace, client.cancel(&acp_sid))
-                                    .await;
-                            }
-                            let delivered = compact_cancel_tx
-                                .is_some_and(|tx| tx.send(CompactionInterrupt::ForceSteer).is_ok());
-                            if !delivered {
-                                let engine = self.clone();
-                                let sid = req.session_id.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(cancel_grace).await;
-                                    engine
-                                        .force_settle_cancelled_if_unchanged_inner(
-                                            &sid,
-                                            snap_turn_gen,
-                                            snap_compact_gen,
-                                            true,
-                                        )
-                                        .await;
-                                });
-                            }
-                            let mut extra = BTreeMap::new();
-                            if let Some(id) = cmid {
-                                extra.insert("clientMessageId".to_string(), json!(id));
-                            }
-                            self.emit_ack_extra(
-                                corr_id,
-                                Some("steer_cancelling".to_string()),
-                                None,
-                                extra,
-                            );
-                            return;
-                        }
-                    }
-                }
-                let reserved_gen = {
-                    let mut map = self.inner.sessions.lock().await;
-                    if let Some(gen) =
-                        self.reserve_turn_for_item_locked(&mut map, &req.session_id, &item)
-                    {
-                        Some(gen)
-                    } else {
-                        if let Some(sess) = map.get_mut(&req.session_id) {
-                            sess.queued_prompts.push_back(item.clone());
-                            sess.state.header.queued_prompt_count =
-                                sess.queued_prompts.len() as u32;
-                            let qop = sess.queue_replace_op();
-                            self.push_ops_and_maybe_flush(sess, vec![qop]);
-                        }
-                        None
-                    }
-                };
-                let mut extra = BTreeMap::new();
-                if let Some(id) = cmid {
-                    extra.insert("clientMessageId".to_string(), json!(id));
-                }
-                if let Some(gen) = reserved_gen {
-                    self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
-                    let engine = self.clone();
-                    let session_id = req.session_id;
-                    tokio::spawn(async move {
-                        engine.run_prompt_turn(session_id, item, gen).await;
-                    });
-                } else {
-                    self.emit_ack_extra(corr_id, Some("queued".to_string()), None, extra);
-                }
-                return;
-            }
             match req.dispatch_mode {
                 PromptDispatchMode::Steer => {
                     let (
@@ -389,6 +196,7 @@ impl AcpdEngine {
                         acp_sid_opt,
                         agent_id,
                         advertised_method,
+                        cur_compacting,
                         cur_steer_phase,
                         steer_buf_empty,
                     ) = {
@@ -408,16 +216,19 @@ impl AcpdEngine {
                             sess.live
                                 .as_ref()
                                 .and_then(|l| l.init_result.resolved_steer_method()),
+                            sess.compacting,
                             sess.steer_phase,
                             sess.steer_buffer.is_empty(),
                         )
                     };
 
                     // Tier 1: Native `_session/steering` (or advertised custom method) when:
+                    // - No compaction pass is active on `acp_sid`
                     // - Live agent advertised steering support
                     // - Not already in Tier-2 awaiting/cancelling & not forceInterrupt
                     // - No per-turn model/mode override that requires a new turn boundary
-                    let can_try_tier1 = !req.force_interrupt
+                    let can_try_tier1 = !cur_compacting
+                        && !req.force_interrupt
                         && cur_steer_phase == SteerPhase::Idle
                         && steer_buf_empty
                         && item.config_overrides.is_empty()
@@ -558,7 +369,9 @@ impl AcpdEngine {
                     enum Tier2SteerAction {
                         NotFound,
                         IgnoredEmpty,
+                        CompactionCancelled,
                         DispatchNow(u64),
+                        DispatchBuffered(Box<QueuedPrompt>, u64),
                         Queued,
                         InterruptCompaction {
                             client_opt: Option<crate::client::AcpClient>,
@@ -582,6 +395,7 @@ impl AcpdEngine {
                     let tier2_action = {
                         let mut map = self.inner.sessions.lock().await;
                         let mut reserved_fx = None;
+                        let mut cancelled_compact_child = None;
                         let action = match map.get_mut(&req.session_id) {
                             None => Tier2SteerAction::NotFound,
                             Some(sess) if sess.compacting => {
@@ -590,55 +404,127 @@ impl AcpdEngine {
                                 // `force_interrupt` cancels active compaction; normal steers
                                 // queue FIFO to run cleanly after compaction settles.
                                 if req.force_interrupt {
-                                    let compact_tx = sess.active_compaction_cancel.take();
-                                    if !sess.compaction_started {
-                                        if let Some(tx) = compact_tx {
-                                            let _ = tx.send(CompactionInterrupt::ForceSteer);
-                                        }
-                                        sess.compacting = false;
-                                        sess.compaction_started = false;
-                                        sess.active_compaction_gen = None;
+                                    if matches!(
+                                        sess.compaction_interrupted,
+                                        Some(CompactionInterrupt::UserCancelled)
+                                    ) {
+                                        // User cancel is already latched for this compaction
+                                        // (pre-reserved or in-flight); never clear it, release
+                                        // compaction, or push into `steer_buffer` where
+                                        // `UserCancelled` settlement would discard the prompt.
                                         if has_prompt_content {
-                                            if let Some((gen, fx)) =
-                                                self.reserve_turn_on_session(sess, &item)
-                                            {
-                                                reserved_fx = Some(fx);
-                                                Tier2SteerAction::DispatchNow(gen)
-                                            } else {
-                                                sess.queued_prompts.push_back(item.clone());
-                                                sess.state.header.queued_prompt_count =
-                                                    sess.queued_prompts.len() as u32;
-                                                let qop = sess.queue_replace_op();
-                                                self.push_ops_and_maybe_flush(sess, vec![qop]);
-                                                Tier2SteerAction::Queued
-                                            }
+                                            sess.queued_prompts.push_back(item.clone());
+                                            sess.state.header.queued_prompt_count =
+                                                sess.queued_prompts.len() as u32;
+                                            sess.is_queue_paused = true;
+                                            sess.queue_pause_reason = Some("cancelled".to_string());
+                                            let qop = sess.queue_replace_op();
+                                            self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                            Tier2SteerAction::Queued
                                         } else {
                                             Tier2SteerAction::IgnoredEmpty
                                         }
                                     } else {
-                                        if has_prompt_content {
-                                            sess.steer_buffer.push_back(item.clone());
-                                        }
-                                        sess.steer_phase = SteerPhase::Cancelling;
-                                        let mut ops = vec![sess.steer_state_update_op()];
-                                        let drained_approvals = self
-                                            .drain_approvals_for_interrupt_under_sessions_lock(
-                                                &req.session_id,
-                                                sess,
-                                                &mut ops,
-                                            )
-                                            .await;
-                                        self.push_ops_and_maybe_flush(sess, ops);
-                                        Tier2SteerAction::InterruptCompaction {
-                                            client_opt: sess
-                                                .live
-                                                .as_ref()
-                                                .map(|l| l.client.clone()),
-                                            acp_sid_opt: sess.state.acp_session_id.clone(),
-                                            compact_cancel_tx: compact_tx,
-                                            snap_turn_gen: sess.active_turn_gen,
-                                            snap_compact_gen: sess.compaction_gen,
-                                            drained_approvals,
+                                        let compact_tx = sess.active_compaction_cancel.take();
+                                        if !sess.compaction_started {
+                                            if let Some(tx) = compact_tx {
+                                                let _ = tx.send(CompactionInterrupt::ForceSteer);
+                                            }
+                                            sess.compacting = false;
+                                            sess.compaction_started = false;
+                                            sess.compaction_interrupted = None;
+                                            sess.active_compaction_gen = None;
+                                            cancelled_compact_child = self
+                                                .take_child_completed_event(
+                                                    sess,
+                                                    ChildCompletionStatus::Cancelled,
+                                                    Some("Turn cancelled."),
+                                                    &now_rfc3339(),
+                                                );
+                                            if has_prompt_content {
+                                                if let Some((gen, fx)) =
+                                                    self.reserve_turn_on_session(sess, &item)
+                                                {
+                                                    reserved_fx = Some(fx);
+                                                    Tier2SteerAction::DispatchNow(gen)
+                                                } else {
+                                                    sess.queued_prompts.push_back(item.clone());
+                                                    sess.state.header.queued_prompt_count =
+                                                        sess.queued_prompts.len() as u32;
+                                                    let qop = sess.queue_replace_op();
+                                                    self.push_ops_and_maybe_flush(sess, vec![qop]);
+                                                    Tier2SteerAction::Queued
+                                                }
+                                            } else if let Some(buffered) =
+                                                sess.steer_buffer.pop_front()
+                                            {
+                                                sess.steer_phase = SteerPhase::Idle;
+                                                let ops = vec![sess.steer_state_update_op()];
+                                                match self.reserve_turn_on_session(sess, &buffered)
+                                                {
+                                                    Some((gen, fx)) => {
+                                                        self.push_ops_and_maybe_flush(sess, ops);
+                                                        reserved_fx = Some(fx);
+                                                        Tier2SteerAction::DispatchBuffered(
+                                                            Box::new(buffered),
+                                                            gen,
+                                                        )
+                                                    }
+                                                    None => {
+                                                        sess.steer_buffer.push_front(buffered);
+                                                        self.push_ops_and_maybe_flush(
+                                                            sess,
+                                                            vec![sess.steer_state_update_op()],
+                                                        );
+                                                        Tier2SteerAction::IgnoredEmpty
+                                                    }
+                                                }
+                                            } else {
+                                                let mut ops = Vec::new();
+                                                if sess.steer_phase != SteerPhase::Idle {
+                                                    sess.steer_phase = SteerPhase::Idle;
+                                                    ops.push(sess.steer_state_update_op());
+                                                }
+                                                if !sess.queued_prompts.is_empty()
+                                                    && !sess.is_queue_paused
+                                                {
+                                                    sess.is_queue_paused = true;
+                                                    sess.queue_pause_reason =
+                                                        Some("cancelled".to_string());
+                                                    ops.push(sess.queue_replace_op());
+                                                }
+                                                if !ops.is_empty() {
+                                                    self.push_ops_and_maybe_flush(sess, ops);
+                                                }
+                                                Tier2SteerAction::CompactionCancelled
+                                            }
+                                        } else {
+                                            sess.compaction_interrupted =
+                                                Some(CompactionInterrupt::ForceSteer);
+                                            if has_prompt_content {
+                                                sess.steer_buffer.push_back(item.clone());
+                                            }
+                                            sess.steer_phase = SteerPhase::Cancelling;
+                                            let mut ops = vec![sess.steer_state_update_op()];
+                                            let drained_approvals = self
+                                                .drain_approvals_for_interrupt_under_sessions_lock(
+                                                    &req.session_id,
+                                                    sess,
+                                                    &mut ops,
+                                                )
+                                                .await;
+                                            self.push_ops_and_maybe_flush(sess, ops);
+                                            Tier2SteerAction::InterruptCompaction {
+                                                client_opt: sess
+                                                    .live
+                                                    .as_ref()
+                                                    .map(|l| l.client.clone()),
+                                                acp_sid_opt: sess.state.acp_session_id.clone(),
+                                                compact_cancel_tx: compact_tx,
+                                                snap_turn_gen: sess.active_turn_gen,
+                                                snap_compact_gen: sess.compaction_gen,
+                                                drained_approvals,
+                                            }
                                         }
                                     }
                                 } else if has_prompt_content {
@@ -772,6 +658,9 @@ impl AcpdEngine {
                                 }
                             }
                         };
+                        if let Some(ev) = cancelled_compact_child {
+                            self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                        }
                         if let Some(fx) = reserved_fx {
                             self.apply_reserved_turn_effects_locked(&mut map, &req.session_id, fx);
                         }
@@ -798,6 +687,19 @@ impl AcpdEngine {
                         }
                         Tier2SteerAction::IgnoredEmpty => {
                             self.emit_ack(corr_id, Some("ignored_empty".to_string()), None);
+                            return;
+                        }
+                        Tier2SteerAction::CompactionCancelled => {
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(
+                                corr_id,
+                                Some("steer_cancelling".to_string()),
+                                None,
+                                extra,
+                            );
                             return;
                         }
                         Tier2SteerAction::Queued => {
@@ -863,6 +765,21 @@ impl AcpdEngine {
                             let session_id = req.session_id;
                             tokio::spawn(async move {
                                 engine.run_prompt_turn(session_id, item, reserved_gen).await;
+                            });
+                            return;
+                        }
+                        Tier2SteerAction::DispatchBuffered(buffered_item, reserved_gen) => {
+                            let mut extra = BTreeMap::new();
+                            if let Some(id) = cmid {
+                                extra.insert("clientMessageId".to_string(), json!(id));
+                            }
+                            self.emit_ack_extra(corr_id, Some("accepted".to_string()), None, extra);
+                            let engine = self.clone();
+                            let session_id = req.session_id;
+                            tokio::spawn(async move {
+                                engine
+                                    .run_prompt_turn(session_id, *buffered_item, reserved_gen)
+                                    .await;
                             });
                             return;
                         }
@@ -1084,22 +1001,37 @@ impl AcpdEngine {
                     } else {
                         (None, None)
                     };
-                    // If compaction was pre-reserved by `handle_session_compact` before
-                    // `execute_session_compaction` started (`!sess.compaction_started`), release
-                    // `compacting` and `active_compaction_gen` immediately and notify its channel
-                    // in-place (clearing `compact_tx`) so the stale task observes the generation
-                    // mismatch and exits without falsely suppressing the cancel safety watchdog
-                    // or arming a spurious watchdog/flag on an already-Idle session.
+                    // If compaction was pre-reserved before `execute_session_compaction` started
+                    // (`!sess.compaction_started`), release `compacting` and `active_compaction_gen`
+                    // immediately and notify its channel in-place (clearing `compact_tx`) so the
+                    // stale task observes the generation mismatch and exits without falsely
+                    // suppressing the cancel safety watchdog or arming a spurious watchdog/flag on
+                    // an already-Idle session. Also settle any deferred mid-turn auto-compaction
+                    // parent target cleanly as `cancelled` so callbacks are never stranded.
+                    let mut pre_reserved_compact_child = None;
                     if sess.compacting && !sess.compaction_started {
                         if let Some(tx) = compact_tx.take() {
                             let _ = tx.send(CompactionInterrupt::UserCancelled);
                         }
                         sess.compacting = false;
                         sess.compaction_started = false;
+                        sess.compaction_interrupted = None;
                         sess.active_compaction_gen = None;
+                        pre_reserved_compact_child = self.take_child_completed_event(
+                            sess,
+                            ChildCompletionStatus::Cancelled,
+                            Some("Turn cancelled."),
+                            &now_rfc3339(),
+                        );
                         ops.push(TranscriptDeltaOp::UsageUpdate {
                             usage: sess.state.usage.clone(),
                         });
+                    } else if sess.compacting {
+                        // Latch explicit user cancellation synchronously under `sessions` BEFORE
+                        // awaiting `client.cancel(&acp_sid)`, so an upstream `-32800` or `Ok`
+                        // compaction response racing `client.cancel().await` cannot settle without
+                        // observing cancellation or resurrect auto-continue.
+                        sess.compaction_interrupted = Some(CompactionInterrupt::UserCancelled);
                     }
                     let still_active_after_release = sess.compacting
                         || sess.state.usage.compaction_in_progress
@@ -1154,7 +1086,7 @@ impl AcpdEngine {
                         } else {
                             (None, None)
                         };
-                    (
+                    let res = (
                         client_opt,
                         acp_sid_opt,
                         compact_tx,
@@ -1165,7 +1097,11 @@ impl AcpdEngine {
                         snap_compact_gen,
                         has_live,
                         drained,
-                    )
+                    );
+                    if let Some(ev) = pre_reserved_compact_child {
+                        self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                    }
+                    res
                 }
                 None => (
                     None,
@@ -1311,6 +1247,7 @@ impl AcpdEngine {
 
             sess.compacting = false;
             sess.compaction_started = false;
+            sess.compaction_interrupted = None;
             sess.active_compaction_gen = None;
             sess.foreground_yield_tx = None;
             sess.detached_bg_wait_gen = None;
@@ -1676,6 +1613,7 @@ impl AcpdEngine {
             delegation_chain: req.delegation_chain,
             notify_parent_on_complete: Some(req.notify_parent_on_complete),
             is_child_completion_notification: false,
+            is_compaction_auto_continue: false,
             child_completion_entry_id: None,
             config_overrides: BTreeMap::new(),
             restore_config_after_turn: BTreeMap::new(),
@@ -1942,15 +1880,18 @@ impl AcpdEngine {
                             }
                             let mut next_after = steered_next;
                             if let Some((pc, reservation)) = scheduled_compaction {
-                                let _ = self
-                                    .execute_session_compaction(
+                                if matches!(
+                                    self.execute_session_compaction(
                                         &session_id,
                                         pc.instructions,
                                         pc.trigger,
+                                        false,
                                         Some(reservation),
                                     )
-                                    .await;
-                                if next_after.is_none() {
+                                    .await,
+                                    CompactionExit::PopNext
+                                ) && next_after.is_none()
+                                {
                                     next_after = self.pop_next_after_compaction(&session_id).await;
                                 }
                             }
@@ -2798,13 +2739,6 @@ impl AcpdEngine {
                                             sess.telemetry.reset();
 
                                             let now = now_rfc3339();
-                                            let child_completed = engine_bg
-                                                .take_child_completed_event(
-                                                    sess,
-                                                    ChildCompletionStatus::Cancelled,
-                                                    Some("Turn cancelled."),
-                                                    &now,
-                                                );
                                             let cancel_res = SessionPromptResult {
                                                 stop_reason: StopReason::Cancelled,
                                                 usage: None,
@@ -2844,6 +2778,9 @@ impl AcpdEngine {
                                                 pending_compact.and_then(|pc| {
                                                     if pc.cancelling
                                                         && !sess.compacting
+                                                        && (pc.trigger
+                                                            != crate::acp::CompactionTrigger::Auto
+                                                            || !sess.auto_compact_halted)
                                                         && (popped.is_none()
                                                             || pc.trigger
                                                                 == crate::acp::CompactionTrigger::Manual)
@@ -2852,8 +2789,17 @@ impl AcpdEngine {
                                                             sess.steer_buffer.push_front(steered);
                                                             ops.push(sess.steer_state_update_op());
                                                         }
-                                                        try_reserve_compaction(sess)
-                                                            .map(|reservation| (pc, reservation))
+                                                        try_reserve_compaction(sess).map(
+                                                            |reservation| {
+                                                                if pc.trigger
+                                                                    == crate::acp::CompactionTrigger::Auto
+                                                                {
+                                                                    sess.last_auto_compacted_context_used =
+                                                                        Some(sess.state.usage.context_used);
+                                                                }
+                                                                (pc, reservation)
+                                                            },
+                                                        )
                                                     } else {
                                                         None
                                                     }
@@ -2861,6 +2807,21 @@ impl AcpdEngine {
                                             } else {
                                                 None
                                             };
+                                            let defer_child_completion_for_auto_continue =
+                                                scheduled_compaction
+                                                    .as_ref()
+                                                    .is_some_and(|(pc, _)| pc.auto_continue);
+                                            let child_completed =
+                                                if defer_child_completion_for_auto_continue {
+                                                    None
+                                                } else {
+                                                    engine_bg.take_child_completed_event(
+                                                        sess,
+                                                        ChildCompletionStatus::Cancelled,
+                                                        Some("Turn cancelled."),
+                                                        &now,
+                                                    )
+                                                };
                                             let (popped_reserved, popped_fx) =
                                                 if let Some(item_p) = popped.take() {
                                                     match engine_bg
@@ -2905,6 +2866,14 @@ impl AcpdEngine {
                                                 .await;
                                             (live, popped_reserved, scheduled_compaction, drained)
                                         };
+                                        let mut pre_compact_guard =
+                                            scheduled_compaction.as_ref().map(|(_, (gen, _))| {
+                                                CompactionGuard::new(
+                                                    engine_bg.clone(),
+                                                    sid_bg.clone(),
+                                                    *gen,
+                                                )
+                                            });
                                         if !drained_approvals.is_empty() {
                                             engine_bg
                                                 .finish_cancelled_approvals(drained_approvals)
@@ -2915,18 +2884,30 @@ impl AcpdEngine {
                                         }
                                         let mut next_after = next_after_wakeup;
                                         if let Some((pc, reservation)) = scheduled_compaction {
-                                            let _ = engine_bg
+                                            let exit = engine_bg
                                                 .execute_session_compaction(
                                                     &sid_bg,
                                                     pc.instructions,
                                                     pc.trigger,
+                                                    pc.auto_continue,
                                                     Some(reservation),
                                                 )
                                                 .await;
-                                            if next_after.is_none() {
-                                                next_after = engine_bg
-                                                    .pop_next_after_compaction(&sid_bg)
-                                                    .await;
+                                            if let Some(mut guard) = pre_compact_guard.take() {
+                                                guard.disarm();
+                                            }
+                                            match exit {
+                                                CompactionExit::AutoContinue(item, gen) => {
+                                                    next_after = Some((*item, gen));
+                                                }
+                                                CompactionExit::PopNext => {
+                                                    if next_after.is_none() {
+                                                        next_after = engine_bg
+                                                            .pop_next_after_compaction(&sid_bg)
+                                                            .await;
+                                                    }
+                                                }
+                                                CompactionExit::Stop => {}
                                             }
                                         }
                                         if let Some((next_item, next_gen)) = next_after {
@@ -3122,16 +3103,6 @@ impl AcpdEngine {
                 sess.state
                     .apply_turn_result_with_background(&res, &now, duration_ms, &bg_ids)
             };
-            let mut child_completed = if !yielded_to_background {
-                let (status, override_summary) = if res.stop_reason == StopReason::Cancelled {
-                    (ChildCompletionStatus::Cancelled, Some("Turn cancelled."))
-                } else {
-                    (ChildCompletionStatus::Completed, None)
-                };
-                self.take_child_completed_event(sess, status, override_summary, &now)
-            } else {
-                None
-            };
             let settled_tel = sess.telemetry.on_turn_settle(
                 settle_now,
                 res.usage.as_ref(),
@@ -3290,15 +3261,31 @@ impl AcpdEngine {
                     None
                 }
             };
-            if child_completed.is_none() && yielded_to_background && scheduled_compaction.is_some()
-            {
-                child_completed = self.take_child_completed_event(
+            let defer_child_completion_for_auto_continue = scheduled_compaction
+                .as_ref()
+                .is_some_and(|(pc, _)| pc.auto_continue);
+            let child_completed = if defer_child_completion_for_auto_continue {
+                // Mid-turn auto-compaction cancelled this ACP turn internally to compact and
+                // auto-continue; preserve `active_turn_parent_target` intact across compaction
+                // and into the resumed continuation turn rather than emitting premature `cancelled`.
+                None
+            } else if !yielded_to_background {
+                let (status, override_summary) = if res.stop_reason == StopReason::Cancelled {
+                    (ChildCompletionStatus::Cancelled, Some("Turn cancelled."))
+                } else {
+                    (ChildCompletionStatus::Completed, None)
+                };
+                self.take_child_completed_event(sess, status, override_summary, &now)
+            } else if scheduled_compaction.is_some() {
+                self.take_child_completed_event(
                     sess,
                     ChildCompletionStatus::Cancelled,
                     Some("Session compaction superseded detached background work."),
                     &now,
-                );
-            }
+                )
+            } else {
+                None
+            };
 
             // Priority 2: Strict FIFO `queued_prompts` on normal unpaused turn end.
             // On explicit cancellation, preserve queued prompts and guarantee paused state
@@ -3406,6 +3393,9 @@ impl AcpdEngine {
                 late_drained,
             )
         };
+        let mut pre_compact_guard = scheduled_compaction
+            .as_ref()
+            .map(|(_, (gen, _))| CompactionGuard::new(self.clone(), session_id.to_string(), *gen));
         if !late_approvals.is_empty() {
             self.finish_cancelled_approvals(late_approvals).await;
         }
@@ -3420,57 +3410,28 @@ impl AcpdEngine {
         }
         let mut next_after = queued_next;
         if let Some((pc, reservation)) = scheduled_compaction {
-            let compact_res = self
+            let exit = self
                 .execute_session_compaction(
                     session_id,
                     pc.instructions,
                     pc.trigger,
+                    pc.auto_continue,
                     Some(reservation),
                 )
                 .await;
-            let compact_completed = matches!(compact_res, Ok(true));
-            let compact_failed = compact_res.is_err();
-            // Fail-open continuation: when a mid-turn auto-compaction interrupted an in-flight
-            // turn (`auto_continue == true`) and settled as `Failed` (tripping
-            // `auto_compact_halted = true` so it cannot deadloop), still resume the interrupted
-            // turn instead of dropping the user's request silently. `UserCancelled`, `ForceSteer`,
-            // and `AlreadySettledExternally` return `Ok(false)` and never auto-continue.
-            if pc.auto_continue && (compact_completed || compact_failed) {
-                let auto_item = if compact_completed {
-                    QueuedPrompt::auto_continue_after_compaction()
-                } else {
-                    QueuedPrompt::auto_continue_after_compaction_failure()
-                };
-                let continue_gen = {
-                    let mut map = self.inner.sessions.lock().await;
-                    let can_continue = map.get(session_id).is_some_and(|sess| {
-                        sess.steer_buffer.is_empty()
-                            && !sess.compacting
-                            && sess.state.header.status == SessionStatus::Idle
-                            && (compact_completed || sess.auto_compact_halted)
-                    });
-                    if can_continue {
-                        if let Some(next_gen) =
-                            self.reserve_turn_for_item_locked(&mut map, session_id, &auto_item)
-                        {
-                            if let Some(sess) = map.get_mut(session_id) {
-                                sess.mid_turn_auto_compact_streak =
-                                    sess.mid_turn_auto_compact_streak.saturating_add(1);
-                            }
-                            Some(next_gen)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(next_gen) = continue_gen {
-                    next_after = Some((auto_item, next_gen));
-                }
+            if let Some(mut guard) = pre_compact_guard.take() {
+                guard.disarm();
             }
-            if next_after.is_none() {
-                next_after = self.pop_next_after_compaction(session_id).await;
+            match exit {
+                CompactionExit::AutoContinue(item, gen) => {
+                    next_after = Some((*item, gen));
+                }
+                CompactionExit::PopNext => {
+                    if next_after.is_none() {
+                        next_after = self.pop_next_after_compaction(session_id).await;
+                    }
+                }
+                CompactionExit::Stop => {}
             }
         }
         next_after
@@ -3634,13 +3595,23 @@ impl AcpdEngine {
                 let instructions = req.instructions.clone();
                 self.emit_ack(corr_id, Some("compaction_started".to_string()), None);
                 tokio::spawn(async move {
-                    let _ = engine
-                        .execute_session_compaction(&sid, instructions, trigger, Some(reservation))
-                        .await;
-                    if let Some((next_item, next_gen)) =
-                        engine.pop_next_after_compaction(&sid).await
-                    {
-                        engine.run_prompt_turn(sid, next_item, next_gen).await;
+                    if matches!(
+                        engine
+                            .execute_session_compaction(
+                                &sid,
+                                instructions,
+                                trigger,
+                                false,
+                                Some(reservation),
+                            )
+                            .await,
+                        CompactionExit::PopNext
+                    ) {
+                        if let Some((next_item, next_gen)) =
+                            engine.pop_next_after_compaction(&sid).await
+                        {
+                            engine.run_prompt_turn(sid, next_item, next_gen).await;
+                        }
                     }
                 });
             }
@@ -3698,10 +3669,8 @@ impl AcpdEngine {
         let mut popped_from_queue = false;
         let popped = if !sess.steer_buffer.is_empty() {
             let steered = sess.steer_buffer.pop_front();
-            if sess.steer_phase != SteerPhase::Idle {
-                sess.steer_phase = SteerPhase::Idle;
-                ops.push(sess.steer_state_update_op());
-            }
+            sess.steer_phase = SteerPhase::Idle;
+            ops.push(sess.steer_state_update_op());
             steered
         } else {
             if sess.steer_phase != SteerPhase::Idle {
@@ -3751,13 +3720,19 @@ impl AcpdEngine {
     /// interruptible via `active_compaction_cancel` (`prompt.cancel`, `force_interrupt` steer,
     /// `PeerEvent::Closed`, `session.disconnect`), with an RAII `CompactionGuard` guaranteeing
     /// lock release on panic/abort.
+    ///
+    /// When `auto_continue == true` (Track 2 mid-turn auto-compaction), atomically reserves
+    /// the silent continuation turn under the settlement lock while preserving the interrupted
+    /// turn's `active_turn_parent_target`, or emits the terminal `orchestration.child_completed`
+    /// (`cancelled` / `failed`) if continuation is aborted or cannot start.
     pub(super) async fn execute_session_compaction(
         &self,
         session_id: &str,
         instructions: Option<String>,
         trigger: crate::acp::CompactionTrigger,
+        auto_continue: bool,
         reservation: Option<(u64, oneshot::Receiver<CompactionInterrupt>)>,
-    ) -> crate::error::Result<bool> {
+    ) -> CompactionExit {
         let (
             agent_id,
             tokens_before,
@@ -3768,26 +3743,103 @@ impl AcpdEngine {
         ) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(session_id) else {
-                return Err(AcpdError::NotFound(format!("session \"{session_id}\"")));
+                return CompactionExit::Stop;
             };
             let (gen, cancel_rx, cancel_rx_closed) = match reservation {
                 Some((expected_gen, mut rx)) => {
                     if !sess.compacting || sess.active_compaction_gen != Some(expected_gen) {
-                        return Ok(false);
+                        return CompactionExit::Stop;
+                    }
+                    let early_interrupt = match sess.compaction_interrupted {
+                        sig @ Some(
+                            CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer,
+                        ) => sig,
+                        _ => None,
+                    };
+                    if let Some(sig) = early_interrupt {
+                        sess.compacting = false;
+                        sess.compaction_started = false;
+                        sess.compaction_interrupted = None;
+                        sess.active_compaction_gen = None;
+                        sess.active_compaction_cancel = None;
+                        let cancel_without_steer =
+                            matches!(sig, CompactionInterrupt::UserCancelled)
+                                || sess.steer_buffer.is_empty();
+                        if cancel_without_steer {
+                            let mut ops = Vec::new();
+                            if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty()
+                            {
+                                sess.steer_buffer.clear();
+                                sess.steer_phase = SteerPhase::Idle;
+                                ops.push(sess.steer_state_update_op());
+                            }
+                            if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                                sess.is_queue_paused = true;
+                                sess.queue_pause_reason = Some("cancelled".to_string());
+                                ops.push(sess.queue_replace_op());
+                            }
+                            self.emit_ops_immediately(session_id, sess, ops);
+                        }
+                        if let Some(ev) = self.take_child_completed_event(
+                            sess,
+                            ChildCompletionStatus::Cancelled,
+                            Some("Turn cancelled."),
+                            &now_rfc3339(),
+                        ) {
+                            self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                        }
+                        return if cancel_without_steer {
+                            CompactionExit::Stop
+                        } else {
+                            CompactionExit::PopNext
+                        };
                     }
                     let mut closed = false;
                     match rx.try_recv() {
                         Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
-                            return Ok(false)
+                            return CompactionExit::Stop;
                         }
                         Ok(
-                            CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer,
+                            sig @ (CompactionInterrupt::UserCancelled
+                            | CompactionInterrupt::ForceSteer),
                         ) => {
                             sess.compacting = false;
                             sess.compaction_started = false;
+                            sess.compaction_interrupted = None;
                             sess.active_compaction_gen = None;
                             sess.active_compaction_cancel = None;
-                            return Ok(false);
+                            let cancel_without_steer =
+                                matches!(sig, CompactionInterrupt::UserCancelled)
+                                    || sess.steer_buffer.is_empty();
+                            if cancel_without_steer {
+                                let mut ops = Vec::new();
+                                if sess.steer_phase != SteerPhase::Idle
+                                    || !sess.steer_buffer.is_empty()
+                                {
+                                    sess.steer_buffer.clear();
+                                    sess.steer_phase = SteerPhase::Idle;
+                                    ops.push(sess.steer_state_update_op());
+                                }
+                                if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                                    sess.is_queue_paused = true;
+                                    sess.queue_pause_reason = Some("cancelled".to_string());
+                                    ops.push(sess.queue_replace_op());
+                                }
+                                self.emit_ops_immediately(session_id, sess, ops);
+                            }
+                            if let Some(ev) = self.take_child_completed_event(
+                                sess,
+                                ChildCompletionStatus::Cancelled,
+                                Some("Turn cancelled."),
+                                &now_rfc3339(),
+                            ) {
+                                self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                            }
+                            return if cancel_without_steer {
+                                CompactionExit::Stop
+                            } else {
+                                CompactionExit::PopNext
+                            };
                         }
                         Err(oneshot::error::TryRecvError::Closed) => {
                             closed = true;
@@ -3798,7 +3850,7 @@ impl AcpdEngine {
                 }
                 None => {
                     let Some((gen, rx)) = try_reserve_compaction(sess) else {
-                        return Ok(false);
+                        return CompactionExit::Stop;
                     };
                     (gen, rx, false)
                 }
@@ -3880,7 +3932,7 @@ impl AcpdEngine {
         // without parking for `cancel_grace` or dispatching compaction onto a late-connecting peer.
         enum ConnectPhase {
             Connected(crate::client::AcpClient, String),
-            Settled(CompactionOutcome, bool),
+            Settled(CompactionOutcome, bool, Option<CompactionInterrupt>),
         }
         let connect_phase = {
             let connect_fut =
@@ -3895,15 +3947,17 @@ impl AcpdEngine {
                     match interrupt {
                         Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
                             compact_guard.disarm();
-                            return Ok(false);
+                            return CompactionExit::Stop;
                         }
-                        Ok(CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer) => {
+                        Ok(sig @ (CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer)) => {
                             return self
                                 .finish_compaction_settlement(
                                     session_id,
                                     my_compact_gen,
                                     &compact_entry_id,
                                     trigger,
+                                    auto_continue,
+                                    Some(sig),
                                     tokens_before,
                                     CompactionOutcome::Cancelled,
                                     true,
@@ -3921,7 +3975,7 @@ impl AcpdEngine {
                             };
                             if superseded {
                                 compact_guard.disarm();
-                                return Ok(false);
+                                return CompactionExit::Stop;
                             }
                             tokio::select! {
                                 res = &mut connect_fut => Some(res),
@@ -3940,9 +3994,13 @@ impl AcpdEngine {
                             .map_or(true, |s| s.active_compaction_gen != Some(my_compact_gen))
                     };
                     if superseded {
-                        ConnectPhase::Settled(CompactionOutcome::AlreadySettledExternally, false)
+                        ConnectPhase::Settled(
+                            CompactionOutcome::AlreadySettledExternally,
+                            false,
+                            None,
+                        )
                     } else {
-                        ConnectPhase::Settled(CompactionOutcome::Failed(err), false)
+                        ConnectPhase::Settled(CompactionOutcome::Failed(err), false, None)
                     }
                 }
                 None => ConnectPhase::Settled(
@@ -3953,27 +4011,34 @@ impl AcpdEngine {
                             .unwrap_or_default()
                     ))),
                     true,
+                    None,
                 ),
             }
         };
 
         let mut work_task: Option<tokio::task::JoinHandle<CompactionOutcome>> = None;
-        let (outcome, need_abort_and_kill) = match connect_phase {
-            ConnectPhase::Settled(out, kill) => (out, kill),
+        let (outcome, need_abort_and_kill, mut interrupted_by) = match connect_phase {
+            ConnectPhase::Settled(out, kill, intr) => (out, kill, intr),
             ConnectPhase::Connected(client, acp_sid) => {
                 // Re-verify cancellation & compaction ownership BEFORE dispatching any upstream
                 // compaction RPC or `/compact` prompt.
-                let mut pre_dispatch_settled: Option<(CompactionOutcome, bool)> = None;
+                let mut pre_dispatch_settled: Option<(
+                    CompactionOutcome,
+                    bool,
+                    Option<CompactionInterrupt>,
+                )> = None;
                 if !cancel_rx_closed {
                     match cancel_rx.try_recv() {
                         Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
                             pre_dispatch_settled =
-                                Some((CompactionOutcome::AlreadySettledExternally, false));
+                                Some((CompactionOutcome::AlreadySettledExternally, false, None));
                         }
                         Ok(
-                            CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer,
+                            sig @ (CompactionInterrupt::UserCancelled
+                            | CompactionInterrupt::ForceSteer),
                         ) => {
-                            pre_dispatch_settled = Some((CompactionOutcome::Cancelled, false));
+                            pre_dispatch_settled =
+                                Some((CompactionOutcome::Cancelled, false, Some(sig)));
                         }
                         Err(oneshot::error::TryRecvError::Closed) => {
                             cancel_rx_closed = true;
@@ -3984,13 +4049,24 @@ impl AcpdEngine {
                 let advertised_rpc = if pre_dispatch_settled.is_none() {
                     let map = self.inner.sessions.lock().await;
                     match map.get(session_id) {
-                        Some(s) if s.active_compaction_gen == Some(my_compact_gen) => s
-                            .live
-                            .as_ref()
-                            .and_then(|l| l.init_result.resolved_compact_method()),
+                        Some(s) if s.active_compaction_gen == Some(my_compact_gen) => {
+                            if let Some(
+                                sig @ (CompactionInterrupt::UserCancelled
+                                | CompactionInterrupt::ForceSteer),
+                            ) = s.compaction_interrupted
+                            {
+                                pre_dispatch_settled =
+                                    Some((CompactionOutcome::Cancelled, false, Some(sig)));
+                                None
+                            } else {
+                                s.live
+                                    .as_ref()
+                                    .and_then(|l| l.init_result.resolved_compact_method())
+                            }
+                        }
                         _ => {
                             pre_dispatch_settled =
-                                Some((CompactionOutcome::AlreadySettledExternally, false));
+                                Some((CompactionOutcome::AlreadySettledExternally, false, None));
                             None
                         }
                     }
@@ -3998,8 +4074,8 @@ impl AcpdEngine {
                     None
                 };
 
-                if let Some((out, kill)) = pre_dispatch_settled {
-                    (out, kill)
+                if let Some((out, kill, uc)) = pre_dispatch_settled {
+                    (out, kill, uc)
                 } else {
                     // Phase 2: Dispatch compaction RPC / `/compact` prompt on the live connection.
                     let rpc_method = advertised_rpc.or(manifest_rpc);
@@ -4057,7 +4133,7 @@ impl AcpdEngine {
                         }
                     });
 
-                    let res_pair = tokio::select! {
+                    let res_triple = tokio::select! {
                         join_res = &mut spawned => {
                             let out = match join_res {
                                 Ok(o) => o,
@@ -4065,7 +4141,7 @@ impl AcpdEngine {
                                     "compaction task aborted: {err}"
                                 ))),
                             };
-                            (out, false)
+                            (out, false, None)
                         }
                         _ = &mut compaction_timeout_fut => {
                             (
@@ -4076,20 +4152,22 @@ impl AcpdEngine {
                                         .unwrap_or_default()
                                 ))),
                                 true,
+                                None,
                             )
                         }
                         interrupt = &mut cancel_rx, if !cancel_rx_closed => {
+                            cancel_rx_closed = true;
                             match interrupt {
                                 Ok(CompactionInterrupt::PeerClosed | CompactionInterrupt::Disconnected) => {
-                                    (CompactionOutcome::AlreadySettledExternally, false)
+                                    (CompactionOutcome::AlreadySettledExternally, false, None)
                                 }
-                                Ok(CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer) => {
+                                Ok(sig @ (CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer)) => {
                                     match tokio::time::timeout(cancel_grace, &mut spawned).await {
                                         Ok(Ok(CompactionOutcome::Completed(summary))) => {
-                                            (CompactionOutcome::Completed(summary), false)
+                                            (CompactionOutcome::Completed(summary), false, Some(sig))
                                         }
-                                        Ok(Ok(_)) => (CompactionOutcome::Cancelled, false),
-                                        Ok(Err(_)) | Err(_) => (CompactionOutcome::Cancelled, true),
+                                        Ok(Ok(_)) => (CompactionOutcome::Cancelled, false, Some(sig)),
+                                        Ok(Err(_)) | Err(_) => (CompactionOutcome::Cancelled, true, Some(sig)),
                                     }
                                 }
                                 Err(_) => {
@@ -4102,7 +4180,7 @@ impl AcpdEngine {
                                             .map_or(true, |s| s.active_compaction_gen != Some(my_compact_gen))
                                     };
                                     if superseded {
-                                        (CompactionOutcome::AlreadySettledExternally, false)
+                                        (CompactionOutcome::AlreadySettledExternally, false, None)
                                     } else {
                                         tokio::select! {
                                             join_res = &mut spawned => {
@@ -4112,7 +4190,7 @@ impl AcpdEngine {
                                                         "compaction task aborted: {err}"
                                                     ))),
                                                 };
-                                                (out, false)
+                                                (out, false, None)
                                             }
                                             _ = &mut compaction_timeout_fut => {
                                                 (
@@ -4123,6 +4201,7 @@ impl AcpdEngine {
                                                             .unwrap_or_default()
                                                     ))),
                                                     true,
+                                                    None,
                                                 )
                                             }
                                         }
@@ -4132,16 +4211,30 @@ impl AcpdEngine {
                         }
                     };
                     work_task = Some(spawned);
-                    res_pair
+                    res_triple
                 }
             }
         };
+
+        // Close the `tokio::select!` tie-break window when `prompt.cancel` or `force_interrupt`
+        // steer arrived concurrently with compaction RPC completion: never auto-continue after an
+        // explicit interrupt.
+        if !cancel_rx_closed && interrupted_by.is_none() {
+            if let Ok(
+                sig @ (CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer),
+            ) = cancel_rx.try_recv()
+            {
+                interrupted_by = Some(sig);
+            }
+        }
 
         self.finish_compaction_settlement(
             session_id,
             my_compact_gen,
             &compact_entry_id,
             trigger,
+            auto_continue,
+            interrupted_by,
             tokens_before,
             outcome,
             need_abort_and_kill,
@@ -4158,26 +4251,32 @@ impl AcpdEngine {
         my_compact_gen: u64,
         compact_entry_id: &str,
         trigger: crate::acp::CompactionTrigger,
+        auto_continue: bool,
+        interrupted_by: Option<CompactionInterrupt>,
         tokens_before: Option<u64>,
-        outcome: CompactionOutcome,
+        mut outcome: CompactionOutcome,
         need_abort_and_kill: bool,
         work_task: Option<tokio::task::JoinHandle<CompactionOutcome>>,
         compact_guard: &mut CompactionGuard,
-    ) -> crate::error::Result<bool> {
+    ) -> CompactionExit {
         if matches!(outcome, CompactionOutcome::AlreadySettledExternally) {
             if let Some(wt) = work_task {
                 wt.abort();
             }
             compact_guard.disarm();
-            return Ok(false);
+            return CompactionExit::Stop;
         }
 
-        // Settle session state, detach any wedged live handle, and atomically drain lingering
-        // approvals under the canonical `sessions` -> `approvals` lock order BEFORE aborting
-        // `work_task` or closing the peer so neither `PeerEvent::Closed` nor a late
-        // `PeerEvent::IncomingRequest` can race and leak an approval or clobber terminal state.
+        // Settle session state, detach any wedged live handle, atomically drain lingering
+        // approvals under canonical `sessions -> approvals` lock order, and either hand off
+        // directly into silent auto-continuation (preserving `active_turn_parent_target`) OR
+        // emit the terminal `orchestration.child_completed` before releasing `sessions`.
         let mut live_to_kill: Option<LiveAgentHandle> = None;
         let mut drained_approvals: Vec<super::PendingApprovalEntry> = Vec::new();
+        let mut auto_continue_next: Option<(QueuedPrompt, u64)> = None;
+        let mut settled_peer_closed_eof = false;
+        let mut settled_cancel_without_steer = false;
+        let mut settled_locally = false;
         {
             let mut map = self.inner.sessions.lock().await;
             if let Some(sess) = map.get_mut(session_id) {
@@ -4189,22 +4288,71 @@ impl AcpdEngine {
                         }
                     }
                     compact_guard.disarm();
-                    return match outcome {
-                        CompactionOutcome::Completed(_)
-                        | CompactionOutcome::Cancelled
-                        | CompactionOutcome::AlreadySettledExternally => Ok(false),
-                        CompactionOutcome::Failed(err) => Err(err),
-                    };
+                    return CompactionExit::Stop;
                 }
+                settled_locally = true;
+                let latched_interrupt = sess.compaction_interrupted.take();
+                let effective_interrupt = match (interrupted_by, latched_interrupt) {
+                    (Some(CompactionInterrupt::UserCancelled), _)
+                    | (_, Some(CompactionInterrupt::UserCancelled)) => {
+                        Some(CompactionInterrupt::UserCancelled)
+                    }
+                    (Some(sig), _) => Some(sig),
+                    (_, Some(sig)) => Some(sig),
+                    _ => None,
+                };
+                let was_interrupted = matches!(
+                    effective_interrupt,
+                    Some(CompactionInterrupt::UserCancelled | CompactionInterrupt::ForceSteer)
+                );
+                let was_user_cancelled = matches!(
+                    effective_interrupt,
+                    Some(CompactionInterrupt::UserCancelled)
+                );
+                let cancel_without_steer =
+                    was_user_cancelled || (was_interrupted && sess.steer_buffer.is_empty());
+                settled_cancel_without_steer = cancel_without_steer;
+                // Check peer closed BEFORE normalizing `outcome`:
+                // 1) If non-interrupted compaction failed due to EOF (`fail_all_pending` woke
+                //    before `PeerEvent::Closed`), settle identically to `PeerEvent::Closed`.
+                // 2) If an interrupted compaction (e.g. `force_interrupt` Steer) caused upstream
+                //    to close the stream on `session/cancel`, still detach `sess.live` now so a
+                //    trailing `PeerEvent::Closed` cannot kill the follow-up steered turn.
+                let peer_already_closed = sess
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.client.peer().is_closed());
+                let peer_closed_eof = !need_abort_and_kill
+                    && !was_interrupted
+                    && matches!(outcome, CompactionOutcome::Failed(_))
+                    && peer_already_closed;
+                // When an explicit cancel or `force_interrupt` steer was latched under `sessions`
+                // before `client.cancel().await` returned, normalize an upstream cancellation RPC
+                // error (e.g. `-32800`) to `Cancelled` so we never trip `auto_compact_halted`,
+                // record a bogus `Failed` compaction milestone, or trigger fail-open continuation.
+                if was_interrupted && matches!(outcome, CompactionOutcome::Failed(_)) {
+                    outcome = CompactionOutcome::Cancelled;
+                }
+                settled_peer_closed_eof = peer_closed_eof;
                 sess.active_compaction_gen = None;
                 sess.active_compaction_cancel = None;
                 sess.compacting = false;
                 sess.compaction_started = false;
                 sess.state.header.has_pending_permission = false;
                 sess.state.header.has_pending_question = false;
-                if need_abort_and_kill {
+                if need_abort_and_kill || peer_already_closed {
                     sess.state.acp_session_id = None;
                     live_to_kill = sess.detach_live();
+                }
+                if peer_closed_eof {
+                    sess.telemetry.reset();
+                    sess.pending_compaction = None;
+                    sess.native_auto_compact_env_injected = false;
+                    sess.mid_turn_auto_compact_streak = 0;
+                    sess.foreground_yield_tx = None;
+                    sess.detached_bg_wait_gen = None;
+                    sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
+                    sess.cancel_before_turn_start = false;
                 }
                 drained_approvals = self
                     .drain_pending_approvals_under_sessions_lock(session_id)
@@ -4214,7 +4362,7 @@ impl AcpdEngine {
                         sess.auto_compact_halted = false;
                     }
                     CompactionOutcome::Failed(_)
-                        if trigger == crate::acp::CompactionTrigger::Auto =>
+                        if trigger == crate::acp::CompactionTrigger::Auto && !peer_closed_eof =>
                     {
                         sess.auto_compact_halted = true;
                     }
@@ -4291,6 +4439,11 @@ impl AcpdEngine {
                         )
                     }
                     CompactionOutcome::Failed(err) if still_in_progress => {
+                        let detail = if peer_closed_eof {
+                            "Agent connection closed unexpectedly.".to_string()
+                        } else {
+                            err.to_string()
+                        };
                         sess.state.apply_compaction_transition(
                             Some(compact_entry_id),
                             Some(crate::acp::CompactionStatus::Failed),
@@ -4298,7 +4451,7 @@ impl AcpdEngine {
                             None,
                             baseline_before,
                             display_after,
-                            Some(err.to_string()),
+                            Some(detail),
                             &now,
                         )
                     }
@@ -4321,7 +4474,7 @@ impl AcpdEngine {
                     _ => crate::acp::ToolCallStatus::Failed,
                 };
                 ops.extend(sess.state.finalize_all_open_entries(&now, stray_status));
-                if need_abort_and_kill {
+                if need_abort_and_kill || peer_already_closed || sess.live.is_none() {
                     let _ = sess.semantic.on_agent_disconnected();
                 } else {
                     let stop_reason = match outcome {
@@ -4333,36 +4486,157 @@ impl AcpdEngine {
                 if sess.semantic.take_background_dirty() {
                     ops.push(sess.background_tasks_replace_op());
                 }
-                // Settle session status back to `Idle` so queued prompts, inventory sync, and
-                // subsequent turns are never wedged (including `NeedsPermission` triggered during
-                // a `/compact` prompt fallback).
-                if matches!(
-                    sess.state.header.status,
-                    SessionStatus::Connecting
-                        | SessionStatus::Running
-                        | SessionStatus::NeedsPermission
-                ) {
+                if cancel_without_steer && !peer_closed_eof {
+                    // Defense-in-depth: guarantee `pop_next_after_compaction` can never start
+                    // buffered steer or queued prompts after an explicit user cancel or empty
+                    // `force_interrupt` steer cancellation.
+                    if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
+                        sess.steer_buffer.clear();
+                        sess.steer_phase = SteerPhase::Idle;
+                        ops.push(sess.steer_state_update_op());
+                    }
+                    if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                        sess.is_queue_paused = true;
+                        sess.queue_pause_reason = Some("cancelled".to_string());
+                        ops.push(sess.queue_replace_op());
+                    }
+                }
+                if peer_closed_eof {
+                    if sess.state.usage.live_tps.take().is_some()
+                        && !ops
+                            .iter()
+                            .any(|op| matches!(op, TranscriptDeltaOp::UsageUpdate { .. }))
+                    {
+                        ops.push(TranscriptDeltaOp::UsageUpdate {
+                            usage: sess.state.usage.clone(),
+                        });
+                    }
+                    if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
+                        sess.steer_buffer.clear();
+                        sess.steer_phase = SteerPhase::Idle;
+                        ops.push(sess.steer_state_update_op());
+                    }
+                    if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+                        sess.is_queue_paused = true;
+                        sess.queue_pause_reason = Some("error".to_string());
+                        ops.push(sess.queue_replace_op());
+                    }
+                    sess.state.header.status = SessionStatus::Error;
+                    sess.state.header.activity_state = AgentActivityState::Error;
+                    sess.state.header.updated_at = Some(now.clone());
+                    ops.push(TranscriptDeltaOp::StatusUpdate {
+                        status: SessionStatus::Error,
+                        activity_state: AgentActivityState::Error,
+                        detail: Some("Agent connection closed unexpectedly.".to_string()),
+                        last_stop_reason: None,
+                    });
+                }
+                // Transition out of compaction status before evaluating atomic auto-continue.
+                let was_active_status = !peer_closed_eof
+                    && matches!(
+                        sess.state.header.status,
+                        SessionStatus::Connecting
+                            | SessionStatus::Running
+                            | SessionStatus::NeedsPermission
+                    );
+                if was_active_status {
                     sess.state.header.status = SessionStatus::Idle;
                     sess.state.header.activity_state = AgentActivityState::Idle;
                     sess.state.header.has_pending_permission = false;
                     sess.state.header.has_pending_question = false;
-                    ops.push(TranscriptDeltaOp::StatusUpdate {
-                        status: SessionStatus::Idle,
-                        activity_state: AgentActivityState::Idle,
-                        detail: None,
-                        last_stop_reason: None,
-                    });
                 }
-                self.push_ops_and_maybe_flush(sess, ops);
-                if let Some(batch) = sess.coalescer.flush(session_id, sess.state.next_seq()) {
-                    sess.delta_ring.push(batch.clone());
-                    self.emit_delta(batch);
+
+                // Fail-open atomic continuation handoff: when a mid-turn auto-compaction
+                // interrupted an in-flight turn (`auto_continue == true`) and settled as
+                // `Completed` or `Failed` (with `auto_compact_halted = true` preventing deadloop),
+                // reserve the silent continuation turn under this same lock so no concurrent
+                // command or cancel can wedge the gap and `active_turn_parent_target` transfers
+                // cleanly into the resumed turn.
+                let compact_completed = matches!(outcome, CompactionOutcome::Completed(_));
+                let compact_failed = matches!(outcome, CompactionOutcome::Failed(_));
+                let should_auto_continue = auto_continue
+                    && !was_interrupted
+                    && !peer_closed_eof
+                    && sess.steer_buffer.is_empty()
+                    && sess.state.header.status == SessionStatus::Idle
+                    && (compact_completed || (compact_failed && sess.auto_compact_halted));
+
+                let mut auto_fx = None;
+                if should_auto_continue {
+                    let auto_item = if compact_completed {
+                        QueuedPrompt::auto_continue_after_compaction()
+                    } else {
+                        QueuedPrompt::auto_continue_after_compaction_failure()
+                    };
+                    if let Some((next_gen, fx)) = self.reserve_turn_on_session(sess, &auto_item) {
+                        sess.mid_turn_auto_compact_streak =
+                            sess.mid_turn_auto_compact_streak.saturating_add(1);
+                        sess.state.header.activity_state = AgentActivityState::Thinking;
+                        ops.push(TranscriptDeltaOp::StatusUpdate {
+                            status: sess.state.header.status,
+                            activity_state: AgentActivityState::Thinking,
+                            detail: None,
+                            last_stop_reason: None,
+                        });
+                        auto_continue_next = Some((auto_item, next_gen));
+                        auto_fx = Some(fx);
+                    }
+                }
+
+                let child_completed = if auto_continue_next.is_none() {
+                    if was_active_status {
+                        ops.push(TranscriptDeltaOp::StatusUpdate {
+                            status: SessionStatus::Idle,
+                            activity_state: AgentActivityState::Idle,
+                            detail: None,
+                            last_stop_reason: None,
+                        });
+                    }
+                    if peer_closed_eof {
+                        self.take_child_completed_event(
+                            sess,
+                            ChildCompletionStatus::Failed,
+                            Some("Agent connection closed unexpectedly."),
+                            &now,
+                        )
+                    } else if auto_continue {
+                        let (status, summary) = match &outcome {
+                            CompactionOutcome::Failed(err)
+                                if !was_interrupted && sess.steer_buffer.is_empty() =>
+                            {
+                                (ChildCompletionStatus::Failed, err.to_string())
+                            }
+                            _ => (
+                                ChildCompletionStatus::Cancelled,
+                                "Turn cancelled.".to_string(),
+                            ),
+                        };
+                        self.take_child_completed_event(sess, status, Some(&summary), &now)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                self.emit_ops_immediately(session_id, sess, ops);
+                if let Some(ev) = child_completed {
+                    self.emit_and_deliver_child_completed_locked(&mut map, ev);
+                }
+                if let Some(fx) = auto_fx {
+                    self.apply_reserved_turn_effects_locked(&mut map, session_id, fx);
                 }
             }
         }
+        let mut auto_turn_guard = auto_continue_next
+            .as_ref()
+            .map(|(_, next_gen)| TurnGuard::new(self.clone(), session_id.to_string(), *next_gen));
         compact_guard.disarm();
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
+        }
+        if settled_peer_closed_eof {
+            self.cancel_pending_hooks_for_session(session_id).await;
         }
         if need_abort_and_kill {
             if let Some(wt) = work_task {
@@ -4372,10 +4646,15 @@ impl AcpdEngine {
         if let Some(live) = live_to_kill {
             close_live_handle(live).await;
         }
-        match outcome {
-            CompactionOutcome::Completed(_) => Ok(true),
-            CompactionOutcome::Cancelled | CompactionOutcome::AlreadySettledExternally => Ok(false),
-            CompactionOutcome::Failed(err) => Err(err),
+        if let Some(mut guard) = auto_turn_guard.take() {
+            guard.disarm();
+        }
+        if let Some((item, next_gen)) = auto_continue_next {
+            CompactionExit::AutoContinue(Box::new(item), next_gen)
+        } else if !settled_locally || settled_peer_closed_eof || settled_cancel_without_steer {
+            CompactionExit::Stop
+        } else {
+            CompactionExit::PopNext
         }
     }
 
@@ -4519,15 +4798,18 @@ impl AcpdEngine {
         }
         let mut next_after = steered_next;
         if let Some((pc, reservation)) = scheduled_compaction {
-            let _ = self
-                .execute_session_compaction(
+            if matches!(
+                self.execute_session_compaction(
                     session_id,
                     pc.instructions,
                     pc.trigger,
+                    false,
                     Some(reservation),
                 )
-                .await;
-            if next_after.is_none() {
+                .await,
+                CompactionExit::PopNext
+            ) && next_after.is_none()
+            {
                 next_after = self.pop_next_after_compaction(session_id).await;
             }
         }
@@ -4981,9 +5263,18 @@ impl Drop for CompactionGuard {
             return;
         }
         if let Ok(mut map) = self.engine.inner.sessions.try_lock() {
-            let owned = map.get_mut(&self.session_id).is_some_and(|sess| {
-                cleanup_aborted_compaction(&self.engine, &self.session_id, self.my_gen, sess)
-            });
+            let (owned, child_ev) = map
+                .get_mut(&self.session_id)
+                .map(|sess| {
+                    cleanup_aborted_compaction(&self.engine, &self.session_id, self.my_gen, sess)
+                })
+                .unwrap_or((false, None));
+            if let Some(ev) = child_ev {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    self.engine
+                        .emit_and_deliver_child_completed_locked(&mut map, ev);
+                }
+            }
             if owned {
                 if let Ok(mut approvals) = self.engine.inner.approvals.try_lock() {
                     let keys: Vec<String> = approvals
@@ -5046,9 +5337,13 @@ impl Drop for CompactionGuard {
             handle.spawn(async move {
                 let drained = {
                     let mut map = engine.inner.sessions.lock().await;
-                    let owned = map.get_mut(&sid).is_some_and(|sess| {
-                        cleanup_aborted_compaction(&engine, &sid, my_gen, sess)
-                    });
+                    let (owned, child_ev) = map
+                        .get_mut(&sid)
+                        .map(|sess| cleanup_aborted_compaction(&engine, &sid, my_gen, sess))
+                        .unwrap_or((false, None));
+                    if let Some(ev) = child_ev {
+                        engine.emit_and_deliver_child_completed_locked(&mut map, ev);
+                    }
                     if owned {
                         engine
                             .drain_pending_approvals_under_sessions_lock(&sid)
@@ -5070,19 +5365,27 @@ fn cleanup_aborted_compaction(
     sid: &str,
     my_gen: u64,
     sess: &mut ManagedSession,
-) -> bool {
+) -> (bool, Option<ChildCompletedEvent>) {
     if sess.active_compaction_gen != Some(my_gen) {
-        return false;
+        return (false, None);
     }
     sess.active_compaction_gen = None;
     sess.active_compaction_cancel = None;
     sess.compacting = false;
     sess.compaction_started = false;
+    sess.compaction_interrupted = None;
+    sess.mid_turn_auto_compact_streak = 0;
     sess.replaying_load = false;
     sess.compaction_summary_buf.clear();
     sess.compaction_tokens_before = None;
     sess.state.usage.compaction_in_progress = false;
     let now = now_rfc3339();
+    let child_completed = engine.take_child_completed_event(
+        sess,
+        ChildCompletionStatus::Failed,
+        Some("Session compaction terminated unexpectedly."),
+        &now,
+    );
     let mut ops = sess
         .state
         .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
@@ -5092,6 +5395,12 @@ fn cleanup_aborted_compaction(
     if sess.semantic.take_background_dirty() {
         ops.push(sess.background_tasks_replace_op());
     }
+    if sess.steer_phase != SteerPhase::Idle || !sess.steer_buffer.is_empty() {
+        sess.steer_buffer.clear();
+        sess.steer_phase = SteerPhase::Idle;
+        ops.push(sess.steer_state_update_op());
+    }
+    let _ = sess.state.usage.live_tps.take();
     if matches!(
         sess.state.header.status,
         SessionStatus::Connecting | SessionStatus::Running | SessionStatus::NeedsPermission
@@ -5100,12 +5409,18 @@ fn cleanup_aborted_compaction(
         sess.state.header.activity_state = AgentActivityState::Error;
         sess.state.header.has_pending_permission = false;
         sess.state.header.has_pending_question = false;
+        sess.state.header.updated_at = Some(now);
         ops.push(TranscriptDeltaOp::StatusUpdate {
             status: SessionStatus::Error,
             activity_state: AgentActivityState::Error,
             detail: Some("Session compaction terminated unexpectedly.".to_string()),
             last_stop_reason: None,
         });
+    }
+    if !sess.queued_prompts.is_empty() && !sess.is_queue_paused {
+        sess.is_queue_paused = true;
+        sess.queue_pause_reason = Some("error".to_string());
+        ops.push(sess.queue_replace_op());
     }
     ops.push(TranscriptDeltaOp::UsageUpdate {
         usage: sess.state.usage.clone(),
@@ -5115,7 +5430,7 @@ fn cleanup_aborted_compaction(
         sess.delta_ring.push(batch.clone());
         engine.emit_delta(batch);
     }
-    true
+    (true, child_completed)
 }
 
 /// Generation-checked RAII safety guard guaranteeing foreground turn status is always released
@@ -5148,9 +5463,16 @@ impl Drop for TurnGuard {
             return;
         }
         if let Ok(mut map) = self.engine.inner.sessions.try_lock() {
-            let owned = map.get_mut(&self.session_id).is_some_and(|sess| {
-                cleanup_aborted_turn(&self.engine, &self.session_id, self.my_gen, sess)
-            });
+            let (owned, child_ev) = map
+                .get_mut(&self.session_id)
+                .map(|sess| cleanup_aborted_turn(&self.engine, &self.session_id, self.my_gen, sess))
+                .unwrap_or((false, None));
+            if let Some(ev) = child_ev {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    self.engine
+                        .emit_and_deliver_child_completed_locked(&mut map, ev);
+                }
+            }
             if owned {
                 if let Ok(mut approvals) = self.engine.inner.approvals.try_lock() {
                     let keys: Vec<String> = approvals
@@ -5211,9 +5533,13 @@ impl Drop for TurnGuard {
             handle.spawn(async move {
                 let drained = {
                     let mut map = engine.inner.sessions.lock().await;
-                    let owned = map
+                    let (owned, child_ev) = map
                         .get_mut(&sid)
-                        .is_some_and(|sess| cleanup_aborted_turn(&engine, &sid, my_gen, sess));
+                        .map(|sess| cleanup_aborted_turn(&engine, &sid, my_gen, sess))
+                        .unwrap_or((false, None));
+                    if let Some(ev) = child_ev {
+                        engine.emit_and_deliver_child_completed_locked(&mut map, ev);
+                    }
                     if owned {
                         engine
                             .drain_pending_approvals_under_sessions_lock(&sid)
@@ -5235,9 +5561,9 @@ fn cleanup_aborted_turn(
     sid: &str,
     my_gen: u64,
     sess: &mut ManagedSession,
-) -> bool {
+) -> (bool, Option<ChildCompletedEvent>) {
     if sess.active_turn_gen != my_gen {
-        return false;
+        return (false, None);
     }
     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);
     sess.active_turn_cancel = None;
@@ -5247,9 +5573,14 @@ fn cleanup_aborted_turn(
     sess.replaying_load = false;
     sess.pending_compaction = None;
     sess.mid_turn_auto_compact_streak = 0;
-    sess.active_turn_parent_target = None;
     sess.telemetry.reset();
     let now = now_rfc3339();
+    let child_completed = engine.take_child_completed_event(
+        sess,
+        ChildCompletionStatus::Failed,
+        Some("Prompt turn terminated unexpectedly."),
+        &now,
+    );
     let mut ops = sess
         .state
         .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
@@ -5295,7 +5626,7 @@ fn cleanup_aborted_turn(
         sess.delta_ring.push(batch.clone());
         engine.emit_delta(batch);
     }
-    true
+    (true, child_completed)
 }
 
 /// Atomically reserves session-exclusive compaction ownership under the `sessions` lock,
@@ -5309,6 +5640,7 @@ fn try_reserve_compaction(
     }
     sess.compacting = true;
     sess.compaction_started = false;
+    sess.compaction_interrupted = None;
     // Supersede any lingering detached background waiter so it can never clobber an
     // active compaction pass or pop queued prompts out from under `sess.compacting`.
     sess.active_turn_gen = sess.active_turn_gen.wrapping_add(1);

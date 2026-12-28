@@ -201,6 +201,9 @@ pub(super) struct QueuedPrompt {
     pub(super) notify_parent_on_complete: Option<bool>,
     /// Anti-loop marker set on synthetic parent wakeup turns generated from `orchestration.child_completed`.
     pub(super) is_child_completion_notification: bool,
+    /// Marker set on internal silent continuations dispatched after Track 2 mid-turn
+    /// auto-compaction so the interrupted turn's `active_turn_parent_target` is preserved intact.
+    pub(super) is_compaction_auto_continue: bool,
     /// Transcript entry ID of the persisted [`TranscriptEntry::ChildCompletion`] paired with this
     /// wakeup turn, excluded from `ensure_connected` handoff summaries to prevent double-injection.
     pub(super) child_completion_entry_id: Option<String>,
@@ -269,6 +272,7 @@ impl QueuedPrompt {
             delegation_chain: rec.delegation_chain,
             notify_parent_on_complete: is_child_notif.then_some(false),
             is_child_completion_notification: is_child_notif,
+            is_compaction_auto_continue: false,
             child_completion_entry_id: None,
             config_overrides: rec.config_overrides,
             restore_config_after_turn: rec.restore_config_after_turn,
@@ -297,6 +301,7 @@ impl QueuedPrompt {
             delegation_chain: Vec::new(),
             notify_parent_on_complete: None,
             is_child_completion_notification: false,
+            is_compaction_auto_continue: true,
             child_completion_entry_id: None,
             config_overrides: BTreeMap::new(),
             restore_config_after_turn: BTreeMap::new(),
@@ -487,6 +492,11 @@ pub(super) struct ManagedSession {
     /// Out-of-band interrupt channel allowing `prompt.cancel`, `force_interrupt`, `PeerEvent::Closed`,
     /// or `session.disconnect` to break out of a hung compaction RPC in bounded time.
     pub(super) active_compaction_cancel: Option<oneshot::Sender<CompactionInterrupt>>,
+    /// Synchronous interrupt latch recorded under the `sessions` lock when `prompt.cancel`,
+    /// `session.background_task.cancel`, or `force_interrupt` Steer interrupts an in-flight
+    /// compaction pass, closing the race where upstream settles `session/compact` (with `Ok`
+    /// or `-32800`) during `client.cancel().await` before `active_compaction_cancel` fires.
+    pub(super) compaction_interrupted: Option<CompactionInterrupt>,
     /// Out-of-band interrupt channel allowing `prompt.cancel`, `force_interrupt`, `PeerEvent::Closed`,
     /// or `session.disconnect` to break out of a hung foreground prompt turn in bounded time.
     pub(super) active_turn_cancel: Option<oneshot::Sender<TurnInterrupt>>,
@@ -580,6 +590,7 @@ impl ManagedSession {
             compaction_gen: 0,
             active_compaction_gen: None,
             active_compaction_cancel: None,
+            compaction_interrupted: None,
             active_turn_cancel: None,
             compaction_summary_buf: String::new(),
             compaction_tokens_before: None,

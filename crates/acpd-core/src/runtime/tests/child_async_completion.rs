@@ -1611,3 +1611,1840 @@ async fn child_completion_included_in_handoff_summary_without_double_injecting_a
     );
     cx.shutdown().await;
 }
+
+/// Deterministic scripted action executed when the child receives `session/compact`.
+enum CompactAction {
+    /// Wait for `release_rx`, then reply `Ok({ summary })` and drop `context_used` to 35k.
+    CompleteOnRelease {
+        started_tx: oneshot::Sender<()>,
+        release_rx: oneshot::Receiver<()>,
+        summary: String,
+    },
+    /// Wait for `session/cancel` (after signaling `started_tx`) and fail/cancel cleanly.
+    CancelOnSignal { started_tx: oneshot::Sender<()> },
+    /// Ignore `session/cancel` and reply `Ok({ summary })` once `release_rx` fires (tests
+    /// cancel-vs-completion race inside `cancel_grace`).
+    CompleteIgnoringCancel {
+        started_tx: oneshot::Sender<()>,
+        release_rx: oneshot::Receiver<()>,
+        summary: String,
+    },
+    /// Reply with a JSON-RPC error immediately (or after `started_tx`).
+    RpcError(String),
+    /// Signal `started_tx`, then drop the transport writer to trigger `PeerEvent::Closed`.
+    DropTransport {
+        started_tx: oneshot::Sender<()>,
+        release_rx: oneshot::Receiver<()>,
+    },
+    /// Signal `started_tx`, wait for `session/cancel`, then immediately drop the transport writer
+    /// to exercise the `PeerEvent::Closed` vs `finish_compaction_settlement` lock race.
+    DropTransportOnCancel { started_tx: oneshot::Sender<()> },
+}
+
+/// Deterministic outcome for a post-compaction continuation (or steered) turn on the child.
+enum ContinuationOutcome {
+    Reply(String),
+    RpcError(String),
+    /// Simulates a second mid-turn auto-compaction trigger (streak > 1) at a tool boundary.
+    MidTurnCompactBoundary {
+        tool_call_id: String,
+        usage_used: u64,
+        tool_started: oneshot::Sender<()>,
+        tool_finish: oneshot::Receiver<()>,
+    },
+}
+
+struct MidTurnCompactChildFactory {
+    next_sid: AtomicUsize,
+    child_turn_counter: Arc<AtomicUsize>,
+    /// Scripted `session/compact` actions popped FIFO for child connections.
+    compact_actions: Arc<Mutex<std::collections::VecDeque<CompactAction>>>,
+    /// Scripted follow-up `session/prompt` outcomes popped FIFO for child connections.
+    continuation_outcomes: Arc<Mutex<std::collections::VecDeque<ContinuationOutcome>>>,
+    tool_started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    tool_finish: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    child_prompts: Arc<Mutex<Vec<String>>>,
+    parent_prompts: Arc<Mutex<Vec<String>>>,
+    compact_calls: Arc<AtomicUsize>,
+}
+
+impl MidTurnCompactChildFactory {
+    fn new(
+        compact_action: CompactAction,
+        continuation_outcome: Option<ContinuationOutcome>,
+        tool_started: oneshot::Sender<()>,
+        tool_finish: oneshot::Receiver<()>,
+    ) -> Self {
+        Self::with_scripts(
+            vec![compact_action],
+            continuation_outcome.into_iter().collect(),
+            tool_started,
+            tool_finish,
+        )
+    }
+
+    fn with_scripts(
+        compact_actions: Vec<CompactAction>,
+        continuation_outcomes: Vec<ContinuationOutcome>,
+        tool_started: oneshot::Sender<()>,
+        tool_finish: oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            next_sid: AtomicUsize::new(1),
+            child_turn_counter: Arc::new(AtomicUsize::new(0)),
+            compact_actions: Arc::new(Mutex::new(compact_actions.into())),
+            continuation_outcomes: Arc::new(Mutex::new(continuation_outcomes.into())),
+            tool_started: Arc::new(Mutex::new(Some(tool_started))),
+            tool_finish: Arc::new(Mutex::new(Some(tool_finish))),
+            child_prompts: Arc::new(Mutex::new(Vec::new())),
+            parent_prompts: Arc::new(Mutex::new(Vec::new())),
+            compact_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// Spawns a broadcast watcher that collects every `orchestration.child_completed` envelope
+/// and drains any remaining buffered messages upon stop so no event is dropped in a select tie.
+fn spawn_child_completed_collector(
+    engine: &AcpdEngine,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<Vec<Envelope>>) {
+    let mut watch_rx = engine.subscribe_events();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let mut events = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    loop {
+                        match watch_rx.try_recv() {
+                            Ok(env) if env.message_type == "orchestration.child_completed" => {
+                                events.push(env);
+                            }
+                            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                            Err(
+                                broadcast::error::TryRecvError::Empty
+                                | broadcast::error::TryRecvError::Closed,
+                            ) => break,
+                        }
+                    }
+                    break;
+                }
+                res = watch_rx.recv() => match res {
+                    Ok(env) if env.message_type == "orchestration.child_completed" => {
+                        events.push(env);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        events
+    });
+    (stop_tx, handle)
+}
+
+impl AgentTransportFactory for MidTurnCompactChildFactory {
+    fn connect<'a>(
+        &'a self,
+        _manifest: &'a ProviderManifest,
+        working_dir: &'a str,
+        _env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = Result<ConnectedTransport>> + Send + 'a>> {
+        let conn_idx = self.next_sid.fetch_add(1, Ordering::SeqCst);
+        let acp_sid = format!("acp-mc-{conn_idx}");
+        let is_child_conn = working_dir == "/repo-child";
+        let turn_counter = Arc::clone(&self.child_turn_counter);
+        let compact_actions = Arc::clone(&self.compact_actions);
+        let continuation_outcomes = Arc::clone(&self.continuation_outcomes);
+        let tool_started = Arc::clone(&self.tool_started);
+        let tool_finish = Arc::clone(&self.tool_finish);
+        let child_prompts = Arc::clone(&self.child_prompts);
+        let parent_prompts = Arc::clone(&self.parent_prompts);
+        let compact_calls = Arc::clone(&self.compact_calls);
+
+        Box::pin(async move {
+            let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+            let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+            let writer = Arc::new(Mutex::new(Some(server_write)));
+            let cancel_slot: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
+
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(server_read);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let frame: JsonRpcFrame = match serde_json::from_str(line.trim()) {
+                        Ok(f) => f,
+                        Err(_) => {
+                            line.clear();
+                            continue;
+                        }
+                    };
+                    line.clear();
+                    match frame.method.as_deref() {
+                        Some("initialize") => {
+                            write_frames(
+                                &writer,
+                                &[json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {
+                                            "loadSession": false,
+                                            "sessionCapabilities": { "compact": {} }
+                                        },
+                                        "agentInfo": { "name": "MidTurnCompactMock", "version": "1.0.0" }
+                                    }
+                                })],
+                            )
+                            .await;
+                        }
+                        Some("session/new") => {
+                            write_frames(
+                                &writer,
+                                &[json!({
+                                    "jsonrpc": "2.0",
+                                    "id": frame.id,
+                                    "result": { "sessionId": acp_sid }
+                                })],
+                            )
+                            .await;
+                        }
+                        Some("session/cancel") => {
+                            if let Some(tx) = cancel_slot.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        Some("session/compact") => {
+                            compact_calls.fetch_add(1, Ordering::SeqCst);
+                            let action = compact_actions.lock().await.pop_front();
+                            let (w, sid, fid, cslot) = (
+                                Arc::clone(&writer),
+                                acp_sid.clone(),
+                                frame.id.clone(),
+                                Arc::clone(&cancel_slot),
+                            );
+                            tokio::spawn(async move {
+                                match action {
+                                    Some(CompactAction::CompleteOnRelease {
+                                        started_tx,
+                                        release_rx,
+                                        summary,
+                                    }) => {
+                                        let _ = started_tx.send(());
+                                        let _ = release_rx.await;
+                                        write_frames(
+                                            &w,
+                                            &[
+                                                update_frame(
+                                                    &sid,
+                                                    json!({
+                                                        "sessionUpdate": "usage_update",
+                                                        "used": 35_000,
+                                                        "size": 1_000_000
+                                                    }),
+                                                ),
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": fid,
+                                                    "result": { "summary": summary }
+                                                }),
+                                            ],
+                                        )
+                                        .await;
+                                    }
+                                    Some(CompactAction::CancelOnSignal { started_tx }) => {
+                                        let (c_tx, c_rx) = oneshot::channel();
+                                        *cslot.lock().await = Some(c_tx);
+                                        let _ = started_tx.send(());
+                                        let _ = c_rx.await;
+                                        write_frames(
+                                            &w,
+                                            &[json!({
+                                                "jsonrpc": "2.0",
+                                                "id": fid,
+                                                "error": { "code": -32800, "message": "compaction cancelled" }
+                                            })],
+                                        )
+                                        .await;
+                                    }
+                                    Some(CompactAction::CompleteIgnoringCancel {
+                                        started_tx,
+                                        release_rx,
+                                        summary,
+                                    }) => {
+                                        let _ = started_tx.send(());
+                                        let _ = release_rx.await;
+                                        write_frames(
+                                            &w,
+                                            &[json!({
+                                                "jsonrpc": "2.0",
+                                                "id": fid,
+                                                "result": { "summary": summary }
+                                            })],
+                                        )
+                                        .await;
+                                    }
+                                    Some(CompactAction::RpcError(msg)) => {
+                                        write_frames(
+                                            &w,
+                                            &[json!({
+                                                "jsonrpc": "2.0",
+                                                "id": fid,
+                                                "error": { "code": -32000, "message": msg }
+                                            })],
+                                        )
+                                        .await;
+                                    }
+                                    Some(CompactAction::DropTransport {
+                                        started_tx,
+                                        release_rx,
+                                    }) => {
+                                        let _ = started_tx.send(());
+                                        let _ = release_rx.await;
+                                        *w.lock().await = None;
+                                    }
+                                    Some(CompactAction::DropTransportOnCancel { started_tx }) => {
+                                        let (c_tx, c_rx) = oneshot::channel();
+                                        *cslot.lock().await = Some(c_tx);
+                                        let _ = started_tx.send(());
+                                        let _ = c_rx.await;
+                                        *w.lock().await = None;
+                                    }
+                                    None => {
+                                        write_frames(
+                                            &w,
+                                            &[json!({
+                                                "jsonrpc": "2.0",
+                                                "id": fid,
+                                                "result": { "summary": "default compact" }
+                                            })],
+                                        )
+                                        .await;
+                                    }
+                                }
+                            });
+                        }
+                        Some("session/prompt") => {
+                            let prompt_text = frame
+                                .params
+                                .as_ref()
+                                .and_then(|p| p["prompt"].as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|b| b["text"].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default();
+
+                            if !is_child_conn {
+                                parent_prompts.lock().await.push(prompt_text);
+                                write_frames(
+                                    &writer,
+                                    &[
+                                        text_chunk(&acp_sid, "Parent acknowledged child callback."),
+                                        prompt_result(&frame.id, "end_turn"),
+                                    ],
+                                )
+                                .await;
+                                continue;
+                            }
+
+                            child_prompts.lock().await.push(prompt_text);
+                            let turn = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            let (w, sid, fid, cslot) = (
+                                Arc::clone(&writer),
+                                acp_sid.clone(),
+                                frame.id.clone(),
+                                Arc::clone(&cancel_slot),
+                            );
+                            if turn == 1 {
+                                let started = tool_started.lock().await.take();
+                                let finish = tool_finish.lock().await.take();
+                                tokio::spawn(async move {
+                                    let (c_tx, c_rx) = oneshot::channel();
+                                    *cslot.lock().await = Some(c_tx);
+                                    write_frames(
+                                        &w,
+                                        &[
+                                            text_chunk(
+                                                &sid,
+                                                "Pre-compaction partial note that must not win.",
+                                            ),
+                                            update_frame(
+                                                &sid,
+                                                json!({
+                                                    "sessionUpdate": "usage_update",
+                                                    "used": 250_000,
+                                                    "size": 1_000_000
+                                                }),
+                                            ),
+                                            update_frame(
+                                                &sid,
+                                                json!({
+                                                    "sessionUpdate": "tool_call",
+                                                    "toolCallId": "tc-mc-1",
+                                                    "title": "Read large repo",
+                                                    "kind": "read",
+                                                    "status": "in_progress"
+                                                }),
+                                            ),
+                                        ],
+                                    )
+                                    .await;
+                                    if let Some(tx) = started {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = finish {
+                                        let _ = rx.await;
+                                    }
+                                    write_frames(
+                                        &w,
+                                        &[update_frame(
+                                            &sid,
+                                            json!({
+                                                "sessionUpdate": "tool_call_update",
+                                                "toolCallId": "tc-mc-1",
+                                                "status": "completed"
+                                            }),
+                                        )],
+                                    )
+                                    .await;
+                                    let _ = c_rx.await;
+                                    write_frames(&w, &[prompt_result(&fid, "cancelled")]).await;
+                                });
+                            } else {
+                                let cont = continuation_outcomes.lock().await.pop_front();
+                                tokio::spawn(async move {
+                                    match cont {
+                                        Some(ContinuationOutcome::Reply(reply)) => {
+                                            write_frames(
+                                                &w,
+                                                &[
+                                                    text_chunk(&sid, &reply),
+                                                    prompt_result(&fid, "end_turn"),
+                                                ],
+                                            )
+                                            .await;
+                                        }
+                                        Some(ContinuationOutcome::RpcError(msg)) => {
+                                            write_frames(
+                                                &w,
+                                                &[json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": fid,
+                                                    "error": { "code": -32000, "message": msg }
+                                                })],
+                                            )
+                                            .await;
+                                        }
+                                        Some(ContinuationOutcome::MidTurnCompactBoundary {
+                                            tool_call_id,
+                                            usage_used,
+                                            tool_started,
+                                            tool_finish,
+                                        }) => {
+                                            let (c_tx, c_rx) = oneshot::channel();
+                                            *cslot.lock().await = Some(c_tx);
+                                            write_frames(
+                                                &w,
+                                                &[
+                                                    text_chunk(
+                                                        &sid,
+                                                        "Intermediate pass note that must not win.",
+                                                    ),
+                                                    update_frame(
+                                                        &sid,
+                                                        json!({
+                                                            "sessionUpdate": "usage_update",
+                                                            "used": usage_used,
+                                                            "size": 1_000_000
+                                                        }),
+                                                    ),
+                                                    update_frame(
+                                                        &sid,
+                                                        json!({
+                                                            "sessionUpdate": "tool_call",
+                                                            "toolCallId": tool_call_id,
+                                                            "title": "Second large scan",
+                                                            "kind": "read",
+                                                            "status": "in_progress"
+                                                        }),
+                                                    ),
+                                                ],
+                                            )
+                                            .await;
+                                            let _ = tool_started.send(());
+                                            let _ = tool_finish.await;
+                                            write_frames(
+                                                &w,
+                                                &[update_frame(
+                                                    &sid,
+                                                    json!({
+                                                        "sessionUpdate": "tool_call_update",
+                                                        "toolCallId": tool_call_id,
+                                                        "status": "completed"
+                                                    }),
+                                                )],
+                                            )
+                                            .await;
+                                            let _ = c_rx.await;
+                                            write_frames(&w, &[prompt_result(&fid, "cancelled")])
+                                                .await;
+                                        }
+                                        None => {
+                                            write_frames(
+                                                &w,
+                                                &[
+                                                    text_chunk(&sid, "Unexpected extra turn."),
+                                                    prompt_result(&fid, "end_turn"),
+                                                ],
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+            Ok(ConnectedTransport {
+                peer,
+                events,
+                child: None,
+                stderr: None,
+            })
+        })
+    }
+}
+
+async fn setup_mid_turn_compact_child_engine(
+    factory: Arc<MidTurnCompactChildFactory>,
+) -> (AcpdEngine, broadcast::Receiver<Envelope>, String) {
+    let mut runtime = crate::config::RuntimeConfig::default();
+    runtime.timeouts.mid_turn_auto_compact_grace = Duration::from_millis(20);
+    runtime.timeouts.cancel_grace = Duration::from_millis(80);
+    let mut manifest = fake_manifest("codex");
+    manifest.extensions.compaction.rpc_method = Some("session/compact".to_string());
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-desktop-1".into(),
+            node_name: "Test Node".into(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            runtime,
+            ..EngineConfig::default()
+        },
+        factory,
+    )
+    .await
+    .expect("create mid-turn compact test engine");
+    let mut rx = engine.subscribe_events();
+
+    engine
+        .handle_envelope(Envelope::new(
+            "hyd-parent",
+            "session.hydrate",
+            "2026-12-28T11:00:00Z",
+            json!({
+                "sessionId": "parent-mc",
+                "title": "Parent Orchestrator",
+                "workspacePath": "/repo-parent",
+                "agentId": "codex"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("hyd-parent")
+    })
+    .await;
+
+    // Create child with `notifyParentOnComplete: false` at session level and over-budget
+    // Track 2 policy, then dispatch via `orchestration.send_to_session` with per-turn
+    // `notifyParentOnComplete: true` so we also verify per-turn callback metadata survives
+    // mid-turn auto-compaction verbatim.
+    engine
+        .handle_envelope(Envelope::new(
+            "mk-child",
+            "session.create",
+            "2026-12-28T11:00:01Z",
+            json!({
+                "sessionId": "child-mc",
+                "title": "Compactable Child",
+                "workspacePath": "/repo-child",
+                "agentId": "codex",
+                "parentSessionId": "parent-mc",
+                "compactionPolicy": {
+                    "postTurnAutoCompact": true,
+                    "budgetTokens": 200_000,
+                    "forwardNativeEnv": false
+                }
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("mk-child")
+    })
+    .await;
+
+    engine
+        .handle_envelope(Envelope::new(
+            "disp-child",
+            "orchestration.send_to_session",
+            "2026-12-28T11:00:02Z",
+            json!({
+                "callerNodeId": "node-desktop-1",
+                "callerSessionId": "parent-mc",
+                "sessionId": "child-mc",
+                "prompt": "Audit the whole codebase",
+                "notifyParentOnComplete": true
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("disp-child")
+    })
+    .await;
+
+    (engine, rx, "child-mc".to_string())
+}
+
+/// Regression ①: Mid-turn auto-compaction -> auto-continue -> final `EndTurn` MUST emit
+/// ZERO premature `orchestration.child_completed(cancelled)` events, keep parent `backgroundTasks`
+/// active across compaction, preserve per-turn `notifyParentOnComplete: true`, and emit EXACTLY 1
+/// final `completed` callback carrying the post-compaction continuation summary.
+#[tokio::test]
+async fn mid_turn_auto_compaction_preserves_child_callback_through_auto_continue_to_completion() {
+    let (tool_started_tx, tool_started_rx) = oneshot::channel();
+    let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+    let (compact_release_tx, compact_release_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::new(
+        CompactAction::CompleteOnRelease {
+            started_tx: compact_started_tx,
+            release_rx: compact_release_rx,
+            summary: "Compacted 250k -> 35k.".into(),
+        },
+        Some(ContinuationOutcome::Reply(
+            "Final post-compaction audit result.".into(),
+        )),
+        tool_started_tx,
+        tool_finish_rx,
+    ));
+
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+    // Collect EVERY `orchestration.child_completed` emitted during the full lifecycle.
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+        .await
+        .expect("child tool started")
+        .expect("tool_started_tx dropped");
+    // Wait until the engine has observed the foreground tool call before completing it.
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool_finish_tx.send(());
+
+    // Wait until mid-turn auto-compaction RPC is actively executing.
+    tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+        .await
+        .expect("mid-turn compaction started")
+        .expect("compact_started_tx dropped");
+
+    // While compaction is in progress, parent MUST still track child as running (zero premature settlement).
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-parent-mid",
+            "session.subscribe",
+            "2026-12-28T11:00:05Z",
+            json!({ "sessionId": "parent-mc" }),
+        ))
+        .await;
+    let mid_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-parent-mid")
+    })
+    .await;
+    assert_eq!(
+        arr_len(&mid_snap.payload["backgroundTasks"]),
+        1,
+        "parent backgroundTasks must remain active during child mid-turn compaction"
+    );
+    assert_eq!(mid_snap.payload["backgroundTasks"][0]["id"], child_id);
+
+    // Release compaction -> auto-continue runs -> child completes -> parent wakes and settles Idle.
+    let _ = compact_release_tx.send(());
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+
+    let _ = stop_watch_tx.send(());
+    let child_events = collector.await.expect("collector joined");
+    assert_eq!(
+        child_events.len(),
+        1,
+        "expected exactly 1 terminal orchestration.child_completed (0 premature cancelled): {child_events:?}"
+    );
+    let ev = &child_events[0].payload;
+    assert_eq!(ev["childSessionId"], child_id);
+    assert_eq!(ev["parentSessionId"], "parent-mc");
+    assert_eq!(ev["parentNodeId"], "node-desktop-1");
+    assert_eq!(ev["status"], "completed");
+    assert_eq!(ev["notifyParentOnComplete"], true);
+    assert_eq!(ev["summary"], "Final post-compaction audit result.");
+
+    // Verify child ran 2 prompts (original + silent continuation) and parent woke once with final summary.
+    assert_eq!(factory.compact_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(factory.child_prompts.lock().await.len(), 2);
+    let parent_prompts = factory.parent_prompts.lock().await.clone();
+    assert_eq!(parent_prompts.len(), 1);
+    assert!(
+        parent_prompts[0].contains("Final post-compaction audit result."),
+        "parent wakeup must carry post-compaction summary: {}",
+        parent_prompts[0]
+    );
+
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-parent-end",
+            "session.subscribe",
+            "2026-12-28T11:00:10Z",
+            json!({ "sessionId": "parent-mc" }),
+        ))
+        .await;
+    let end_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-parent-end")
+    })
+    .await;
+    assert_eq!(arr_len(&end_snap.payload["backgroundTasks"]), 0);
+    let cc_entries: Vec<&Value> = end_snap.payload["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "child_completion")
+        .collect();
+    assert_eq!(cc_entries.len(), 1);
+    assert_eq!(cc_entries[0]["status"], "completed");
+    assert_eq!(
+        cc_entries[0]["summary"],
+        "Final post-compaction audit result."
+    );
+    engine.shutdown().await;
+}
+
+/// Regression ②: Explicit user `prompt.cancel` during mid-turn auto-compaction MUST suppress
+/// auto-continuation and emit EXACTLY 1 `orchestration.child_completed(cancelled)` — both when
+/// upstream honors `session/cancel` AND when upstream races a `Completed` compaction reply
+/// within `cancel_grace`.
+#[tokio::test]
+async fn mid_turn_auto_compaction_explicit_user_cancel_emits_single_cancelled_callback() {
+    // Sub-case A: upstream honors cancel during compaction.
+    {
+        let (tool_started_tx, tool_started_rx) = oneshot::channel();
+        let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+        let (compact_started_tx, compact_started_rx) = oneshot::channel();
+
+        let factory = Arc::new(MidTurnCompactChildFactory::new(
+            CompactAction::CancelOnSignal {
+                started_tx: compact_started_tx,
+            },
+            None,
+            tool_started_tx,
+            tool_finish_rx,
+        ));
+        let (engine, mut rx, child_id) =
+            setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+        let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+        tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+            .await
+            .expect("tool started")
+            .expect("tool_started_tx");
+        let _ = next_matching(&mut rx, |e| {
+            has_delta_op(e, &child_id, |op| {
+                op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+            })
+        })
+        .await;
+        let _ = tool_finish_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+            .await
+            .expect("compact started")
+            .expect("compact_started_tx");
+
+        engine
+            .handle_envelope(Envelope::new(
+                "user-cancel-compact",
+                "prompt.cancel",
+                "2026-12-28T11:01:00Z",
+                json!({ "sessionId": child_id }),
+            ))
+            .await;
+        let _ = next_matching(&mut rx, |e| {
+            e.message_type == "ack" && e.correlation_id.as_deref() == Some("user-cancel-compact")
+        })
+        .await;
+        // Wait for parent wakeup (opt-in cancelled notification) to finish cleanly.
+        let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+
+        let _ = stop_watch_tx.send(());
+        let events = collector.await.expect("collector");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 cancelled callback during compaction cancel: {events:?}"
+        );
+        assert_eq!(events[0].payload["status"], "cancelled");
+        assert_eq!(events[0].payload["notifyParentOnComplete"], true);
+        assert_eq!(
+            factory.child_prompts.lock().await.len(),
+            1,
+            "auto-continue must never dispatch after explicit user cancel"
+        );
+        engine.shutdown().await;
+    }
+
+    // Sub-case B: user sends `prompt.cancel` while compaction RPC ignores cancel and returns `Ok`
+    // within `cancel_grace`; compaction entry records completed, but auto-continue MUST still be
+    // suppressed and exactly 1 `cancelled` callback emitted.
+    {
+        let (tool_started_tx, tool_started_rx) = oneshot::channel();
+        let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+        let (compact_started_tx, compact_started_rx) = oneshot::channel();
+        let (compact_release_tx, compact_release_rx) = oneshot::channel();
+
+        let factory = Arc::new(MidTurnCompactChildFactory::new(
+            CompactAction::CompleteIgnoringCancel {
+                started_tx: compact_started_tx,
+                release_rx: compact_release_rx,
+                summary: "Raced compact ok.".into(),
+            },
+            None,
+            tool_started_tx,
+            tool_finish_rx,
+        ));
+        let (engine, mut rx, child_id) =
+            setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+        let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+        tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+            .await
+            .expect("tool started")
+            .expect("tool_started_tx");
+        let _ = next_matching(&mut rx, |e| {
+            has_delta_op(e, &child_id, |op| {
+                op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+            })
+        })
+        .await;
+        let _ = tool_finish_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+            .await
+            .expect("compact started")
+            .expect("compact_started_tx");
+
+        engine
+            .handle_envelope(Envelope::new(
+                "user-cancel-race",
+                "prompt.cancel",
+                "2026-12-28T11:02:00Z",
+                json!({ "sessionId": child_id }),
+            ))
+            .await;
+        let _ = next_matching(&mut rx, |e| {
+            e.message_type == "ack" && e.correlation_id.as_deref() == Some("user-cancel-race")
+        })
+        .await;
+        // Release the compaction RPC inside `cancel_grace`.
+        let _ = compact_release_tx.send(());
+        let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+
+        let _ = stop_watch_tx.send(());
+        let events = collector.await.expect("collector");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 cancelled callback on cancel-vs-compact race: {events:?}"
+        );
+        assert_eq!(events[0].payload["status"], "cancelled");
+        assert_eq!(
+            factory.child_prompts.lock().await.len(),
+            1,
+            "auto-continue must stay suppressed when user cancelled during compaction"
+        );
+        engine.shutdown().await;
+    }
+}
+
+/// Regression ③: Failure boundaries across mid-turn auto-compaction & continuation:
+/// (A) Compaction succeeds -> continuation turn RPC fails -> exactly 1 `failed`;
+/// (B) Compaction RPC fails -> fail-open continuation also fails -> exactly 1 `failed`;
+/// (C) Transport EOF (`PeerEvent::Closed`) during compaction -> exactly 1 `failed`;
+/// (D) Compaction RPC fails -> fail-open continuation succeeds -> 0 premature `cancelled`/`failed`,
+///     exactly 1 `completed` with the final continuation summary.
+#[tokio::test]
+async fn mid_turn_auto_compaction_and_continuation_failures_emit_exact_terminal_callback() {
+    // (A) Compaction succeeds -> continuation turn RPC error -> exactly 1 `failed`.
+    {
+        let (tool_started_tx, tool_started_rx) = oneshot::channel();
+        let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+        let (compact_started_tx, compact_started_rx) = oneshot::channel();
+        let (compact_release_tx, compact_release_rx) = oneshot::channel();
+        let factory = Arc::new(MidTurnCompactChildFactory::new(
+            CompactAction::CompleteOnRelease {
+                started_tx: compact_started_tx,
+                release_rx: compact_release_rx,
+                summary: "Compacted ok.".into(),
+            },
+            Some(ContinuationOutcome::RpcError(
+                "continuation upstream error".into(),
+            )),
+            tool_started_tx,
+            tool_finish_rx,
+        ));
+        let (engine, mut rx, child_id) =
+            setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+        let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+        tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+            .await
+            .expect("tool started")
+            .expect("tool_started_tx");
+        let _ = next_matching(&mut rx, |e| {
+            has_delta_op(e, &child_id, |op| {
+                op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+            })
+        })
+        .await;
+        let _ = tool_finish_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+            .await
+            .expect("compact started")
+            .expect("compact_started_tx");
+        let _ = compact_release_tx.send(());
+
+        let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+        let _ = stop_watch_tx.send(());
+        let events = collector.await.expect("collector");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 failed callback: {events:?}"
+        );
+        assert_eq!(events[0].payload["status"], "failed");
+        assert!(events[0].payload["summary"]
+            .as_str()
+            .unwrap()
+            .contains("continuation upstream error"));
+        assert_eq!(factory.child_prompts.lock().await.len(), 2);
+        engine.shutdown().await;
+    }
+
+    // (B) Compaction RPC fails -> fail-open continuation ALSO fails -> exactly 1 `failed`.
+    {
+        let (tool_started_tx, tool_started_rx) = oneshot::channel();
+        let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+        let factory = Arc::new(MidTurnCompactChildFactory::new(
+            CompactAction::RpcError("compact backend 500".into()),
+            Some(ContinuationOutcome::RpcError("post-failopen error".into())),
+            tool_started_tx,
+            tool_finish_rx,
+        ));
+        let (engine, mut rx, child_id) =
+            setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+        let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+        tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+            .await
+            .expect("tool started")
+            .expect("tool_started_tx");
+        let _ = next_matching(&mut rx, |e| {
+            has_delta_op(e, &child_id, |op| {
+                op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+            })
+        })
+        .await;
+        let _ = tool_finish_tx.send(());
+
+        let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+        let _ = stop_watch_tx.send(());
+        let events = collector.await.expect("collector");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 failed callback: {events:?}"
+        );
+        assert_eq!(events[0].payload["status"], "failed");
+        assert!(events[0].payload["summary"]
+            .as_str()
+            .unwrap()
+            .contains("post-failopen error"));
+        assert_eq!(factory.child_prompts.lock().await.len(), 2);
+        engine.shutdown().await;
+    }
+
+    // (C) Transport EOF (`PeerEvent::Closed`) during mid-turn compaction -> exactly 1 `failed`.
+    {
+        let (tool_started_tx, tool_started_rx) = oneshot::channel();
+        let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+        let (compact_started_tx, compact_started_rx) = oneshot::channel();
+        let (compact_release_tx, compact_release_rx) = oneshot::channel();
+        let factory = Arc::new(MidTurnCompactChildFactory::new(
+            CompactAction::DropTransport {
+                started_tx: compact_started_tx,
+                release_rx: compact_release_rx,
+            },
+            None,
+            tool_started_tx,
+            tool_finish_rx,
+        ));
+        let (engine, mut rx, child_id) =
+            setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+        let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+        tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+            .await
+            .expect("tool started")
+            .expect("tool_started_tx");
+        let _ = next_matching(&mut rx, |e| {
+            has_delta_op(e, &child_id, |op| {
+                op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+            })
+        })
+        .await;
+        let _ = tool_finish_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+            .await
+            .expect("compact started")
+            .expect("compact_started_tx");
+        let _ = compact_release_tx.send(());
+
+        let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+        let _ = stop_watch_tx.send(());
+        let events = collector.await.expect("collector");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 failed callback on EOF: {events:?}"
+        );
+        assert_eq!(events[0].payload["status"], "failed");
+        assert!(events[0].payload["summary"]
+            .as_str()
+            .unwrap()
+            .contains("closed unexpectedly"));
+        assert_eq!(factory.child_prompts.lock().await.len(), 1);
+        engine.shutdown().await;
+    }
+
+    // (D) Compaction RPC fails -> fail-open continuation SUCCEEDS -> 0 premature callbacks,
+    //     exactly 1 `completed` with final summary.
+    {
+        let (tool_started_tx, tool_started_rx) = oneshot::channel();
+        let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+        let factory = Arc::new(MidTurnCompactChildFactory::new(
+            CompactAction::RpcError("multimodal compact rejected".into()),
+            Some(ContinuationOutcome::Reply(
+                "Recovered after failed compact.".into(),
+            )),
+            tool_started_tx,
+            tool_finish_rx,
+        ));
+        let (engine, mut rx, child_id) =
+            setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+
+        let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+        tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+            .await
+            .expect("tool started")
+            .expect("tool_started_tx");
+        let _ = next_matching(&mut rx, |e| {
+            has_delta_op(e, &child_id, |op| {
+                op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+            })
+        })
+        .await;
+        let _ = tool_finish_tx.send(());
+
+        let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+        let _ = stop_watch_tx.send(());
+        let events = collector.await.expect("collector");
+        assert_eq!(
+            events.len(),
+            1,
+            "expected exactly 1 completed callback after fail-open recovery: {events:?}"
+        );
+        assert_eq!(events[0].payload["status"], "completed");
+        assert_eq!(
+            events[0].payload["summary"],
+            "Recovered after failed compact."
+        );
+        assert_eq!(factory.child_prompts.lock().await.len(), 2);
+        engine.shutdown().await;
+    }
+}
+
+/// Regression ④: `session.background_task.cancel` racing an immediate `-32800` compaction error
+/// during `client.cancel().await` MUST settle the compaction milestone as `cancelled` (not
+/// `failed`), suppress fail-open auto-continue, emit 1 `cancelled` callback, and leave parent
+/// `backgroundTasks` empty without resurrecting the child.
+#[tokio::test]
+async fn mid_turn_auto_compaction_background_task_cancel_race_with_32800_settles_cancelled() {
+    let (tool_started_tx, tool_started_rx) = oneshot::channel();
+    let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::new(
+        CompactAction::CancelOnSignal {
+            started_tx: compact_started_tx,
+        },
+        None,
+        tool_started_tx,
+        tool_finish_rx,
+    ));
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+        .await
+        .expect("tool started")
+        .expect("tool_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool_finish_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+        .await
+        .expect("compact started")
+        .expect("compact_started_tx");
+
+    // Enqueue a follow-up prompt `Q2` while child is compacting to verify `background_task.cancel`
+    // atomically pauses `queuedPrompts` without allowing `pop_next_after_compaction` to dispatch
+    // `Q2`, resurrect parent `backgroundTasks`, or emit a 2nd `cancelled` callback.
+    engine
+        .handle_envelope(Envelope::new(
+            "queue-q2-during-compact",
+            "prompt.send",
+            "2026-12-28T11:02:59Z",
+            json!({ "sessionId": child_id, "prompt": "Queued follow-up Q2" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("queue-q2-during-compact")
+    })
+    .await;
+
+    // Cancel the compacting child via parent `session.background_task.cancel`. Upstream
+    // replies `-32800` immediately upon receiving `session/cancel`, racing `client.cancel().await`
+    // before `compact_tx.send(UserCancelled)` executes.
+    engine
+        .handle_envelope(Envelope::new(
+            "bg-cancel-compact",
+            "session.background_task.cancel",
+            "2026-12-28T11:03:00Z",
+            json!({ "sessionId": "parent-mc", "taskId": child_id }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("bg-cancel-compact")
+    })
+    .await;
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+
+    let _ = stop_watch_tx.send(());
+    let events = collector.await.expect("collector");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly 1 cancelled callback on background_task.cancel: {events:?}"
+    );
+    assert_eq!(events[0].payload["status"], "cancelled");
+    assert_eq!(
+        factory.child_prompts.lock().await.len(),
+        1,
+        "must not resurrect fail-open auto-continue after background_task.cancel"
+    );
+
+    // Child compaction entry must be `cancelled` (not `failed` from `-32800`).
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-child-end",
+            "session.subscribe",
+            "2026-12-28T11:03:05Z",
+            json!({ "sessionId": child_id }),
+        ))
+        .await;
+    let child_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot" && e.correlation_id.as_deref() == Some("sub-child-end")
+    })
+    .await;
+    let compact_entries: Vec<&Value> = child_snap.payload["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "compaction")
+        .collect();
+    assert_eq!(compact_entries.len(), 1);
+    assert_eq!(
+        compact_entries[0]["status"], "cancelled",
+        "interrupted compaction must settle as cancelled, not failed: {compact_entries:?}"
+    );
+    assert_eq!(
+        child_snap.payload["isQueuePaused"],
+        json!(true),
+        "queued follow-up prompt must be preserved paused after background_task.cancel"
+    );
+    assert_eq!(child_snap.payload["queuePauseReason"], json!("cancelled"));
+    assert_eq!(
+        arr_len(&child_snap.payload["queuedPrompts"]),
+        1,
+        "queued follow-up prompt Q2 must remain intact in queuedPrompts"
+    );
+
+    // Parent `backgroundTasks` must remain empty (never re-inserted by a resurrected continuation).
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-parent-end",
+            "session.subscribe",
+            "2026-12-28T11:03:06Z",
+            json!({ "sessionId": "parent-mc" }),
+        ))
+        .await;
+    let parent_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-parent-end")
+    })
+    .await;
+    assert_eq!(
+        arr_len(&parent_snap.payload["backgroundTasks"]),
+        0,
+        "parent backgroundTasks must remain empty after background_task.cancel"
+    );
+    engine.shutdown().await;
+}
+
+/// Regression ⑤: `force_interrupt` Steer arriving during an active mid-turn auto-compaction
+/// MUST settle the interrupted delegated turn as `cancelled` (no auto-continue resurrection),
+/// then dispatch the steered prompt cleanly as a fresh turn.
+#[tokio::test]
+async fn mid_turn_auto_compaction_force_interrupt_steer_settles_cancelled_then_runs_steered_turn() {
+    let (tool_started_tx, tool_started_rx) = oneshot::channel();
+    let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+    let (compact_release_tx, compact_release_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::with_scripts(
+        vec![CompactAction::CompleteIgnoringCancel {
+            started_tx: compact_started_tx,
+            release_rx: compact_release_rx,
+            summary: "Compacted while force-steered.".into(),
+        }],
+        vec![ContinuationOutcome::Reply("Steered prompt reply.".into())],
+        tool_started_tx,
+        tool_finish_rx,
+    ));
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+        .await
+        .expect("tool started")
+        .expect("tool_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool_finish_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+        .await
+        .expect("compact started")
+        .expect("compact_started_tx");
+
+    // Send a `force_interrupt` Steer onto the compacting child session.
+    engine
+        .handle_envelope(Envelope::new(
+            "steer-compact",
+            "prompt.send",
+            "2026-12-28T11:04:00Z",
+            json!({
+                "sessionId": child_id,
+                "prompt": "Switch to quick check",
+                "dispatchMode": "steer",
+                "forceInterrupt": true
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("steer-compact")
+    })
+    .await;
+
+    // Release compaction RPC inside `cancel_grace`; steered prompt must run instead of auto-continue.
+    let _ = compact_release_tx.send(());
+
+    // Wait for BOTH: (1) parent wakeup from the cancelled delegated turn to finish, AND
+    // (2) child's steered turn to finish with `completed`.
+    let mut parent_idle = false;
+    let mut child_steered_completed = false;
+    while !(parent_idle && child_steered_completed) {
+        let env = match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for force-steer settlement")
+        {
+            Ok(env) => env,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => panic!("broadcast closed"),
+        };
+        if is_idle_delta(&env, "parent-mc") {
+            parent_idle = true;
+        }
+        if env.message_type == "orchestration.child_completed"
+            && env.payload["childSessionId"] == child_id
+            && env.payload["status"] == "completed"
+        {
+            child_steered_completed = true;
+        }
+    }
+
+    let _ = stop_watch_tx.send(());
+    let events = collector.await.expect("collector");
+    assert_eq!(
+        events.len(),
+        2,
+        "expected [cancelled (interrupted turn), completed (steered turn)]: {events:?}"
+    );
+    assert_eq!(events[0].payload["status"], "cancelled");
+    assert_eq!(events[0].payload["notifyParentOnComplete"], true);
+    assert_eq!(events[1].payload["status"], "completed");
+    assert_eq!(events[1].payload["notifyParentOnComplete"], false);
+    assert_eq!(events[1].payload["summary"], "Steered prompt reply.");
+
+    let prompts = factory.child_prompts.lock().await.clone();
+    assert_eq!(
+        prompts,
+        vec![
+            "Audit the whole codebase".to_string(),
+            "Switch to quick check".to_string()
+        ],
+        "steered prompt must replace auto-continue (no silent continuation prompt)"
+    );
+    engine.shutdown().await;
+}
+
+/// Regression ⑥: Multi-pass consecutive mid-turn auto-compactions (`streak == 2`, 2 compactions
+/// + 3 upstream prompts) MUST emit ZERO premature `cancelled` callbacks and EXACTLY 1 final
+/// `completed` callback carrying the final pass summary.
+#[tokio::test]
+async fn mid_turn_auto_compaction_multi_pass_streak_preserves_callback_until_final_completion() {
+    let (tool1_started_tx, tool1_started_rx) = oneshot::channel();
+    let (tool1_finish_tx, tool1_finish_rx) = oneshot::channel();
+    let (compact1_started_tx, compact1_started_rx) = oneshot::channel();
+    let (compact1_release_tx, compact1_release_rx) = oneshot::channel();
+
+    let (tool2_started_tx, tool2_started_rx) = oneshot::channel();
+    let (tool2_finish_tx, tool2_finish_rx) = oneshot::channel();
+    let (compact2_started_tx, compact2_started_rx) = oneshot::channel();
+    let (compact2_release_tx, compact2_release_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::with_scripts(
+        vec![
+            CompactAction::CompleteOnRelease {
+                started_tx: compact1_started_tx,
+                release_rx: compact1_release_rx,
+                summary: "Compacted pass 1.".into(),
+            },
+            CompactAction::CompleteOnRelease {
+                started_tx: compact2_started_tx,
+                release_rx: compact2_release_rx,
+                summary: "Compacted pass 2.".into(),
+            },
+        ],
+        vec![
+            ContinuationOutcome::MidTurnCompactBoundary {
+                tool_call_id: "tc-mc-2".into(),
+                usage_used: 260_000,
+                tool_started: tool2_started_tx,
+                tool_finish: tool2_finish_rx,
+            },
+            ContinuationOutcome::Reply("Multi-pass final answer.".into()),
+        ],
+        tool1_started_tx,
+        tool1_finish_rx,
+    ));
+
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    // Pass 1: hit 250k -> tool boundary -> compaction #1.
+    tokio::time::timeout(Duration::from_secs(5), tool1_started_rx)
+        .await
+        .expect("tool1 started")
+        .expect("tool1_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool1_finish_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), compact1_started_rx)
+        .await
+        .expect("compact1 started")
+        .expect("compact1_started_tx");
+    let _ = compact1_release_tx.send(());
+
+    // Pass 2: continuation #1 hits 260k -> tool boundary -> compaction #2.
+    tokio::time::timeout(Duration::from_secs(5), tool2_started_rx)
+        .await
+        .expect("tool2 started")
+        .expect("tool2_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append"
+                && op["entry"]["type"] == "tool_call"
+                && op["entry"]["toolCallId"] == "tc-mc-2"
+        })
+    })
+    .await;
+    let _ = tool2_finish_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), compact2_started_rx)
+        .await
+        .expect("compact2 started")
+        .expect("compact2_started_tx");
+
+    // Parent must STILL track child as running during the second compaction pass.
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-parent-mid2",
+            "session.subscribe",
+            "2026-12-28T11:05:00Z",
+            json!({ "sessionId": "parent-mc" }),
+        ))
+        .await;
+    let mid_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-parent-mid2")
+    })
+    .await;
+    assert_eq!(arr_len(&mid_snap.payload["backgroundTasks"]), 1);
+
+    // Release compaction #2 -> continuation #2 finishes -> parent wakes once.
+    let _ = compact2_release_tx.send(());
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+
+    let _ = stop_watch_tx.send(());
+    let events = collector.await.expect("collector");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly 1 final completed callback across 2 consecutive compactions: {events:?}"
+    );
+    assert_eq!(events[0].payload["status"], "completed");
+    assert_eq!(events[0].payload["notifyParentOnComplete"], true);
+    assert_eq!(events[0].payload["summary"], "Multi-pass final answer.");
+    assert_eq!(factory.compact_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(factory.child_prompts.lock().await.len(), 3);
+    assert_eq!(factory.parent_prompts.lock().await.len(), 1);
+    engine.shutdown().await;
+}
+
+/// Regression ⑦: `session.disconnect(evict: false)` during mid-turn auto-compaction with a
+/// queued follow-up prompt `Q2` MUST emit exactly 1 `cancelled` callback, pause `Q2` without
+/// dispatching/respawning the disconnected child, and leave parent `backgroundTasks` empty.
+#[tokio::test]
+async fn mid_turn_auto_compaction_disconnect_without_evict_pauses_queue_and_never_respawns() {
+    let (tool_started_tx, tool_started_rx) = oneshot::channel();
+    let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+    let (_compact_release_tx, compact_release_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::new(
+        CompactAction::CompleteOnRelease {
+            started_tx: compact_started_tx,
+            release_rx: compact_release_rx,
+            summary: "Unreachable after disconnect.".into(),
+        },
+        None,
+        tool_started_tx,
+        tool_finish_rx,
+    ));
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+        .await
+        .expect("tool started")
+        .expect("tool_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool_finish_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+        .await
+        .expect("compact started")
+        .expect("compact_started_tx");
+
+    // Queue follow-up prompt `Q2` while child is compacting.
+    engine
+        .handle_envelope(Envelope::new(
+            "queue-q2-disc",
+            "prompt.send",
+            "2026-12-28T11:06:00Z",
+            json!({ "sessionId": child_id, "prompt": "Queued Q2 across disconnect" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("queue-q2-disc")
+    })
+    .await;
+
+    // Issue `session.disconnect { evict: false }`.
+    engine
+        .handle_envelope(Envelope::new(
+            "disc-child",
+            "session.disconnect",
+            "2026-12-28T11:06:01Z",
+            json!({ "sessionId": child_id, "evict": false }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("disc-child")
+    })
+    .await;
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+
+    // Yield briefly so any bogus post-disconnect `pop_next_after_compaction` respawn would surface.
+    tokio::task::yield_now().await;
+
+    let _ = stop_watch_tx.send(());
+    let events = collector.await.expect("collector");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly 1 cancelled callback on session.disconnect: {events:?}"
+    );
+    assert_eq!(events[0].payload["status"], "cancelled");
+    assert_eq!(events[0].payload["summary"], "Session disconnected.");
+    assert_eq!(
+        factory.child_prompts.lock().await.len(),
+        1,
+        "disconnected child must never dispatch queued Q2 or auto-continue"
+    );
+
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-child-disc",
+            "session.subscribe",
+            "2026-12-28T11:06:05Z",
+            json!({ "sessionId": child_id }),
+        ))
+        .await;
+    let child_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-child-disc")
+    })
+    .await;
+    assert_eq!(child_snap.payload["header"]["isConnected"], json!(false));
+    assert_eq!(child_snap.payload["isQueuePaused"], json!(true));
+    assert_eq!(child_snap.payload["queuePauseReason"], json!("cancelled"));
+    assert_eq!(arr_len(&child_snap.payload["queuedPrompts"]), 1);
+
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-parent-disc",
+            "session.subscribe",
+            "2026-12-28T11:06:06Z",
+            json!({ "sessionId": "parent-mc" }),
+        ))
+        .await;
+    let parent_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-parent-disc")
+    })
+    .await;
+    assert_eq!(arr_len(&parent_snap.payload["backgroundTasks"]), 0);
+    engine.shutdown().await;
+}
+
+/// Regression ⑧: `force_interrupt` Steer during mid-turn auto-compaction when upstream closes
+/// the stdio stream on `session/cancel` MUST settle the interrupted delegated turn as `cancelled`
+/// (never mis-settling as `Error`/`failed` or wiping `steer_buffer`), detach the dead transport,
+/// and cold-reconnect to execute the steered turn cleanly.
+#[tokio::test]
+async fn mid_turn_auto_compaction_force_steer_upstream_eof_on_cancel_runs_steered_turn() {
+    let (tool_started_tx, tool_started_rx) = oneshot::channel();
+    let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::with_scripts(
+        vec![CompactAction::DropTransportOnCancel {
+            started_tx: compact_started_tx,
+        }],
+        vec![ContinuationOutcome::Reply(
+            "Cold-resumed steered reply.".into(),
+        )],
+        tool_started_tx,
+        tool_finish_rx,
+    ));
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+        .await
+        .expect("tool started")
+        .expect("tool_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool_finish_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+        .await
+        .expect("compact started")
+        .expect("compact_started_tx");
+
+    engine
+        .handle_envelope(Envelope::new(
+            "steer-eof-compact",
+            "prompt.send",
+            "2026-12-28T11:07:00Z",
+            json!({
+                "sessionId": child_id,
+                "prompt": "Run steered check after EOF",
+                "dispatchMode": "steer",
+                "forceInterrupt": true
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("steer-eof-compact")
+    })
+    .await;
+
+    let mut parent_idle = false;
+    let mut child_steered_completed = false;
+    while !(parent_idle && child_steered_completed) {
+        let env = match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for force-steer EOF-on-cancel settlement")
+        {
+            Ok(env) => env,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => panic!("broadcast closed"),
+        };
+        if is_idle_delta(&env, "parent-mc") {
+            parent_idle = true;
+        }
+        if env.message_type == "orchestration.child_completed"
+            && env.payload["childSessionId"] == child_id
+            && env.payload["status"] == "completed"
+        {
+            child_steered_completed = true;
+        }
+    }
+
+    let _ = stop_watch_tx.send(());
+    let events = collector.await.expect("collector");
+    assert_eq!(
+        events.len(),
+        2,
+        "expected [cancelled (interrupted turn), completed (cold-resumed steered turn)]: {events:?}"
+    );
+    assert_eq!(events[0].payload["status"], "cancelled");
+    assert_eq!(events[0].payload["notifyParentOnComplete"], true);
+    assert_eq!(events[1].payload["status"], "completed");
+    assert_eq!(events[1].payload["notifyParentOnComplete"], false);
+    assert_eq!(events[1].payload["summary"], "Cold-resumed steered reply.");
+
+    let prompts = factory.child_prompts.lock().await.clone();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "child must cold-reconnect and execute the steered prompt: {prompts:?}"
+    );
+    assert_eq!(prompts[0], "Audit the whole codebase");
+    assert!(
+        prompts[1].contains("Run steered check after EOF"),
+        "cold-resumed steered prompt must reach upstream: {}",
+        prompts[1]
+    );
+    engine.shutdown().await;
+}
+
+/// Regression ⑨: Empty-text `force_interrupt` Steer (`prompt: ""`, `dispatchMode: "steer"`,
+/// `forceInterrupt: true`) during in-flight mid-turn auto-compaction MUST escalate to
+/// `"steer_cancelling"` (never `"ignored_empty"`), interrupt compaction, suppress auto-continue
+/// even with an empty `steer_buffer`, emit exactly 1 `cancelled` callback to the parent, and
+/// leave parent `backgroundTasks` empty.
+#[tokio::test]
+async fn mid_turn_auto_compaction_empty_force_interrupt_escalation_interrupts_and_settles_cancelled(
+) {
+    let (tool_started_tx, tool_started_rx) = oneshot::channel();
+    let (tool_finish_tx, tool_finish_rx) = oneshot::channel();
+    let (compact_started_tx, compact_started_rx) = oneshot::channel();
+
+    let factory = Arc::new(MidTurnCompactChildFactory::with_scripts(
+        vec![CompactAction::CancelOnSignal {
+            started_tx: compact_started_tx,
+        }],
+        vec![ContinuationOutcome::Reply(
+            "Must never run after empty forceInterrupt.".into(),
+        )],
+        tool_started_tx,
+        tool_finish_rx,
+    ));
+    let (engine, mut rx, child_id) =
+        setup_mid_turn_compact_child_engine(Arc::clone(&factory)).await;
+    let (stop_watch_tx, collector) = spawn_child_completed_collector(&engine);
+
+    tokio::time::timeout(Duration::from_secs(5), tool_started_rx)
+        .await
+        .expect("tool started")
+        .expect("tool_started_tx");
+    let _ = next_matching(&mut rx, |e| {
+        has_delta_op(e, &child_id, |op| {
+            op["op"] == "entry_append" && op["entry"]["type"] == "tool_call"
+        })
+    })
+    .await;
+    let _ = tool_finish_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(5), compact_started_rx)
+        .await
+        .expect("compact started")
+        .expect("compact_started_tx");
+
+    // Enqueue a follow-up prompt `Q2` while compacting; empty `forceInterrupt` MUST pause `Q2`
+    // (`queuePauseReason: "cancelled"`) and reset `steerPhase` to `"idle"` instead of
+    // auto-dispatching `Q2` or stranding it unpaused.
+    engine
+        .handle_envelope(Envelope::new(
+            "queue-q2-empty-force",
+            "prompt.send",
+            "2026-12-28T11:07:59Z",
+            json!({ "sessionId": child_id, "prompt": "Queued Q2 must pause on empty forceInterrupt" }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("queue-q2-empty-force")
+    })
+    .await;
+
+    // Empty-text force_interrupt escalation (matching the mobile "Force interrupt" button).
+    engine
+        .handle_envelope(Envelope::new(
+            "empty-force-steer",
+            "prompt.send",
+            "2026-12-28T11:08:00Z",
+            json!({
+                "sessionId": child_id,
+                "prompt": "",
+                "dispatchMode": "steer",
+                "forceInterrupt": true
+            }),
+        ))
+        .await;
+    let ack = next_matching(&mut rx, |e| {
+        e.message_type == "ack" && e.correlation_id.as_deref() == Some("empty-force-steer")
+    })
+    .await;
+    assert_eq!(
+        ack.payload["detail"], "steer_cancelling",
+        "empty force_interrupt during compaction must escalate instead of ignored_empty: {ack:?}"
+    );
+
+    let _ = next_matching(&mut rx, |e| is_idle_delta(e, "parent-mc")).await;
+    tokio::task::yield_now().await;
+    let _ = stop_watch_tx.send(());
+    let events = collector.await.expect("collector");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly 1 cancelled callback on empty force_interrupt: {events:?}"
+    );
+    assert_eq!(events[0].payload["status"], "cancelled");
+    assert_eq!(events[0].payload["notifyParentOnComplete"], true);
+
+    assert_eq!(
+        factory.child_prompts.lock().await.len(),
+        1,
+        "empty force_interrupt must suppress auto-continue and never auto-dispatch Q2"
+    );
+
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-child-empty-force",
+            "session.subscribe",
+            "2026-12-28T11:08:04Z",
+            json!({ "sessionId": child_id }),
+        ))
+        .await;
+    let child_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-child-empty-force")
+    })
+    .await;
+    assert!(
+        child_snap.payload["steerPhase"].is_null(),
+        "steerPhase must reset to Idle (omitted on wire): {}",
+        child_snap.payload
+    );
+    assert_eq!(child_snap.payload["isQueuePaused"], json!(true));
+    assert_eq!(child_snap.payload["queuePauseReason"], json!("cancelled"));
+    assert_eq!(arr_len(&child_snap.payload["queuedPrompts"]), 1);
+
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-parent-empty-force",
+            "session.subscribe",
+            "2026-12-28T11:08:05Z",
+            json!({ "sessionId": "parent-mc" }),
+        ))
+        .await;
+    let parent_snap = next_matching(&mut rx, |e| {
+        e.message_type == "session.snapshot"
+            && e.correlation_id.as_deref() == Some("sub-parent-empty-force")
+    })
+    .await;
+    assert_eq!(arr_len(&parent_snap.payload["backgroundTasks"]), 0);
+    engine.shutdown().await;
+}
