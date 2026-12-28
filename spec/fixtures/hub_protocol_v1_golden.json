@@ -1142,6 +1142,83 @@
         "completedAt": "2026-12-26T01:06:00Z",
         "notifyParentOnComplete": true
       }
+    },
+    "session_evicted": {
+      "version": 1,
+      "id": "msg-golden-session-evicted-1",
+      "type": "session.evicted",
+      "timestamp": "2026-12-28T04:30:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "reason": "idle_session_eviction"
+      }
+    },
+    "provider_auth_stderr": {
+      "version": 1,
+      "id": "msg-golden-provider-auth-stderr-1",
+      "type": "provider.auth.stderr",
+      "timestamp": "2026-12-28T04:30:01Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "providerId": "codex",
+        "line": "Open https://example.com/device and enter code ABCD-1234"
+      }
+    },
+    "provider_auth_cancel": {
+      "version": 1,
+      "id": "msg-golden-provider-auth-cancel-1",
+      "type": "provider.auth.cancel",
+      "timestamp": "2026-12-28T04:30:02Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "providerId": "codex"
+      }
+    },
+    "provider_query": {
+      "version": 1,
+      "id": "msg-golden-provider-query-1",
+      "type": "provider.query",
+      "timestamp": "2026-12-28T04:30:03Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "providerId": "grok",
+        "workingDirectory": "/repo",
+        "extensionMethods": ["_x.ai/billing"],
+        "optionalExtensionMethods": ["_x.ai/rate_limits"],
+        "promptText": "/status",
+        "envOverrides": {
+          "NO_COLOR": "1"
+        }
+      }
+    },
+    "session_goal_control": {
+      "version": 1,
+      "id": "msg-golden-goal-control-1",
+      "type": "session.goal.control",
+      "timestamp": "2026-12-28T04:30:04Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "action": "set",
+        "objective": "Ship Stage 1 enum SoT cleanup",
+        "tokenBudget": 120000
+      }
+    },
+    "prompt_queue_control": {
+      "version": 1,
+      "id": "msg-golden-queue-control-1",
+      "type": "prompt.queue.control",
+      "timestamp": "2026-12-28T04:30:05Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "action": "update",
+        "itemId": "qitem-1",
+        "text": "Run cargo test --workspace",
+        "workflowModeName": "review",
+        "pauseReason": null
+      }
     }
   }
 }

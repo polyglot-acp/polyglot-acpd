@@ -17,12 +17,12 @@ use crate::now_rfc3339;
 use crate::semantic::SemanticEvent;
 use crate::transport::PeerEvent;
 
-use super::inventory::{is_mode_config_option, is_model_config_option, is_thought_config_option};
 use super::session::build_handoff_summary;
 use super::{
     AcpdEngine, CompactionInterrupt, LiveAgentHandle, PendingBoundaryCompaction, TurnInterrupt,
     MAX_MID_TURN_AUTO_COMPACT_STREAK,
 };
+use crate::provider::{AgentConfigSlot, ProviderManifest};
 
 /// Identifies which session-exclusive owner initiated `ensure_connected`, preventing a
 /// cancelled or superseded connection attempt from overwriting `active_conn_id` or `live`.
@@ -257,7 +257,12 @@ impl AcpdEngine {
         };
 
         // Spawn inbound event pump BEFORE initialize/load so notifications arrive in order.
-        self.spawn_peer_event_pump(session_id.to_string(), Some(conn_id), connected.events);
+        self.spawn_peer_event_pump(
+            session_id.to_string(),
+            Some(conn_id),
+            manifest.clone(),
+            connected.events,
+        );
 
         let client_meta = if manifest.capabilities.client_initialize_meta.is_null() {
             None
@@ -323,6 +328,13 @@ impl AcpdEngine {
                 } else {
                     true
                 }
+            })
+            .map(|mut srv| {
+                if let Some(obj) = srv.as_object_mut() {
+                    obj.remove("stripInBranch");
+                    obj.remove("allowInReadonlyBranch");
+                }
+                srv
             })
             .collect();
         let effective_system_prompt = if init_result.has_session_capability("systemPrompt") {
@@ -424,7 +436,7 @@ impl AcpdEngine {
 
         let acp_sid = session_result.session_id.clone();
         let observed_config_options = session_result.config_options.clone();
-        let observed_tier = session_result.tier_name();
+        let observed_tier = manifest.extract_tier_name(&session_result);
         let observed_native_steer = init_result.supports_native_steer();
         let manifest_bg_tools = manifest.extensions.background_tool_names.clone();
         let mut was_superseded = false;
@@ -443,9 +455,11 @@ impl AcpdEngine {
                 } else {
                     sess.replaying_load = false;
                     sess.semantic.set_background_tool_names(manifest_bg_tools);
-                    let mut ops = sess
-                        .state
-                        .apply_session_new(&session_result, &now_rfc3339());
+                    let mut ops = sess.state.apply_session_new_with_manifest(
+                        &session_result,
+                        Some(&manifest),
+                        &now_rfc3339(),
+                    );
                     if !acp_sid.is_empty() {
                         let current_epoch = sess.state.mainline_epoch;
                         let prev_aff = sess
@@ -557,6 +571,7 @@ impl AcpdEngine {
                 session_id,
                 &client,
                 &acp_sid,
+                &manifest,
                 pref_model,
                 pref_thought,
                 pref_mode,
@@ -567,47 +582,43 @@ impl AcpdEngine {
         Ok((client, acp_sid))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_initial_session_preferences(
         &self,
         session_id: &str,
         client: &AcpClient,
         acp_sid: &str,
+        manifest: &ProviderManifest,
         pref_model: Option<String>,
         pref_thought: Option<String>,
         pref_mode: Option<String>,
     ) {
         let targets = [
-            ("model", pref_model),
-            ("thought", pref_thought),
-            ("mode", pref_mode),
+            (AgentConfigSlot::Model, "model", pref_model),
+            (AgentConfigSlot::ThoughtLevel, "thought", pref_thought),
+            (AgentConfigSlot::Mode, "mode", pref_mode),
         ];
-        for (slot, desired_opt) in targets {
+        for (slot, slot_label, desired_opt) in targets {
             let Some(desired) = desired_opt else {
                 continue;
             };
-            if slot == "mode" && desired == self.inner.config.host_policy.bypass_permissions_mode_id
+            if slot == AgentConfigSlot::Mode
+                && desired == self.inner.config.host_policy.bypass_permissions_mode_id
             {
                 continue;
             }
             let resolved_id_and_current = {
                 let map = self.inner.sessions.lock().await;
                 map.get(session_id).and_then(|sess| {
-                    sess.state
-                        .config_options
-                        .iter()
-                        .find(|opt| match slot {
-                            "model" => is_model_config_option(opt),
-                            "thought" => is_thought_config_option(opt),
-                            "mode" => is_mode_config_option(opt),
-                            _ => false,
-                        })
+                    manifest
+                        .find_option_for_slot(&sess.state.config_options, slot)
                         .map(|opt| (opt.id.clone(), opt.current_value.clone()))
                 })
             };
             let (config_id, current_val) = match resolved_id_and_current {
                 Some((id, cur)) => (id, cur),
-                None if slot == "model" => ("model".to_string(), String::new()),
-                None if slot == "mode" => ("mode".to_string(), String::new()),
+                None if slot == AgentConfigSlot::Model => ("model".to_string(), String::new()),
+                None if slot == AgentConfigSlot::Mode => ("mode".to_string(), String::new()),
                 None => continue,
             };
             if !current_val.is_empty() && current_val == desired {
@@ -624,7 +635,8 @@ impl AcpdEngine {
                 Err(_) => {
                     debug!(
                         session_id,
-                        slot, "Initial preference set_config_option timed out"
+                        slot = slot_label,
+                        "Initial preference set_config_option timed out"
                     );
                     continue;
                 }
@@ -634,17 +646,18 @@ impl AcpdEngine {
                     let mut map = self.inner.sessions.lock().await;
                     if let Some(sess) = map.get_mut(session_id) {
                         let now = now_rfc3339();
-                        let ops = sess.state.apply_update(
+                        let ops = sess.state.apply_update_with_slots(
                             &crate::acp::ParsedSessionUpdate::ConfigOptionUpdate {
                                 config_options: res.config_options,
                             },
+                            &manifest.config_slots,
                             &now,
                         );
                         self.push_ops_and_maybe_flush(sess, ops);
                     }
                 }
                 Err(err) if err.is_method_not_found() => {
-                    let legacy = if slot == "model" {
+                    let legacy = if slot == AgentConfigSlot::Model {
                         match tokio::time::timeout(rpc_timeout, client.set_model(acp_sid, &desired))
                             .await
                         {
@@ -653,7 +666,7 @@ impl AcpdEngine {
                                 "initial set_model timed out".to_string(),
                             )),
                         }
-                    } else if slot == "mode" {
+                    } else if slot == AgentConfigSlot::Mode {
                         match tokio::time::timeout(rpc_timeout, client.set_mode(acp_sid, &desired))
                             .await
                         {
@@ -666,11 +679,11 @@ impl AcpdEngine {
                         Err(err)
                     };
                     if let Err(lerr) = legacy {
-                        debug!(session_id, slot, error = %lerr, "Initial preference legacy fallback failed");
+                        debug!(session_id, slot = slot_label, error = %lerr, "Initial preference legacy fallback failed");
                     }
                 }
                 Err(err) => {
-                    debug!(session_id, slot, error = %err, "Initial preference apply failed");
+                    debug!(session_id, slot = slot_label, error = %err, "Initial preference apply failed");
                 }
             }
         }
@@ -680,6 +693,7 @@ impl AcpdEngine {
         &self,
         session_id: String,
         conn_id: Option<u64>,
+        manifest: ProviderManifest,
         mut events: mpsc::Receiver<PeerEvent>,
     ) {
         let engine = self.clone();
@@ -687,7 +701,7 @@ impl AcpdEngine {
             while let Some(ev) = events.recv().await {
                 match ev {
                     PeerEvent::Notification { method, params } => {
-                        if crate::providers::is_session_update_notification(&method) {
+                        if manifest.is_session_update_notification(&method) {
                             let Some(val) = params else { continue };
                             let Ok(notif) =
                                 serde_json::from_value::<SessionUpdateNotification>(val)
@@ -915,7 +929,11 @@ impl AcpdEngine {
                                             }
                                         }
                                     } else {
-                                        ops.extend(sess.state.apply_update(&parsed, &now));
+                                        ops.extend(sess.state.apply_update_with_slots(
+                                            &parsed,
+                                            &manifest.config_slots,
+                                            &now,
+                                        ));
                                     }
                                     if matches!(
                                         parsed,

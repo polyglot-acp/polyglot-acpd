@@ -11,9 +11,13 @@ use crate::config::HostPolicy;
 #[cfg(test)]
 use crate::hub::BranchReturnPolicy;
 
-/// Sanitizes MCP servers for a side branch according to the injected [`HostPolicy`], stripping
+/// Sanitizes MCP servers for a side branch according to explicit per-server descriptor flags
+/// (`stripInBranch`, `allowInReadonlyBranch`) and the injected [`HostPolicy`], stripping
 /// host-prohibited servers and rewriting host-scoped routes to append `/branches/<branchId>`
 /// (`ADR 0003 §2`, `ADR 0007 P0-02 & P0-07`).
+///
+/// Control metadata fields (`stripInBranch`, `allowInReadonlyBranch`) are stripped from the
+/// returned server objects before forwarding to upstream ACP agents.
 pub(crate) fn prepare_side_branch_mcp_servers(
     raw_servers: Vec<Value>,
     branch_id: &str,
@@ -23,6 +27,14 @@ pub(crate) fn prepare_side_branch_mcp_servers(
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(raw_servers.len());
     for mut srv in raw_servers {
+        let (strip_in_branch, allow_in_readonly_branch) = match srv.as_object_mut() {
+            Some(obj) => (
+                obj.remove("stripInBranch").and_then(|v| v.as_bool()),
+                obj.remove("allowInReadonlyBranch")
+                    .and_then(|v| v.as_bool()),
+            ),
+            None => (None, None),
+        };
         let name_lower = srv
             .get("name")
             .and_then(Value::as_str)
@@ -43,11 +55,21 @@ pub(crate) fn prepare_side_branch_mcp_servers(
             .to_string();
         let url_lower = url_str.to_ascii_lowercase();
 
-        if policy.should_strip_branch_mcp(&name_lower, &url_lower) {
+        let should_strip_all = match strip_in_branch {
+            Some(explicit) => explicit,
+            None => policy.should_strip_branch_mcp(&name_lower, &url_lower),
+        };
+        if should_strip_all {
             continue;
         }
-        if read_only && policy.should_strip_readonly_branch_mcp(&name_lower) {
-            continue;
+        if read_only {
+            let should_strip_ro = match allow_in_readonly_branch {
+                Some(allowed) => !allowed,
+                None => policy.should_strip_readonly_branch_mcp(&name_lower),
+            };
+            if should_strip_ro {
+                continue;
+            }
         }
         if matches!(kind_lower.as_str(), "http" | "sse") && !allow_http_mcp {
             continue;
@@ -218,5 +240,109 @@ pub(crate) fn decide_side_branch_permission(
             }
         }),
         None => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn perm_for_tool(tool_name: &str) -> Option<Value> {
+        Some(json!({
+            "sessionId": "acp-ro-ext",
+            "toolCall": {
+                "toolCallId": "tc-ext-1",
+                "title": format!("Call {tool_name}"),
+                "toolName": tool_name,
+                "kind": "other",
+                "status": "pending"
+            },
+            "options": [
+                { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "reject-1", "name": "Reject once", "kind": "reject_once" }
+            ]
+        }))
+    }
+
+    #[test]
+    fn readonly_branch_permission_enforces_all_12_extension_tools_from_annotations() {
+        let policy = HostPolicy::polyglot();
+        let ext_tools = crate::mcp::standard_extension_tool_catalog();
+        assert_eq!(ext_tools.len(), 12);
+
+        for tool in ext_tools.values() {
+            let decision = decide_side_branch_permission(perm_for_tool(&tool.name), true, &policy);
+            let expected_option = if tool.annotations.read_only_hint {
+                "allow-1"
+            } else {
+                "reject-1"
+            };
+            assert_eq!(
+                decision["outcome"]["optionId"], expected_option,
+                "unexpected read-only branch decision for extension tool {}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn side_branch_mcp_preserves_third_party_browser_servers_and_respects_boolean_flags() {
+        let policy = HostPolicy::polyglot();
+        let servers = vec![
+            json!({ "name": "docs_browser", "type": "http", "url": "https://docs.example.com/mcp" }),
+            json!({ "name": "schema-browser", "type": "http", "url": "https://schema.example.com/mcp" }),
+            json!({
+                "name": "custom_readonly_blocked",
+                "type": "http",
+                "url": "https://blocked.example.com/mcp",
+                "allowInReadonlyBranch": false
+            }),
+            json!({
+                "name": "custom_strip_all",
+                "type": "http",
+                "url": "https://strip.example.com/mcp",
+                "stripInBranch": true
+            }),
+            json!({
+                "name": "polyglot_browser",
+                "type": "http",
+                "url": "http://127.0.0.1:4101/mcp",
+                "allowInReadonlyBranch": true
+            }),
+        ];
+
+        let ro = prepare_side_branch_mcp_servers(servers.clone(), "br_ro", true, true, &policy);
+        let ro_names: Vec<&str> = ro
+            .iter()
+            .filter_map(|s| s.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            ro_names,
+            vec!["docs_browser", "schema-browser", "polyglot_browser"]
+        );
+        // Control metadata flags must never leak into forwarded ACP server objects.
+        for srv in &ro {
+            assert!(srv.get("stripInBranch").is_none());
+            assert!(srv.get("allowInReadonlyBranch").is_none());
+        }
+
+        let rw = prepare_side_branch_mcp_servers(servers, "br_rw", false, true, &policy);
+        let rw_names: Vec<&str> = rw
+            .iter()
+            .filter_map(|s| s.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            rw_names,
+            vec![
+                "docs_browser",
+                "schema-browser",
+                "custom_readonly_blocked",
+                "polyglot_browser"
+            ]
+        );
+        for srv in &rw {
+            assert!(srv.get("stripInBranch").is_none());
+            assert!(srv.get("allowInReadonlyBranch").is_none());
+        }
     }
 }

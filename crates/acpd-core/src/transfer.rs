@@ -12,8 +12,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use crate::hub::{
-    NodeFileTransferAbortRequest, NodeFileTransferChunkRequest, NodeFileTransferCommitRequest,
-    NodeFileTransferInitRequest, NodeFileTransferResultFile,
+    FileTransferDirection, FileTransferTargetScope, NodeFileTransferAbortRequest,
+    NodeFileTransferChunkRequest, NodeFileTransferCommitRequest, NodeFileTransferInitRequest,
+    NodeFileTransferResultFile,
 };
 
 /// Default maximum single-file upload size (50 MiB) for `relay_chunked`.
@@ -129,13 +130,7 @@ impl FileTransferManager {
         &self,
         req: &NodeFileTransferInitRequest,
     ) -> std::result::Result<TransferInitOutcome, TransferError> {
-        let direction = req.direction.as_deref().unwrap_or("upload").trim();
-        if direction != "upload" {
-            return Err(TransferError::new(
-                "unsupported_direction",
-                format!("transfer direction \"{direction}\" is not yet implemented"),
-            ));
-        }
+        let FileTransferDirection::Upload = req.direction.unwrap_or_default();
 
         let transfer_id = validate_transfer_id(&req.transfer_id)?;
         if req.byte_size > self.max_bytes {
@@ -148,12 +143,14 @@ impl FileTransferManager {
             ));
         }
 
-        let target_scope = req.target_scope.as_deref().unwrap_or("staging").trim();
-        if target_scope != "staging" {
-            return Err(TransferError::new(
-                "unsupported_target_scope",
-                format!("targetScope \"{target_scope}\" is not enabled on this node"),
-            ));
+        match req.target_scope.unwrap_or_default() {
+            FileTransferTargetScope::Staging => {}
+            FileTransferTargetScope::Workspace => {
+                return Err(TransferError::new(
+                    "unsupported_target_scope",
+                    "targetScope \"workspace\" is not enabled on this node",
+                ));
+            }
         }
 
         let display_name = req.filename.trim();
@@ -1087,7 +1084,7 @@ mod tests {
             .init(&NodeFileTransferInitRequest {
                 node_id: None,
                 transfer_id: "tx_01".to_string(),
-                direction: Some("upload".to_string()),
+                direction: Some(FileTransferDirection::Upload),
                 session_id: Some("sess/1".to_string()),
                 workspace_path: None,
                 filename: "../../secret:report.pdf".to_string(),
@@ -1117,7 +1114,7 @@ mod tests {
             .init(&NodeFileTransferInitRequest {
                 node_id: None,
                 transfer_id: "tx_01".to_string(),
-                direction: Some("upload".to_string()),
+                direction: Some(FileTransferDirection::Upload),
                 session_id: Some("sess/1".to_string()),
                 workspace_path: None,
                 filename: "../../secret:report.pdf".to_string(),
@@ -1211,8 +1208,8 @@ mod tests {
                 node_id: None,
                 transfer_id: "tx_active".to_string(),
                 session_id: Some("sess-active".to_string()),
-                direction: Some("upload".to_string()),
-                target_scope: Some("staging".to_string()),
+                direction: Some(FileTransferDirection::Upload),
+                target_scope: Some(FileTransferTargetScope::Staging),
                 filename: "in_flight.bin".to_string(),
                 mime_type: None,
                 byte_size: 400,

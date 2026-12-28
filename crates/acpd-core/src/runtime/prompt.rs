@@ -1425,8 +1425,8 @@ impl AcpdEngine {
                 );
                 return;
             };
-            match req.action.as_str() {
-                "update" => {
+            match req.action {
+                crate::hub::PromptQueueControlAction::Update => {
                     if let Some(target_id) = req.item_id.as_deref() {
                         if let Some(item) =
                             sess.queued_prompts.iter_mut().find(|q| q.id == target_id)
@@ -1457,7 +1457,7 @@ impl AcpdEngine {
                         }
                     }
                 }
-                "remove" => {
+                crate::hub::PromptQueueControlAction::Remove => {
                     if let Some(target_id) = req.item_id.as_deref() {
                         sess.queued_prompts.retain(|q| q.id != target_id);
                     }
@@ -1466,19 +1466,19 @@ impl AcpdEngine {
                         sess.queue_pause_reason = None;
                     }
                 }
-                "clear" => {
+                crate::hub::PromptQueueControlAction::Clear => {
                     sess.queued_prompts.clear();
                     sess.is_queue_paused = false;
                     sess.queue_pause_reason = None;
                 }
-                "pause" => {
+                crate::hub::PromptQueueControlAction::Pause => {
                     if !sess.queued_prompts.is_empty() {
                         sess.is_queue_paused = true;
                         sess.queue_pause_reason =
                             req.pause_reason.or_else(|| Some("manual".to_string()));
                     }
                 }
-                "resume" => {
+                crate::hub::PromptQueueControlAction::Resume => {
                     sess.is_queue_paused = false;
                     sess.queue_pause_reason = None;
                     if let Some(front_item) = sess.queued_prompts.front().cloned() {
@@ -1490,14 +1490,6 @@ impl AcpdEngine {
                             resume_fx = Some(fx);
                         }
                     }
-                }
-                other => {
-                    self.emit_error(
-                        corr_id,
-                        "invalid_queue_action",
-                        format!("unknown prompt.queue.control action \"{other}\""),
-                    );
-                    return;
                 }
             }
             sess.state.header.queued_prompt_count = sess.queued_prompts.len() as u32;

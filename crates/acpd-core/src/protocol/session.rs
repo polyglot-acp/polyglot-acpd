@@ -490,20 +490,56 @@ pub struct SessionCompactRequest {
     pub trigger: Option<CompactionTrigger>,
 }
 
+/// Closed action set for `session.goal.control` (`spec/hub-protocol-v1.schema.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalControlAction {
+    /// Client sets or updates the autonomous session goal objective and budget.
+    Set,
+    /// Client pauses the currently active autonomous session goal.
+    Pause,
+    /// Client resumes a previously paused autonomous session goal.
+    Resume,
+    /// Client clears the active autonomous session goal.
+    Clear,
+}
+
+impl GoalControlAction {
+    /// Returns the canonical snake_case ACP/Hub wire token for this goal action.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Clear => "clear",
+        }
+    }
+}
+
 /// `session.goal.control` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionGoalControlRequest {
     /// Client identifies the target session ID for goal control; engine routes the command to it.
     pub session_id: String,
-    /// Client selects the goal control verb (e.g. `set`, `clear`, `pause`); engine forwards it to the provider.
-    pub action: String,
+    /// Client selects the closed goal control verb; engine forwards it to the provider.
+    pub action: GoalControlAction,
     /// Client optionally supplies the autonomous goal objective text; engine forwards it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
     /// Client optionally bounds the autonomous goal token budget; engine forwards it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u64>,
+}
+
+/// `session.evicted` event payload emitted when the idle reaper evicts a cold session from memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvictedEvent {
+    /// Engine identifies the session ID evicted from in-memory state; hosts treat it as read-only.
+    pub session_id: String,
+    /// Engine records the stable machine-readable eviction reason; hosts treat it as read-only.
+    pub reason: String,
 }
 
 /// `session.entry.append` generic read-only host ledger request payload.
@@ -557,15 +593,31 @@ pub struct SessionDiffsResult {
     pub diffs: Vec<SessionDiffRecord>,
 }
 
+/// Closed action set for `prompt.queue.control` (`spec/hub-protocol-v1.schema.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptQueueControlAction {
+    /// Client pauses automatic draining of queued prompts on the target session.
+    Pause,
+    /// Client resumes automatic draining of queued prompts on the target session.
+    Resume,
+    /// Client removes one queued prompt identified by `item_id`.
+    Remove,
+    /// Client clears all queued prompts and resets queue pause state.
+    Clear,
+    /// Client updates text, blocks, or workflow mode on the queued prompt identified by `item_id`.
+    Update,
+}
+
 /// `prompt.queue.control` request payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptQueueControlRequest {
     /// Client identifies the target session ID whose FIFO prompt queue to control; engine mutates that queue.
     pub session_id: String,
-    /// Client selects the queue operation (`pause`, `resume`, `edit`, `remove`, `clear`, `send_now`); engine executes it.
-    pub action: String,
-    /// Client identifies the target queued item ID for `edit`, `remove`, or `send_now`; engine validates it read-only.
+    /// Client selects the closed queue operation (`pause`, `resume`, `remove`, `clear`, `update`); engine executes it.
+    pub action: PromptQueueControlAction,
+    /// Client identifies the target queued item ID for `update` or `remove`; engine validates it read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
     /// Client optionally supplies replacement prompt text when editing a queued item; engine stores it.

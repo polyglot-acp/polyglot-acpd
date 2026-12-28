@@ -205,11 +205,12 @@ impl AcpdEngine {
         let client = AcpClient::new(connected.peer);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let mut events = connected.events;
+        let pump_manifest = manifest.clone();
         let pump_handle = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 match event {
                     PeerEvent::Notification { method, params } => {
-                        if !crate::providers::is_session_update_notification(&method) {
+                        if !pump_manifest.is_session_update_notification(&method) {
                             continue;
                         }
                         let Some(val) = params else { continue };

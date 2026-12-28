@@ -14,7 +14,7 @@ use crate::hub::{
     ProjectUpdateRequest, ProjectsListResult, SessionHeader, SessionStatus,
 };
 use crate::process::resolve_executable;
-use crate::provider::ProviderManifest;
+use crate::provider::{AgentConfigSlot, ConfigSlotsConfig, ProviderManifest};
 use crate::{now_rfc3339, HUB_PROTOCOL_VERSION};
 
 use super::{current_platform, new_msg_id, AcpdEngine};
@@ -125,6 +125,11 @@ impl AcpdEngine {
         commands: Option<Vec<AvailableCommand>>,
         supports_native_steer: Option<bool>,
     ) -> bool {
+        let slots = self
+            .find_manifest(agent_id)
+            .await
+            .map(|m| m.config_slots)
+            .unwrap_or_default();
         let mut agents = self.inner.agents.lock().await;
         let Some(agent) = agents.iter_mut().find(|a| a.id == agent_id) else {
             return false;
@@ -135,7 +140,7 @@ impl AcpdEngine {
             changed = true;
         }
         if let Some(by_model) = model_config_options {
-            let slim = slim_model_config_options(&by_model);
+            let slim = slim_model_config_options(&by_model, &slots);
             if !slim.is_empty() && agent.model_config_options != slim {
                 agent.model_config_options = slim;
                 changed = true;
@@ -332,36 +337,15 @@ pub(super) fn probe_agents(manifests: &[ProviderManifest]) -> Vec<AgentDescripto
         .collect()
 }
 
-pub(super) fn is_model_config_option(opt: &ConfigOption) -> bool {
-    opt.category
-        .as_deref()
-        .is_some_and(|c| c.eq_ignore_ascii_case("model"))
-        || opt.id.eq_ignore_ascii_case("model")
-}
-
-pub(super) fn is_thought_config_option(opt: &ConfigOption) -> bool {
-    let cat = opt.category.as_deref().unwrap_or("");
-    cat.eq_ignore_ascii_case("thought_level")
-        || opt.id.eq_ignore_ascii_case("thought_level")
-        || opt.id.eq_ignore_ascii_case("reasoning_effort")
-        || opt.id.eq_ignore_ascii_case("thinking_level")
-}
-
-pub(super) fn is_mode_config_option(opt: &ConfigOption) -> bool {
-    opt.category
-        .as_deref()
-        .is_some_and(|c| c.eq_ignore_ascii_case("mode"))
-        || opt.id.eq_ignore_ascii_case("mode")
-}
-
 pub(super) fn slim_model_config_options(
     by_model: &BTreeMap<String, Vec<ConfigOption>>,
+    slots: &ConfigSlotsConfig,
 ) -> BTreeMap<String, Vec<ConfigOption>> {
     let mut out = BTreeMap::new();
     for (model_id, opts) in by_model {
         let non_model: Vec<ConfigOption> = opts
             .iter()
-            .filter(|o| !is_model_config_option(o))
+            .filter(|o| !slots.matches_option(o, AgentConfigSlot::Model))
             .cloned()
             .collect();
         if !non_model.is_empty() {
@@ -375,6 +359,7 @@ pub(super) fn project_config_options_for_model(
     base: &[ConfigOption],
     model_overrides: &BTreeMap<String, Vec<ConfigOption>>,
     model_id: Option<&str>,
+    slots: &ConfigSlotsConfig,
 ) -> Vec<ConfigOption> {
     let mut projected = base.to_vec();
     let Some(mid) = model_id else {
@@ -382,7 +367,7 @@ pub(super) fn project_config_options_for_model(
     };
     if let Some(overrides) = model_overrides.get(mid) {
         for ov in overrides {
-            if is_model_config_option(ov) {
+            if slots.matches_option(ov, AgentConfigSlot::Model) {
                 continue;
             }
             if let Some(existing) = projected.iter_mut().find(|o| o.id == ov.id) {
@@ -400,22 +385,23 @@ pub(super) fn apply_preferences_to_config_options(
     model_id: Option<&str>,
     thought_level: Option<&str>,
     mode_id: Option<&str>,
+    slots: &ConfigSlotsConfig,
 ) {
     for opt in options.iter_mut() {
         if let Some(m) = model_id {
-            if is_model_config_option(opt) {
+            if slots.matches_option(opt, AgentConfigSlot::Model) {
                 opt.current_value = m.to_string();
                 continue;
             }
         }
         if let Some(t) = thought_level {
-            if is_thought_config_option(opt) {
+            if slots.matches_option(opt, AgentConfigSlot::ThoughtLevel) {
                 opt.current_value = t.to_string();
                 continue;
             }
         }
         if let Some(mode) = mode_id {
-            if is_mode_config_option(opt) {
+            if slots.matches_option(opt, AgentConfigSlot::Mode) {
                 opt.current_value = mode.to_string();
             }
         }

@@ -296,17 +296,19 @@ impl AcpdEngine {
 
         let had_evictions = !evicted_sids.is_empty();
         for sid in evicted_sids {
-            let mut env = crate::hub::Envelope::new(
+            let payload = crate::hub::SessionEvictedEvent {
+                session_id: sid,
+                reason: "idle_session_eviction".to_string(),
+            };
+            if let Ok(mut env) = crate::hub::Envelope::from_typed(
                 super::new_msg_id(),
                 "session.evicted",
                 now_rfc3339(),
-                serde_json::json!({
-                    "sessionId": sid,
-                    "reason": "idle_session_eviction",
-                }),
-            );
-            env.node_id = Some(self.inner.config.node_id.clone());
-            self.emit(env);
+                &payload,
+            ) {
+                env.node_id = Some(self.inner.config.node_id.clone());
+                self.emit(env);
+            }
         }
         if had_evictions {
             self.emit(self.build_incremental_inventory_envelope().await);

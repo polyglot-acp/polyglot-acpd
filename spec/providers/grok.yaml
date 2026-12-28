@@ -95,8 +95,7 @@ auth:
     - "${GROK_HOME}/auth.json"
     - "${HOME}/.grok/auth.json"
   unauthenticated_stderr_regexes:
-    - "(?i)\\b(login|log in|sign in|unauthorized|unauthenticated|credential)\\b"
-    - "(?i)auth"
+    - "(?i)\\b(unauthorized|unauthenticated|auth[_-]?required|not\\s+authenticated|authentication\\s+(required|failed|error|expired)|re-?authenticate|please\\s+(log\\s*in|sign\\s*in)|login\\s+required|sign\\s+in\\s+required|not\\s+logged\\s+in|not\\s+signed\\s+in|invalid\\s+credentials?|missing\\s+credentials?|expired\\s+token|token\\s+expired|http\\s*401)\\b"
   oauth_stderr:
     url_regex: "(https?://\\S+)"
     allowed_host_suffixes:

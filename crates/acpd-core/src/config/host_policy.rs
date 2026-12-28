@@ -6,6 +6,9 @@
 //! with [`HostPolicy::minimal()`] or supply their own host rules without modifying runtime code.
 
 use crate::hub::BranchReturnPolicy;
+use crate::mcp::{build_core_tool_definitions, standard_extension_tool_catalog};
+
+use super::McpProtocolConfig;
 
 /// Host-injected behavioral policy governing side-branch permissions, MCP sanitization, and
 /// context-wrapping conventions (`ADR 0003 §2`).
@@ -26,8 +29,10 @@ pub struct HostPolicy {
     pub stripped_branch_mcp_server_fragments: Vec<String>,
     /// Lowercase URL path fragments whose MCP servers are stripped unconditionally from all side branches.
     pub stripped_branch_mcp_url_fragments: Vec<String>,
-    /// Lowercase MCP server name fragments stripped from read-only side branches (e.g. browser/GUI automation).
-    pub readonly_stripped_mcp_server_fragments: Vec<String>,
+    /// Lowercase exact MCP server names stripped from read-only side branches (e.g. first-party
+    /// `polyglot_browser` / `polyglot_computer_use`). Third-party servers should use explicit
+    /// `allowInReadonlyBranch` / `stripInBranch` descriptor flags instead of substring matching.
+    pub readonly_stripped_mcp_server_names: Vec<String>,
     /// Lowercase MCP server names whose URLs should be rewritten to append `/branches/<branchId>`.
     pub branch_scoped_mcp_server_names: Vec<String>,
     /// Lowercase URL path fragments identifying host MCP routes that require `/branches/<branchId>` scoping.
@@ -64,46 +69,58 @@ impl Default for HostPolicy {
 
 impl HostPolicy {
     /// First-party Polyglot host policy matching ADR 0007 and `polyglot_app` MCP conventions.
+    ///
+    /// Read-only MCP tool allow/deny lists are derived directly from the canonical core tool
+    /// registry ([`build_core_tool_definitions`]) and standard host extension catalog
+    /// ([`standard_extension_tool_catalog`]) via [`crate::mcp::McpToolAnnotations::read_only_hint`],
+    /// preserving only the explicit protocol exception `polyglot_branch_return` (matching
+    /// `mcp::router::enforce_core_protocol_guards`).
     pub fn polyglot() -> Self {
+        let always_forbidden_branch_tools = vec![
+            "polyglot_branch_fanout".to_string(),
+            "update_plan".to_string(),
+            "polyglot_plan".to_string(),
+        ];
+        // Protocol exception: read-only side branches may invoke `polyglot_branch_return` to
+        // autonomously land their exploration conclusion back onto mainline.
+        const READONLY_ALLOWED_PROTOCOL_EXCEPTIONS: &[&str] = &["polyglot_branch_return"];
+
+        let mut readonly_allowed_mcp_tools = Vec::new();
+        let mut readonly_forbidden_mcp_tools = Vec::new();
+        let canonical_tools = build_core_tool_definitions(&McpProtocolConfig::default())
+            .into_iter()
+            .chain(standard_extension_tool_catalog().into_values());
+        for tool in canonical_tools {
+            let name = tool.name.to_ascii_lowercase();
+            if always_forbidden_branch_tools.iter().any(|t| t == &name) {
+                continue;
+            }
+            if tool.annotations.read_only_hint
+                || READONLY_ALLOWED_PROTOCOL_EXCEPTIONS.contains(&name.as_str())
+            {
+                if !readonly_allowed_mcp_tools.iter().any(|t| t == &name) {
+                    readonly_allowed_mcp_tools.push(name);
+                }
+            } else if !readonly_forbidden_mcp_tools.iter().any(|t| t == &name) {
+                readonly_forbidden_mcp_tools.push(name);
+            }
+        }
+
         Self {
             bypass_permissions_mode_id: "bypass-permissions".to_string(),
-            always_forbidden_branch_tools: vec![
-                "polyglot_branch_fanout".to_string(),
-                "update_plan".to_string(),
-                "polyglot_plan".to_string(),
-            ],
-            readonly_forbidden_mcp_tools: vec![
-                "polyglot_send_to_session".to_string(),
-                "polyglot_create_session".to_string(),
-                "polyglot_update_session".to_string(),
-                "polyglot_delete_session".to_string(),
-                "polyglot_add_project".to_string(),
-                "polyglot_update_project".to_string(),
-                "polyglot_remove_project".to_string(),
-                "polyglot_create_worktree".to_string(),
-            ],
-            readonly_allowed_mcp_tools: vec![
-                "polyglot_branch_return".to_string(),
-                "polyglot_branch_peek".to_string(),
-                "polyglot_list_nodes".to_string(),
-                "polyglot_list_projects".to_string(),
-                "polyglot_list_worktrees".to_string(),
-                "polyglot_list_sessions".to_string(),
-                "polyglot_read_session".to_string(),
-                "polyglot_search_sessions".to_string(),
-                "polyglot_read_session_diffs".to_string(),
-            ],
+            always_forbidden_branch_tools,
+            readonly_forbidden_mcp_tools,
+            readonly_allowed_mcp_tools,
             stripped_branch_mcp_server_fragments: vec![
                 "polyglot_plan".to_string(),
                 "polyglot-plan".to_string(),
             ],
             stripped_branch_mcp_url_fragments: vec!["/plan/".to_string(), "/plan".to_string()],
-            readonly_stripped_mcp_server_fragments: vec![
+            readonly_stripped_mcp_server_names: vec![
                 "polyglot_browser".to_string(),
+                "polyglot-browser".to_string(),
                 "polyglot_computer_use".to_string(),
-                "browser".to_string(),
-                "computer_use".to_string(),
-                "computer-use".to_string(),
+                "polyglot-computer-use".to_string(),
             ],
             branch_scoped_mcp_server_names: vec![
                 "polyglot_app".to_string(),
@@ -133,7 +150,7 @@ impl HostPolicy {
             readonly_allowed_mcp_tools: Vec::new(),
             stripped_branch_mcp_server_fragments: Vec::new(),
             stripped_branch_mcp_url_fragments: Vec::new(),
-            readonly_stripped_mcp_server_fragments: Vec::new(),
+            readonly_stripped_mcp_server_names: Vec::new(),
             branch_scoped_mcp_server_names: Vec::new(),
             branch_scoped_mcp_url_fragments: Vec::new(),
             branch_context_tag: "branch_context".to_string(),
@@ -190,11 +207,12 @@ impl HostPolicy {
                 .any(|frag| url_lower.contains(frag.as_str()) || url_lower.ends_with(frag.as_str()))
     }
 
-    /// Returns true if an MCP server should be stripped from read-only side branches.
+    /// Returns true if an MCP server should be stripped from read-only side branches by exact
+    /// first-party server name (never by substring matching like `contains("browser")`).
     pub fn should_strip_readonly_branch_mcp(&self, name_lower: &str) -> bool {
-        self.readonly_stripped_mcp_server_fragments
+        self.readonly_stripped_mcp_server_names
             .iter()
-            .any(|frag| name_lower == frag || name_lower.contains(frag.as_str()))
+            .any(|exact| name_lower == exact)
     }
 
     /// Returns true if an MCP server URL should be rewritten with `/branches/<branchId>`.
