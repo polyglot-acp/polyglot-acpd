@@ -15,13 +15,14 @@ use uuid::Uuid;
 
 use crate::hub::{
     BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus, ChildCompletedEvent,
-    ChildCompletionStatus, Envelope, SessionBackgroundTaskCancelRequest, SessionStatus,
+    ChildCompletionStatus, Envelope, SessionBackgroundTaskCancelRequest, SessionStatus, SteerPhase,
     TranscriptDeltaOp, TranscriptEntry,
 };
 
 use super::prompt::try_reserve_turn_status;
 use super::{
-    new_msg_id, now_rfc3339, AcpdEngine, ActiveChildParentTarget, ManagedSession, QueuedPrompt,
+    new_msg_id, now_rfc3339, AcpdEngine, ActiveChildParentTarget, CompactionInterrupt,
+    ManagedSession, QueuedPrompt,
 };
 
 /// Deferred parent-side effects captured atomically when reserving a turn on a session,
@@ -31,6 +32,8 @@ pub(super) struct ReservedTurnParentEffects {
     target: Option<ActiveChildParentTarget>,
     superseded_ev: Option<ChildCompletedEvent>,
     now: String,
+    skip_bg_registration: bool,
+    preserve_existing_running_bg: bool,
 }
 
 impl AcpdEngine {
@@ -116,6 +119,8 @@ impl AcpdEngine {
                 target,
                 superseded_ev,
                 now,
+                skip_bg_registration: item.is_compaction_auto_continue,
+                preserve_existing_running_bg: item.is_child_completion_notification,
             },
         ))
     }
@@ -143,6 +148,21 @@ impl AcpdEngine {
         let Some(parent) = map.get_mut(&target.parent_session_id) else {
             return;
         };
+        if effects.skip_bg_registration {
+            // Turn 1 already registered `session_id` on `parent` and mid-turn compaction
+            // never removes it; a silent auto-continue must never resurrect a task the
+            // parent explicitly cancelled or disconnected.
+            return;
+        }
+        if effects.preserve_existing_running_bg
+            && parent
+                .semantic
+                .background_tasks_snapshot()
+                .iter()
+                .any(|t| t.id == session_id)
+        {
+            return;
+        }
         let title = if effects.child_title.trim().is_empty() {
             format!("Child session {session_id}")
         } else {
@@ -292,6 +312,33 @@ impl AcpdEngine {
                 ops.push(sess.background_tasks_replace_op());
             }
             self.emit_ops_immediately(&req.session_id, sess, ops);
+            // Synchronously latch compaction cancellation, clear pending mid-turn compaction,
+            // drop any buffered steer, and pause queued prompts on the child under this SAME
+            // `sessions` lock before dropping the lock to run `cancel_session_turn_inner`,
+            // closing any lock-gap race where compaction finishes and `pop_next_after_compaction`
+            // resurrects queued/steered work or parent `backgroundTasks` before cancel acquires
+            // `sessions`.
+            if is_local_child {
+                if let Some(child) = map.get_mut(&task_id) {
+                    child.pending_compaction = None;
+                    child.mid_turn_auto_compact_streak = 0;
+                    if child.compacting {
+                        child.compaction_interrupted = Some(CompactionInterrupt::UserCancelled);
+                    }
+                    let mut child_ops = Vec::new();
+                    if child.steer_phase != SteerPhase::Idle || !child.steer_buffer.is_empty() {
+                        child.steer_buffer.clear();
+                        child.steer_phase = SteerPhase::Idle;
+                        child_ops.push(child.steer_state_update_op());
+                    }
+                    if !child.queued_prompts.is_empty() && !child.is_queue_paused {
+                        child.is_queue_paused = true;
+                        child.queue_pause_reason = Some("cancelled".to_string());
+                        child_ops.push(child.queue_replace_op());
+                    }
+                    self.emit_ops_immediately(&task_id, child, child_ops);
+                }
+            }
             is_local_child
         };
 
@@ -481,6 +528,7 @@ impl AcpdEngine {
                 delegation_chain: Vec::new(),
                 notify_parent_on_complete: Some(false),
                 is_child_completion_notification: true,
+                is_compaction_auto_continue: false,
                 child_completion_entry_id,
                 config_overrides: BTreeMap::new(),
                 restore_config_after_turn: BTreeMap::new(),
@@ -529,10 +577,13 @@ fn install_turn_parent_target_with_limits(
     let prev_target = sess.active_turn_parent_target.take();
     let mut superseded_ev = None;
     let effective = match (prev_target, new_target) {
-        (Some(prev), None) if item.is_child_completion_notification => {
-            // Grandchild completion notification waking a soft-yielded middle-tier child
-            // orchestrator: keep the unsettled parent target so the synthesized turn settles
-            // once to the original parent.
+        (Some(prev), None)
+            if item.is_child_completion_notification || item.is_compaction_auto_continue =>
+        {
+            // Either a grandchild completion notification waking a soft-yielded middle-tier
+            // child orchestrator, OR an internal mid-turn auto-compaction continuation resuming
+            // an interrupted delegated turn: keep the unsettled parent target intact so the
+            // resumed turn settles exactly once to the original parent.
             Some(prev)
         }
         (Some(prev), Some(next))
@@ -743,6 +794,7 @@ mod tests {
             source_session_id: src_sid.map(str::to_string),
             notify_parent_on_complete: notify,
             is_child_completion_notification: is_notif,
+            is_compaction_auto_continue: false,
             suppress_user_entry: false,
             ..QueuedPrompt::auto_continue_after_compaction()
         }
@@ -887,5 +939,32 @@ mod tests {
         let preserved = preserved.expect("preserved target");
         assert_eq!(preserved.parent_session_id, "parent-a");
         assert!(preserved.notify_parent_on_complete);
+
+        // 4. Internal mid-turn auto-compaction continuation preserves the interrupted turn's
+        //    parent target verbatim without prematurely superseding it, and never fabricates a
+        //    new parent target when none was active.
+        let (compact_preserved, superseded4) = install_turn_parent_target_with_limits(
+            &mut sess,
+            &QueuedPrompt::auto_continue_after_compaction(),
+            now,
+            500,
+            "node-1",
+        );
+        assert!(superseded4.is_none());
+        let compact_preserved = compact_preserved.expect("compaction preserved target");
+        assert_eq!(compact_preserved.parent_session_id, "parent-a");
+        assert_eq!(compact_preserved.parent_node_id.as_deref(), Some("node-1"));
+        assert!(compact_preserved.notify_parent_on_complete);
+
+        let mut sess_no_target = make_session_with_entries(Some("parent-a"), Vec::new());
+        let (no_target_eff, no_target_sup) = install_turn_parent_target_with_limits(
+            &mut sess_no_target,
+            &QueuedPrompt::auto_continue_after_compaction(),
+            now,
+            500,
+            "node-1",
+        );
+        assert!(no_target_eff.is_none());
+        assert!(no_target_sup.is_none());
     }
 }

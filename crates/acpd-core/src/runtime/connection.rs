@@ -1277,6 +1277,40 @@ impl AcpdEngine {
                                         break;
                                     }
                                 }
+                                if sess.compacting
+                                    && sess.active_compaction_gen.is_some()
+                                    && matches!(
+                                        sess.compaction_interrupted,
+                                        Some(
+                                            CompactionInterrupt::UserCancelled
+                                                | CompactionInterrupt::ForceSteer
+                                        )
+                                    )
+                                {
+                                    // Compaction was already explicitly interrupted (`UserCancelled`
+                                    // or `ForceSteer`) and upstream closed the stream on
+                                    // `session/cancel`: detach the dead handle here and yield
+                                    // terminal settlement to `finish_compaction_settlement` (already
+                                    // waking via `fail_all_pending` + `active_compaction_cancel`)
+                                    // so both lock-acquisition orders deterministically settle
+                                    // `Cancelled`, preserve `steer_buffer` on `ForceSteer`, and
+                                    // avoid false `Error` / `Failed` classification.
+                                    let detached = sess.detach_live();
+                                    sess.state.acp_session_id = None;
+                                    let _ = sess.semantic.on_agent_disconnected();
+                                    if sess.semantic.take_background_dirty() {
+                                        let op = sess.background_tasks_replace_op();
+                                        engine.emit_ops_immediately(&session_id, sess, vec![op]);
+                                    }
+                                    drop(map);
+                                    if let Some(mut live) = detached {
+                                        live.client.close().await;
+                                        if let Some(mut child) = live.child.take() {
+                                            child.kill_tree().await;
+                                        }
+                                    }
+                                    break;
+                                }
                                 settled_conn = true;
                                 let _ = sess.detach_live();
                                 sess.state.header.has_pending_permission = false;
@@ -1306,6 +1340,7 @@ impl AcpdEngine {
                                 sess.mid_turn_auto_compact_streak = 0;
                                 sess.compacting = false;
                                 sess.compaction_started = false;
+                                sess.compaction_interrupted = None;
                                 sess.active_compaction_gen = None;
                                 sess.compaction_summary_buf.clear();
                                 sess.compaction_tokens_before = None;
