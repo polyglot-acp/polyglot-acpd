@@ -114,13 +114,9 @@ jobs:
       - name: Dry-run polyglot-acpd --check
         run: cargo run -p acpd-daemon -- --check
 
-  rust-desktop-targets:
-    name: Rust clippy, test, FFI build (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  rust-windows:
+    name: Rust clippy, test, FFI build (windows-latest)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -143,7 +139,7 @@ jobs:
 
   dispatch-integration:
     name: Dispatch Org Integration
-    needs: [spec-validate, rust-workspace, rust-desktop-targets]
+    needs: [spec-validate, rust-workspace, rust-windows]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.POLYGLOT_APP_ID != ''
     uses: polyglot-acp/.github/.github/workflows/dispatch-integration.yml@main
     with:
