@@ -1243,3 +1243,118 @@ fn closed_protocol_enums_roundtrip_and_reject_unknown_values() {
         );
     }
 }
+
+#[test]
+fn node_inventory_agents_roundtrips_omitted_empty_and_populated_against_schema() {
+    use acpd_core::hub::NodeInventory;
+
+    let (schema, _) = load_schema_and_golden();
+
+    // Case 1: JSON without `"agents"` (unchanged incremental inventory).
+    let omitted_json = json!({
+        "nodeId": "node-desktop-1",
+        "projects": [],
+        "sessions": []
+    });
+    let decoded_omitted: NodeInventory =
+        serde_json::from_value(omitted_json).expect("decode NodeInventory without agents");
+    assert_eq!(
+        decoded_omitted.agents, None,
+        "omitted \"agents\" must deserialize to None"
+    );
+    let encoded_omitted = serde_json::to_value(&decoded_omitted).expect("encode omitted");
+    assert!(
+        !encoded_omitted
+            .as_object()
+            .expect("object")
+            .contains_key("agents"),
+        "omitted agents must stay omitted on re-encode: {encoded_omitted}"
+    );
+    let env_omitted = serde_json::to_value(Envelope::new(
+        "inv-omitted-1",
+        "node.inventory",
+        "2026-12-29T00:00:00Z",
+        encoded_omitted,
+    ))
+    .unwrap();
+    validate_against_schema(&schema, &schema, &env_omitted, "node.inventory.omitted")
+        .expect("omitted agents inventory conforms to schema");
+
+    // Case 2: JSON with explicit `"agents": []` (all providers removed).
+    let empty_json = json!({
+        "nodeId": "node-desktop-1",
+        "projects": [],
+        "sessions": [],
+        "agents": []
+    });
+    let decoded_empty: NodeInventory =
+        serde_json::from_value(empty_json).expect("decode NodeInventory with empty agents");
+    assert_eq!(
+        decoded_empty.agents,
+        Some(Vec::new()),
+        "explicit \"agents\": [] must deserialize to Some(vec![])"
+    );
+    let encoded_empty = serde_json::to_value(&decoded_empty).expect("encode empty");
+    assert_eq!(
+        encoded_empty.as_object().expect("object").get("agents"),
+        Some(&json!([])),
+        "explicit empty agents must serialize as \"agents\": []: {encoded_empty}"
+    );
+    let env_empty = serde_json::to_value(Envelope::new(
+        "inv-empty-1",
+        "node.inventory",
+        "2026-12-29T00:00:00Z",
+        encoded_empty,
+    ))
+    .unwrap();
+    validate_against_schema(&schema, &schema, &env_empty, "node.inventory.empty")
+        .expect("explicit empty agents inventory conforms to schema");
+
+    // Case 3: JSON with populated `"agents": [...]`.
+    let populated_json = json!({
+        "nodeId": "node-desktop-1",
+        "projects": [],
+        "sessions": [],
+        "agents": [
+            {
+                "id": "agy",
+                "name": "Antigravity",
+                "providerKind": "antigravity",
+                "isBuiltIn": true,
+                "installed": true,
+                "authStatus": "signed_in",
+                "supportsSubscriptionQuota": false,
+                "supportsNativeSteer": false,
+                "nativeAutoCompactSupportsPercent": false
+            }
+        ]
+    });
+    let decoded_populated: NodeInventory =
+        serde_json::from_value(populated_json).expect("decode NodeInventory with agents");
+    assert_eq!(
+        decoded_populated.agents.as_ref().map(Vec::len),
+        Some(1),
+        "populated \"agents\" must deserialize to Some(vec![...])"
+    );
+    assert_eq!(decoded_populated.agents.as_ref().unwrap()[0].id, "agy");
+    let encoded_populated = serde_json::to_value(&decoded_populated).expect("encode populated");
+    assert_eq!(
+        encoded_populated
+            .as_object()
+            .expect("object")
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "populated agents must round-trip intact: {encoded_populated}"
+    );
+    let env_populated = serde_json::to_value(Envelope::new(
+        "inv-populated-1",
+        "node.inventory",
+        "2026-12-29T00:00:00Z",
+        encoded_populated,
+    ))
+    .unwrap();
+    validate_against_schema(&schema, &schema, &env_populated, "node.inventory.populated")
+        .expect("populated agents inventory conforms to schema");
+}

@@ -83,9 +83,9 @@ impl AcpdEngine {
     async fn build_node_inventory_envelope_with_agents(&self, include_agents: bool) -> Envelope {
         let projects = self.inner.projects.lock().await.clone();
         let agents = if include_agents {
-            self.inner.agents.lock().await.clone()
+            Some(self.inner.agents.lock().await.clone())
         } else {
-            Vec::new()
+            None
         };
         let mut sessions: Vec<SessionHeader> = self
             .inner
