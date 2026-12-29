@@ -439,3 +439,132 @@ fn reducer_apply_update_only_advances_updated_at_for_conversational_content() {
         Some("2026-12-27T10:05:00Z")
     );
 }
+
+#[tokio::test]
+async fn node_inventory_distinguishes_omitted_agents_from_explicit_empty_agents() {
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-inv-agents".to_string(),
+            node_name: "Inventory Agents Node".to_string(),
+            node_kind: NodeKind::AcpdDaemon,
+            providers_dir: None,
+            manifests: vec![fake_manifest("agy")],
+            coalesce_window_ms: 8,
+            ..EngineConfig::default()
+        },
+        Arc::new(MockAcpFactory),
+    )
+    .await
+    .expect("engine");
+
+    let mut rx = engine.subscribe_events();
+
+    // 1. Full inventory includes current agents.
+    let full_initial = engine.build_node_inventory_envelope().await;
+    let full_initial_obj = full_initial
+        .payload
+        .as_object()
+        .expect("full inventory payload object");
+    assert_eq!(
+        full_initial_obj
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "full inventory must include configured agents"
+    );
+
+    // 2. Incremental inventory with `agents_dirty == false` MUST omit the `"agents"` key.
+    engine
+        .handle_envelope(Envelope::new(
+            "req-proj-add-1",
+            "projects.add",
+            now_rfc3339(),
+            json!({
+                "rootPath": "/workspace/demo-a",
+                "name": "Demo A"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |ev| {
+        ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("req-proj-add-1")
+    })
+    .await;
+    let inc_unchanged = next_matching(&mut rx, |ev| ev.message_type == "node.inventory").await;
+    let inc_unchanged_obj = inc_unchanged
+        .payload
+        .as_object()
+        .expect("incremental inventory payload object");
+    assert!(
+        !inc_unchanged_obj.contains_key("agents"),
+        "incremental node.inventory with agents_dirty == false must omit \"agents\", got: {}",
+        inc_unchanged.payload
+    );
+
+    // 3. Removing the LAST provider (`agents_dirty == true`, remaining = 0) MUST emit explicit `"agents": []`.
+    engine
+        .handle_envelope(Envelope::new(
+            "req-provider-remove-last",
+            "providers.remove",
+            now_rfc3339(),
+            json!({
+                "providerId": "agy"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |ev| {
+        ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("req-provider-remove-last")
+    })
+    .await;
+    let inc_removed_last = next_matching(&mut rx, |ev| ev.message_type == "node.inventory").await;
+    let inc_removed_last_obj = inc_removed_last
+        .payload
+        .as_object()
+        .expect("post-remove inventory payload object");
+    assert_eq!(
+        inc_removed_last_obj.get("agents"),
+        Some(&json!([])),
+        "removing the last provider must emit explicit \"agents\": [], got: {}",
+        inc_removed_last.payload
+    );
+
+    // 4. Subsequent incremental inventory (`agents_dirty == false` again) MUST omit `"agents"`.
+    engine
+        .handle_envelope(Envelope::new(
+            "req-proj-add-2",
+            "projects.add",
+            now_rfc3339(),
+            json!({
+                "rootPath": "/workspace/demo-b",
+                "name": "Demo B"
+            }),
+        ))
+        .await;
+    let _ = next_matching(&mut rx, |ev| {
+        ev.message_type == "ack" && ev.correlation_id.as_deref() == Some("req-proj-add-2")
+    })
+    .await;
+    let inc_after_remove = next_matching(&mut rx, |ev| ev.message_type == "node.inventory").await;
+    let inc_after_remove_obj = inc_after_remove
+        .payload
+        .as_object()
+        .expect("subsequent incremental inventory payload object");
+    assert!(
+        !inc_after_remove_obj.contains_key("agents"),
+        "subsequent incremental inventory with agents_dirty == false must omit \"agents\", got: {}",
+        inc_after_remove.payload
+    );
+
+    // 5. Full `build_node_inventory_envelope()` with 0 providers MUST emit explicit `"agents": []`.
+    let full_empty = engine.build_node_inventory_envelope().await;
+    let full_empty_obj = full_empty
+        .payload
+        .as_object()
+        .expect("full empty inventory payload object");
+    assert_eq!(
+        full_empty_obj.get("agents"),
+        Some(&json!([])),
+        "full node.inventory with no providers must include explicit \"agents\": [], got: {}",
+        full_empty.payload
+    );
+}

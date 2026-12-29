@@ -302,9 +302,9 @@ pub struct NodeInventory {
     pub projects: Vec<ProjectRecord>,
     /// Engine emits session headers sorted deterministically by `updated_at` DESC then `id` ASC; Hub and clients treat them as read-only.
     pub sessions: Vec<SessionHeader>,
-    /// Engine includes agent descriptors on full inventory or capability changes; Hub merges non-empty lists read-only.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agents: Vec<AgentDescriptor>,
+    /// Engine includes agent descriptors on full inventory or capability/provider changes (`Some(vec![])` clears all providers; `None` leaves agents unchanged); Hub and clients treat it as read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<AgentDescriptor>>,
 }
 
 /// Kind of interactive approval arbitrated across attached clients.
