@@ -1,0 +1,1089 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://polyglot.dev/schemas/drafts/catalog-detail-protocol.schema.json",
+  "title": "Polyglot Hub Protocol — Catalog/Detail Separation Draft (ADR 0007)",
+  "description": "Draft 2020-12 JSON Schema for ADR 0007 catalog/detail wire separation, unified 256 KiB envelope-inclusive pagination, on-demand entry detail pull & live streaming, and HTTP entry-asset streaming. Folded into spec/hub-protocol-v1.schema.json during Phase 2 implementation.",
+  "type": "object",
+  "required": ["version", "id", "type", "timestamp", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Wire protocol version (subject to Open Decision #5 in ADR 0007 on keeping 1 vs bumping to 2)."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "type": {
+      "$ref": "#/$defs/CatalogDetailMessageType"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "nodeId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "correlationId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "session.snapshot" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/CatalogSessionSnapshot" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.delta" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/CatalogSessionDelta" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entries.page" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntriesPageRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entries.page.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntriesPageResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entry.detail.get" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailGetRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entry.detail.result" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailResult" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entry.detail.subscribe" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailSubscribeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entry.detail.unsubscribe" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailUnsubscribeRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "session.entry.detail.delta" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailDeltaEvent" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "node.file.stream.pull" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/NodeFileStreamPullRequest" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "error" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/CatalogErrorPayload" } } }
+    }
+  ],
+  "$defs": {
+    "CatalogDetailMessageType": {
+      "type": "string",
+      "enum": [
+        "session.snapshot",
+        "session.delta",
+        "session.entries.page",
+        "session.entries.page.result",
+        "session.entry.detail.get",
+        "session.entry.detail.result",
+        "session.entry.detail.subscribe",
+        "session.entry.detail.unsubscribe",
+        "session.entry.detail.delta",
+        "node.file.stream.pull",
+        "error"
+      ]
+    },
+    "CatalogErrorCode": {
+      "type": "string",
+      "enum": [
+        "invalid_payload",
+        "entry_not_found",
+        "detail_not_available",
+        "invalid_cursor",
+        "detail_revision_changed",
+        "asset_not_found",
+        "asset_too_large",
+        "detail_subscription_limit",
+        "payload_too_large",
+        "session_not_found",
+        "node_offline",
+        "forbidden",
+        "unsupported_type",
+        "internal_error"
+      ]
+    },
+    "CatalogErrorPayload": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/CatalogErrorCode" },
+        "message": { "type": "string", "minLength": 1 },
+        "retryable": { "type": "boolean" },
+        "details": { "type": "object", "additionalProperties": true }
+      }
+    },
+    "ToolCallStatus": {
+      "type": "string",
+      "enum": ["pending", "in_progress", "completed", "failed"]
+    },
+    "ToolCallKind": {
+      "type": "string",
+      "enum": [
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other"
+      ]
+    },
+    "DetailKind": {
+      "type": "string",
+      "enum": [
+        "tool_input",
+        "tool_output",
+        "diff",
+        "terminal",
+        "thought",
+        "shell_stdout",
+        "shell_stderr",
+        "image"
+      ]
+    },
+    "DetailPartSummary": {
+      "description": "Strongly-typed descriptor of an on-demand detail category available for a catalog entry.",
+      "type": "object",
+      "required": ["kind", "byteSize", "count"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "$ref": "#/$defs/DetailKind" },
+        "byteSize": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total UTF-8 byte size for text/JSON/diff parts, or total decoded raw binary bytes for image parts."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Number of discrete parts of this kind (e.g., number of diffs or images)."
+        }
+      }
+    },
+    "ToolFileChangeSummary": {
+      "description": "Catalog-level file mutation summary for a tool call without diff text.",
+      "type": "object",
+      "required": ["path", "addedLines", "removedLines", "isDeleted"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "addedLines": { "type": "integer", "minimum": 0 },
+        "removedLines": { "type": "integer", "minimum": 0 },
+        "isDeleted": { "type": "boolean" }
+      }
+    },
+    "SessionPortalAction": {
+      "type": "string",
+      "enum": [
+        "create_session",
+        "send_to_session",
+        "read_session",
+        "read_session_diffs",
+        "branch_fanout",
+        "branch_peek",
+        "branch_return"
+      ]
+    },
+    "SessionPortalOutcome": {
+      "type": "string",
+      "enum": ["pending", "ok", "dispatched", "queued", "denied", "failed"]
+    },
+    "SessionPortalBranchRef": {
+      "type": "object",
+      "required": ["branchId"],
+      "additionalProperties": false,
+      "properties": {
+        "branchId": { "type": "string", "minLength": 1 },
+        "agentProfileId": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] }
+      }
+    },
+    "SessionPortalMeta": {
+      "description": "Strongly-typed navigation metadata projected by the owning Node from first-party acpd-core::mcp contracts so collapsed session portals render with zero detail fetches.",
+      "type": "object",
+      "required": ["action", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "action": { "$ref": "#/$defs/SessionPortalAction" },
+        "outcome": { "$ref": "#/$defs/SessionPortalOutcome" },
+        "targetSessionId": { "type": ["string", "null"] },
+        "targetNodeId": { "type": ["string", "null"] },
+        "targetNodeName": { "type": ["string", "null"] },
+        "targetTitle": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "branches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SessionPortalBranchRef" }
+        },
+        "diffCount": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "TextByteSlice": {
+      "description": "UTF-8 scalar-boundary byte range descriptor enabling lossless multi-page delivery of arbitrarily long text fields within the 256 KiB frame ceiling.",
+      "type": "object",
+      "required": ["offsetBytes", "lengthBytes", "totalBytes", "isComplete"],
+      "additionalProperties": false,
+      "properties": {
+        "offsetBytes": { "type": "integer", "minimum": 0 },
+        "lengthBytes": { "type": "integer", "minimum": 0 },
+        "totalBytes": { "type": "integer", "minimum": 0 },
+        "isComplete": { "type": "boolean" }
+      }
+    },
+    "DiffTextSlice": {
+      "description": "UTF-8 scalar-boundary byte range descriptor for paginating large diff oldText/newText payloads.",
+      "type": "object",
+      "required": ["section", "offsetBytes", "lengthBytes", "totalOldBytes", "totalNewBytes", "isComplete"],
+      "additionalProperties": false,
+      "properties": {
+        "section": { "type": "string", "enum": ["old", "new"] },
+        "offsetBytes": { "type": "integer", "minimum": 0 },
+        "lengthBytes": { "type": "integer", "minimum": 0 },
+        "totalOldBytes": { "type": "integer", "minimum": 0 },
+        "totalNewBytes": { "type": "integer", "minimum": 0 },
+        "isComplete": { "type": "boolean" }
+      }
+    },
+    "CatalogPageCursor": {
+      "description": "Composite reverse-pagination cursor for session.snapshot and session.entries.page.",
+      "type": "object",
+      "required": ["entrySeq", "textEndByte"],
+      "additionalProperties": false,
+      "properties": {
+        "entrySeq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Next entry index boundary: exclusive upper bound when textEndByte is null, or target entry index when continuing a sliced text entry."
+        },
+        "textEndByte": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Exclusive UTF-8 byte end offset inside entrySeq when a single prose entry spans multiple 256 KiB pages."
+        }
+      }
+    },
+    "DetailPageCursor": {
+      "description": "Composite forward-pagination cursor for session.entry.detail.get.",
+      "type": "object",
+      "required": ["partIndex", "byteOffset"],
+      "additionalProperties": false,
+      "properties": {
+        "partIndex": { "type": "integer", "minimum": 0 },
+        "byteOffset": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "EntryAssetSource": {
+      "description": "Identifies a binary asset (such as a tool-generated image) stored inside a transcript entry on the owning Node, streamed via the HTTP byte channel without DB migration or WS base64.",
+      "type": "object",
+      "required": ["kind", "sessionId", "entryId", "traceEntryId", "assetId"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "entry_asset" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "traceEntryId": { "type": ["string", "null"] },
+        "assetId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "PathAssetSource": {
+      "type": "object",
+      "required": ["kind", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "path" },
+        "path": { "type": "string", "minLength": 1 },
+        "workspacePath": { "type": ["string", "null"] }
+      }
+    },
+    "ImageAssetRef": {
+      "description": "Metadata pointer to an image returned inside session.entry.detail.result or detail.delta. Raw bytes MUST be fetched over HTTP GET /v1/nodes/{nodeId}/files/raw.",
+      "type": "object",
+      "required": ["kind", "partIndex", "assetId", "mimeType", "byteSize", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "image" },
+        "partIndex": { "type": "integer", "minimum": 0 },
+        "assetId": { "type": "string", "minLength": 1 },
+        "mimeType": { "type": "string", "minLength": 1 },
+        "byteSize": { "type": "integer", "minimum": 0 },
+        "width": { "type": ["integer", "null"], "minimum": 1 },
+        "height": { "type": ["integer", "null"], "minimum": 1 },
+        "sha256": { "type": ["string", "null"], "minLength": 64, "maxLength": 64 },
+        "source": { "$ref": "#/$defs/EntryAssetSource" }
+      }
+    },
+    "CatalogEntry": {
+      "description": "Catalog-only transcript entry transmitted in session.snapshot, session.entries.page.result, and session.delta. Strictly excludes tool rawInput/rawOutput/content/diffs, thought text, and local_shell stdout/stderr.",
+      "oneOf": [
+        { "$ref": "#/$defs/UserPromptCatalogEntry" },
+        { "$ref": "#/$defs/AssistantMessageCatalogEntry" },
+        { "$ref": "#/$defs/ToolCallCatalogEntry" },
+        { "$ref": "#/$defs/ThoughtCatalogEntry" },
+        { "$ref": "#/$defs/LocalShellCatalogEntry" },
+        { "$ref": "#/$defs/ProviderHandoffCatalogEntry" },
+        { "$ref": "#/$defs/CompactionCatalogEntry" },
+        { "$ref": "#/$defs/ChildCompletionCatalogEntry" }
+      ]
+    },
+    "UserPromptCatalogEntry": {
+      "type": "object",
+      "required": ["type", "id", "seq", "timestamp", "text", "textSlice"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "user_prompt" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "text": { "type": "string" },
+        "textSlice": { "$ref": "#/$defs/TextByteSlice" },
+        "attachments": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "PromptAttachmentSummary[] (references hub-protocol-v1.schema.json; MUST NOT contain bytesBase64)."
+        },
+        "invokedSkillLabel": { "type": ["string", "null"] },
+        "compatNotice": { "type": ["string", "null"] },
+        "isSteered": { "type": "boolean", "default": false },
+        "sourceSessionId": { "type": ["string", "null"] },
+        "sourceSessionTitle": { "type": ["string", "null"] },
+        "delegationDepth": { "type": ["integer", "null"], "minimum": 1 },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "AssistantMessageCatalogEntry": {
+      "type": "object",
+      "required": ["type", "id", "seq", "timestamp", "text", "textSlice", "isStreaming"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "assistant_message" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "text": { "type": "string" },
+        "textSlice": { "$ref": "#/$defs/TextByteSlice" },
+        "isStreaming": { "type": "boolean" },
+        "messageId": { "type": ["string", "null"] },
+        "agentId": { "type": ["string", "null"] },
+        "modelId": { "type": ["string", "null"] },
+        "modelLabel": { "type": ["string", "null"] },
+        "turnUsage": { "type": ["object", "null"] },
+        "turnDurationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 },
+        "summaryOfBranchId": { "type": ["string", "null"] },
+        "landedBy": { "type": ["string", "null"], "enum": ["user", "agent", "auto", null] },
+        "mergeGroupId": { "type": ["string", "null"] },
+        "landedTrace": {
+          "type": "array",
+          "description": "Catalog-only frozen trace from a landed side branch. Detail for any item is fetched on demand via (entryId, traceEntryId).",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/ThoughtCatalogEntry" },
+              { "$ref": "#/$defs/ToolCallCatalogEntry" }
+            ]
+          }
+        }
+      }
+    },
+    "ToolCallCatalogEntry": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "seq",
+        "timestamp",
+        "toolCallId",
+        "title",
+        "kind",
+        "status",
+        "durationMs",
+        "changedFiles",
+        "details",
+        "detailRevision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "tool_call" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "toolCallId": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "kind": { "$ref": "#/$defs/ToolCallKind" },
+        "status": { "$ref": "#/$defs/ToolCallStatus" },
+        "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "changedFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolFileChangeSummary" }
+        },
+        "details": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DetailPartSummary" }
+        },
+        "detailRevision": { "type": "integer", "minimum": 0 },
+        "agentId": { "type": ["string", "null"] },
+        "toolName": { "type": ["string", "null"] },
+        "portal": {
+          "oneOf": [{ "$ref": "#/$defs/SessionPortalMeta" }, { "type": "null" }]
+        },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "ThoughtCatalogEntry": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "seq",
+        "timestamp",
+        "startedAt",
+        "completedAt",
+        "durationMs",
+        "details",
+        "detailRevision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "thought" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": ["string", "null"], "format": "date-time" },
+        "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "details": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DetailPartSummary" }
+        },
+        "detailRevision": { "type": "integer", "minimum": 0 },
+        "agentId": { "type": ["string", "null"] },
+        "modelId": { "type": ["string", "null"] },
+        "modelLabel": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "LocalShellCatalogEntry": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "seq",
+        "timestamp",
+        "command",
+        "workingDirectory",
+        "exitCode",
+        "isRunning",
+        "durationMs",
+        "sharedWithAgent",
+        "contextDelivered",
+        "details",
+        "detailRevision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "local_shell" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "command": { "type": "string" },
+        "workingDirectory": { "type": "string" },
+        "exitCode": { "type": ["integer", "null"] },
+        "isRunning": { "type": "boolean" },
+        "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+        "sharedWithAgent": { "type": "boolean" },
+        "contextDelivered": { "type": "boolean" },
+        "details": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DetailPartSummary" }
+        },
+        "detailRevision": { "type": "integer", "minimum": 0 },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "ProviderHandoffCatalogEntry": {
+      "type": "object",
+      "required": ["type", "id", "seq", "timestamp", "fromAgentId", "toAgentId", "toAgentName"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "provider_handoff" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "fromAgentId": { "type": "string" },
+        "toAgentId": { "type": "string" },
+        "toAgentName": { "type": "string" },
+        "toModelLabel": { "type": ["string", "null"] },
+        "summaryNote": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "CompactionCatalogEntry": {
+      "type": "object",
+      "required": ["type", "id", "seq", "timestamp", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "compaction" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["in_progress", "completed", "failed", "cancelled"] },
+        "trigger": { "type": "string", "enum": ["manual", "auto", "idle", "unknown"] },
+        "summary": { "type": ["string", "null"] },
+        "summarySlice": {
+          "oneOf": [{ "$ref": "#/$defs/TextByteSlice" }, { "type": "null" }]
+        },
+        "tokensBefore": { "type": ["integer", "null"], "minimum": 0 },
+        "tokensAfter": { "type": ["integer", "null"], "minimum": 0 },
+        "error": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "ChildCompletionCatalogEntry": {
+      "type": "object",
+      "required": ["type", "id", "seq", "timestamp", "childSessionId", "sourceNodeId", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "child_completion" },
+        "id": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 0 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "childSessionId": { "type": "string", "minLength": 1 },
+        "childTitle": { "type": ["string", "null"] },
+        "sourceNodeId": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["completed", "failed", "cancelled"] },
+        "summary": { "type": ["string", "null"] },
+        "summarySlice": {
+          "oneOf": [{ "$ref": "#/$defs/TextByteSlice" }, { "type": "null" }]
+        },
+        "error": { "type": ["string", "null"] },
+        "branchId": { "type": ["string", "null"] },
+        "detached": { "type": "boolean", "default": false },
+        "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "CatalogSessionSnapshot": {
+      "description": "Catalog-only session snapshot. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB). Strictly excludes consolidatedDiffs and inline attachment base64.",
+      "type": "object",
+      "required": [
+        "header",
+        "seq",
+        "entries",
+        "totalEntryCount",
+        "hasMoreBefore",
+        "nextBeforeCursor"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "header": { "type": "object" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "acpSessionId": { "type": ["string", "null"] },
+        "providerSessions": { "type": "object" },
+        "mainlineEpoch": { "type": "integer", "minimum": 0, "default": 0 },
+        "sideBranches": { "type": "array", "items": { "type": "object" } },
+        "branchHandles": { "type": "array", "items": { "type": "object" } },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CatalogEntry" }
+        },
+        "totalEntryCount": { "type": "integer", "minimum": 0 },
+        "hasMoreBefore": { "type": "boolean" },
+        "nextBeforeCursor": {
+          "oneOf": [{ "$ref": "#/$defs/CatalogPageCursor" }, { "type": "null" }]
+        },
+        "bypassPermissions": { "type": "boolean", "default": false },
+        "configOptions": { "type": "array", "items": { "type": "object" } },
+        "availableCommands": { "type": "array", "items": { "type": "object" } },
+        "plan": { "type": "array", "items": { "type": "object" } },
+        "activeGoal": { "type": ["object", "null"] },
+        "usage": { "type": "object" },
+        "pendingApprovals": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "Full pending ApprovalRequestedEvent payloads (Rule 6 exception; see ADR 0007 Open Decision #3 for >256 KiB handling)."
+        },
+        "lastStopReason": { "type": ["string", "null"] },
+        "error": { "type": ["object", "null"] },
+        "recoveryNotice": { "type": ["string", "null"] },
+        "deletedFilePaths": { "type": "array", "items": { "type": "string" } },
+        "queuedPrompts": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "Queued prompts using PromptAttachmentSummary only (no bytesBase64)."
+        },
+        "isQueuePaused": { "type": "boolean", "default": false },
+        "queuePauseReason": { "type": "string" },
+        "steerPhase": { "type": "string" },
+        "steerBuffer": { "type": "array", "items": { "type": "object" } },
+        "backgroundTasks": { "type": "array", "items": { "type": "object" } },
+        "touchedFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolFileChangeSummary" }
+        }
+      }
+    },
+    "SessionEntriesPageRequest": {
+      "type": "object",
+      "required": ["nodeId", "sessionId", "beforeCursor"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "beforeCursor": {
+          "oneOf": [{ "$ref": "#/$defs/CatalogPageCursor" }, { "type": "null" }]
+        },
+        "maxEntries": { "type": "integer", "minimum": 1, "maximum": 200, "default": 80 }
+      }
+    },
+    "SessionEntriesPageResult": {
+      "description": "Reverse-paginated catalog entry page. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
+      "type": "object",
+      "required": ["sessionId", "entries", "totalEntryCount", "hasMoreBefore", "nextBeforeCursor"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CatalogEntry" }
+        },
+        "totalEntryCount": { "type": "integer", "minimum": 0 },
+        "hasMoreBefore": { "type": "boolean" },
+        "nextBeforeCursor": {
+          "oneOf": [{ "$ref": "#/$defs/CatalogPageCursor" }, { "type": "null" }]
+        }
+      }
+    },
+    "CatalogSessionDelta": {
+      "description": "16 ms coalesced catalog-only incremental update batch. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
+      "type": "object",
+      "required": ["sessionId", "seq", "ops"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "seq": { "type": "integer", "minimum": 1 },
+        "coalesceWindowMs": { "type": "integer", "minimum": 0, "default": 16 },
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/CatalogDeltaOp" }
+        }
+      }
+    },
+    "CatalogDeltaOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["op", "entry"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "entry_append" },
+            "entry": { "$ref": "#/$defs/CatalogEntry" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "entry"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "entry_update" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "entry": { "$ref": "#/$defs/CatalogEntry" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "field", "delta"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "text_append" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "field": {
+              "const": "text",
+              "description": "Restricted to user_prompt and assistant_message prose only. Thought text and local_shell stdout/stderr NEVER travel on session.delta."
+            },
+            "delta": { "type": "string" },
+            "isStreaming": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "entry_finalize" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "completedAt": { "type": ["string", "null"], "format": "date-time" },
+            "isStreaming": { "type": "boolean", "default": false },
+            "exitCode": { "type": ["integer", "null"] },
+            "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+            "turnUsage": { "type": ["object", "null"] },
+            "turnDurationMs": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "toolCallId", "detailRevision"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "tool_call_patch" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "toolCallId": { "type": "string", "minLength": 1 },
+            "title": { "type": "string" },
+            "kind": { "$ref": "#/$defs/ToolCallKind" },
+            "status": { "$ref": "#/$defs/ToolCallStatus" },
+            "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+            "changedFiles": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ToolFileChangeSummary" }
+            },
+            "details": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/DetailPartSummary" }
+            },
+            "detailRevision": { "type": "integer", "minimum": 0 },
+            "toolName": { "type": ["string", "null"] },
+            "portal": {
+              "oneOf": [{ "$ref": "#/$defs/SessionPortalMeta" }, { "type": "null" }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "details", "detailRevision"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "thought_patch" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "completedAt": { "type": ["string", "null"], "format": "date-time" },
+            "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+            "details": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/DetailPartSummary" }
+            },
+            "detailRevision": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "entryId", "details", "detailRevision"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "local_shell_patch" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "exitCode": { "type": ["integer", "null"] },
+            "isRunning": { "type": "boolean" },
+            "durationMs": { "type": ["integer", "null"], "minimum": 0 },
+            "details": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/DetailPartSummary" }
+            },
+            "detailRevision": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op"],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "plan_replace",
+                "goal_update",
+                "usage_update",
+                "config_options_replace",
+                "commands_replace",
+                "status_update",
+                "queue_replace",
+                "session_meta_update",
+                "steer_state_update",
+                "background_tasks_replace",
+                "mainline_reset",
+                "mainline_undo_reset",
+                "side_branches_replace",
+                "branch_handles_replace"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "SessionEntryDetailGetRequest": {
+      "type": "object",
+      "required": ["nodeId", "sessionId", "entryId", "traceEntryId", "cursor"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "traceEntryId": {
+          "type": ["string", "null"],
+          "description": "Set when fetching detail of a ThoughtCatalogEntry or ToolCallCatalogEntry nested inside AssistantMessageCatalogEntry.landedTrace."
+        },
+        "kinds": {
+          "type": ["array", "null"],
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/DetailKind" }
+        },
+        "cursor": {
+          "oneOf": [{ "$ref": "#/$defs/DetailPageCursor" }, { "type": "null" }]
+        },
+        "ifNoneMatchRevision": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "DetailPageItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "partIndex", "encoding", "data", "slice"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["tool_input", "tool_output"] },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "encoding": { "type": "string", "enum": ["json", "text"] },
+            "data": { "type": "string" },
+            "slice": { "$ref": "#/$defs/TextByteSlice" }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "partIndex",
+            "path",
+            "isDeleted",
+            "addedLines",
+            "removedLines",
+            "oldText",
+            "newText",
+            "slice"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "diff" },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "path": { "type": "string", "minLength": 1 },
+            "isDeleted": { "type": "boolean" },
+            "addedLines": { "type": "integer", "minimum": 0 },
+            "removedLines": { "type": "integer", "minimum": 0 },
+            "oldText": { "type": ["string", "null"] },
+            "newText": { "type": "string" },
+            "slice": { "$ref": "#/$defs/DiffTextSlice" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "partIndex", "terminalId", "command", "exitCode", "output", "slice"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "terminal" },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "terminalId": { "type": "string", "minLength": 1 },
+            "command": { "type": ["string", "null"] },
+            "exitCode": { "type": ["integer", "null"] },
+            "output": { "type": "string" },
+            "slice": { "$ref": "#/$defs/TextByteSlice" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "partIndex", "text", "slice"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "thought" },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "text": { "type": "string" },
+            "slice": { "$ref": "#/$defs/TextByteSlice" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "partIndex", "data", "slice"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["shell_stdout", "shell_stderr"] },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "data": { "type": "string" },
+            "slice": { "$ref": "#/$defs/TextByteSlice" }
+          }
+        },
+        { "$ref": "#/$defs/ImageAssetRef" }
+      ]
+    },
+    "SessionEntryDetailResult": {
+      "description": "Paginated detail response for a single catalog entry. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
+      "type": "object",
+      "required": [
+        "sessionId",
+        "entryId",
+        "traceEntryId",
+        "detailRevision",
+        "notModified",
+        "items",
+        "hasMore",
+        "nextCursor"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "traceEntryId": { "type": ["string", "null"] },
+        "detailRevision": { "type": "integer", "minimum": 0 },
+        "notModified": { "type": "boolean" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DetailPageItem" }
+        },
+        "hasMore": { "type": "boolean" },
+        "nextCursor": {
+          "oneOf": [{ "$ref": "#/$defs/DetailPageCursor" }, { "type": "null" }]
+        }
+      }
+    },
+    "SessionEntryDetailSubscribeRequest": {
+      "description": "Explicit user-initiated subscription to live detail updates for a single currently-running entry. MUST NOT be sent automatically on reconnect or scroll.",
+      "type": "object",
+      "required": ["nodeId", "sessionId", "entryId", "traceEntryId", "afterRevision"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "traceEntryId": { "type": ["string", "null"] },
+        "afterRevision": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionEntryDetailUnsubscribeRequest": {
+      "type": "object",
+      "required": ["nodeId", "sessionId", "entryId", "traceEntryId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "traceEntryId": { "type": ["string", "null"] }
+      }
+    },
+    "DetailDeltaOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["op", "partIndex", "kind", "offsetBytes", "data"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "append" },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "kind": {
+              "type": "string",
+              "enum": ["terminal", "thought", "shell_stdout", "shell_stderr", "tool_output"]
+            },
+            "offsetBytes": { "type": "integer", "minimum": 0 },
+            "data": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "item"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "part_replaced" },
+            "item": { "$ref": "#/$defs/DetailPageItem" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "partIndex", "kind", "byteSize"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "part_invalidated" },
+            "partIndex": { "type": "integer", "minimum": 0 },
+            "kind": { "$ref": "#/$defs/DetailKind" },
+            "byteSize": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "asset"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "asset_added" },
+            "asset": { "$ref": "#/$defs/ImageAssetRef" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "finalStatus", "detailRevision"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "entry_settled" },
+            "finalStatus": { "type": "string", "enum": ["completed", "failed"] },
+            "detailRevision": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "SessionEntryDetailDeltaEvent": {
+      "description": "16 ms coalesced live detail update routed strictly to peers subscribed to (nodeId, sessionId, entryId, traceEntryId). Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
+      "type": "object",
+      "required": ["sessionId", "entryId", "traceEntryId", "detailRevision", "ops"],
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "entryId": { "type": "string", "minLength": 1 },
+        "traceEntryId": { "type": ["string", "null"] },
+        "detailRevision": { "type": "integer", "minimum": 0 },
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/DetailDeltaOp" }
+        }
+      }
+    },
+    "NodeFileStreamPullRequest": {
+      "description": "Hub-to-Node reverse pull command initiating a raw HTTP binary upload to PUT /v1/nodes/{nodeId}/file-streams/{streamId}. Extended to support entry-bound binary assets alongside workspace disk paths.",
+      "type": "object",
+      "required": ["streamId", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "streamId": { "type": "string", "minLength": 1 },
+        "source": {
+          "oneOf": [
+            { "$ref": "#/$defs/PathAssetSource" },
+            { "$ref": "#/$defs/EntryAssetSource" }
+          ]
+        },
+        "maxWidth": { "type": ["integer", "null"], "minimum": 1 },
+        "ifNoneMatch": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
