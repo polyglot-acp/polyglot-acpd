@@ -2,11 +2,13 @@
 //! exposing [`AcpdEngine`] over Polyglot Node/Hub Protocol v1.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acpd_core::engine::AcpdEngine;
 use acpd_core::hub::Envelope;
+use acpd_core::now_rfc3339;
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -15,9 +17,37 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
+
+/// Default outbound wire frame byte ceiling (12 MiB UTF-8), strictly below the
+/// Hub's 16 MiB `defaultMaxMessageSize` (`polyglot-server/internal/hub/conn.go:24`).
+pub const DEFAULT_MAX_OUTBOUND_FRAME_BYTES: usize = 12 * 1024 * 1024;
+const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+
+#[derive(Debug, Default)]
+struct WsBridgeProgress {
+    business_response_sent: AtomicBool,
+    confirmed_business_progress: AtomicBool,
+    close_code: AtomicU16,
+    oversize_error: AtomicBool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WsBridgeOutcome {
+    close_code: Option<u16>,
+    oversize_error: bool,
+    confirmed_business_progress: bool,
+}
+
+fn is_business_outbound_envelope(message_type: &str) -> bool {
+    !matches!(
+        message_type,
+        "node.register" | "node.inventory" | "node.heartbeat" | "error"
+    )
+}
 
 /// Runs the Hub Protocol v1 session bridge for one connected peer over arbitrary framed channels.
 pub async fn serve_hub_peer(
@@ -43,11 +73,32 @@ pub async fn serve_hub_peer(
 /// AgentCore Runtime where each session binds dynamically via request headers).
 pub async fn serve_hub_peer_with_node_id(
     engine: AcpdEngine,
+    inbound_rx: mpsc::Receiver<Envelope>,
+    outbound_tx: mpsc::Sender<String>,
+    heartbeat_interval: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+    node_id_override: Option<String>,
+) {
+    serve_hub_peer_internal(
+        engine,
+        inbound_rx,
+        outbound_tx,
+        heartbeat_interval,
+        shutdown_rx,
+        node_id_override,
+        None,
+    )
+    .await;
+}
+
+async fn serve_hub_peer_internal(
+    engine: AcpdEngine,
     mut inbound_rx: mpsc::Receiver<Envelope>,
     outbound_tx: mpsc::Sender<String>,
     heartbeat_interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
     node_id_override: Option<String>,
+    progress: Option<Arc<WsBridgeProgress>>,
 ) {
     let mut engine_events = engine.subscribe_events();
     let override_ref = node_id_override.as_deref();
@@ -94,8 +145,19 @@ pub async fn serve_hub_peer_with_node_id(
                 match event {
                     Ok(env) => {
                         let out_env = apply_node_id_override(&env, override_ref);
-                        if send_envelope(&outbound_tx, &out_env).await.is_err() {
-                            break;
+                        let is_business = is_business_outbound_envelope(&out_env.message_type);
+                        match send_envelope_bounded(&outbound_tx, &out_env, DEFAULT_MAX_OUTBOUND_FRAME_BYTES).await {
+                            Ok(true) => {
+                                if is_business {
+                                    if let Some(ref tracker) = progress {
+                                        tracker.business_response_sent.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                // Blocked oversized frame safely; do not treat as business progress.
+                            }
+                            Err(()) => break,
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -225,8 +287,75 @@ fn rewrite_child_completion_source_node_id(
 }
 
 async fn send_envelope(tx: &mpsc::Sender<String>, env: &Envelope) -> Result<(), ()> {
+    send_envelope_bounded(tx, env, DEFAULT_MAX_OUTBOUND_FRAME_BYTES)
+        .await
+        .map(|_| ())
+}
+
+/// Serializes and sends an outbound envelope only if its UTF-8 byte length is
+/// within `max_frame_bytes`. Returns `Ok(true)` if the original envelope was
+/// sent, `Ok(false)` if it was blocked as oversized (with a compact `error`
+/// envelope emitted for correlated or snapshot responses), or `Err(())` if the
+/// channel closed.
+async fn send_envelope_bounded(
+    tx: &mpsc::Sender<String>,
+    env: &Envelope,
+    max_frame_bytes: usize,
+) -> Result<bool, ()> {
     let encoded = serde_json::to_string(env).map_err(|_| ())?;
-    tx.send(encoded).await.map_err(|_| ())
+    if encoded.len() > max_frame_bytes {
+        let session_id = env
+            .payload
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                env.payload
+                    .get("header")
+                    .and_then(|h| h.get("id"))
+                    .and_then(|v| v.as_str())
+            });
+        warn!(
+            message_type = %env.message_type,
+            session_id = ?session_id,
+            bytes = encoded.len(),
+            max_bytes = max_frame_bytes,
+            "Blocked oversized outbound Hub envelope"
+        );
+        if env.correlation_id.is_some()
+            || matches!(
+                env.message_type.as_str(),
+                "session.snapshot" | "session.entries.page.res"
+            )
+        {
+            let mut err_env = Envelope::new(
+                format!("err-{}", env.id),
+                "error",
+                now_rfc3339(),
+                serde_json::json!({
+                    "code": "payload_too_large",
+                    "message": format!(
+                        "Outbound {} frame ({} UTF-8 bytes) exceeds maximum allowed size ({} bytes)",
+                        env.message_type,
+                        encoded.len(),
+                        max_frame_bytes
+                    ),
+                    "sessionId": session_id,
+                    "bytes": encoded.len(),
+                    "maxBytes": max_frame_bytes,
+                }),
+            );
+            err_env.correlation_id = env.correlation_id.clone();
+            err_env.node_id = env.node_id.clone();
+            if let Ok(err_encoded) = serde_json::to_string(&err_env) {
+                if err_encoded.len() <= max_frame_bytes {
+                    tx.send(err_encoded).await.map_err(|_| ())?;
+                }
+            }
+        }
+        return Ok(false);
+    }
+    tx.send(encoded).await.map_err(|_| ())?;
+    Ok(true)
 }
 
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
@@ -351,19 +480,30 @@ async fn run_ws_hub_bridge<S>(
     shutdown_rx: watch::Receiver<bool>,
     node_id_override: Option<String>,
     direction_label: &'static str,
-) where
+) -> WsBridgeOutcome
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
     let (flush_tx, mut flush_rx) = mpsc::channel::<()>(32);
+    let progress = Arc::new(WsBridgeProgress::default());
+    let reader_progress = Arc::clone(&progress);
+    let writer_progress = Arc::clone(&progress);
 
     let reader_task = tokio::spawn(async move {
         while let Some(msg_res) = ws_read.next().await {
             match msg_res {
                 Ok(Message::Text(text)) => match serde_json::from_str::<Envelope>(&text) {
                     Ok(env) => {
+                        // A subsequent valid inbound frame after we sent a business response
+                        // proves the peer accepted our prior outbound frame without closing.
+                        if reader_progress.business_response_sent.load(Ordering::Acquire) {
+                            reader_progress
+                                .confirmed_business_progress
+                                .store(true, Ordering::Release);
+                        }
                         if in_tx.send(env).await.is_err() {
                             break;
                         }
@@ -373,12 +513,31 @@ async fn run_ws_hub_bridge<S>(
                     }
                 },
                 Ok(Message::Ping(_)) => {
+                    // Receiving a keepalive ping after sending a business response also confirms
+                    // the peer's read loop stayed healthy after ingesting our outbound frame.
+                    if reader_progress.business_response_sent.load(Ordering::Acquire) {
+                        reader_progress
+                            .confirmed_business_progress
+                            .store(true, Ordering::Release);
+                    }
                     // tungstenite already queued the Pong reply; wake writer_task to flush ws_sink.
                     let _ = flush_tx.try_send(());
                 }
-                Ok(Message::Close(_)) => break,
+                Ok(Message::Close(frame)) => {
+                    if let Some(cf) = frame {
+                        let code: u16 = cf.code.into();
+                        reader_progress.close_code.store(code, Ordering::Release);
+                        if cf.code == CloseCode::Size || code == WS_CLOSE_MESSAGE_TOO_BIG {
+                            reader_progress.oversize_error.store(true, Ordering::Release);
+                        }
+                    }
+                    break;
+                }
                 Ok(_) => {}
                 Err(err) => {
+                    if matches!(err, WsError::Capacity(_)) {
+                        reader_progress.oversize_error.store(true, Ordering::Release);
+                    }
                     debug!(error = %err, direction = direction_label, "WS read ended");
                     break;
                 }
@@ -393,7 +552,10 @@ async fn run_ws_hub_bridge<S>(
                 maybe_flush = flush_rx.recv() => {
                     match maybe_flush {
                         Some(()) => {
-                            if ws_sink.flush().await.is_err() {
+                            if let Err(err) = ws_sink.flush().await {
+                                if matches!(err, WsError::Capacity(_)) {
+                                    writer_progress.oversize_error.store(true, Ordering::Release);
+                                }
                                 break;
                             }
                         }
@@ -403,7 +565,10 @@ async fn run_ws_hub_bridge<S>(
                 maybe_text = out_rx.recv() => {
                     match maybe_text {
                         Some(payload) => {
-                            if ws_sink.send(Message::Text(payload)).await.is_err() {
+                            if let Err(err) = ws_sink.send(Message::Text(payload)).await {
+                                if matches!(err, WsError::Capacity(_)) {
+                                    writer_progress.oversize_error.store(true, Ordering::Release);
+                                }
                                 break;
                             }
                         }
@@ -415,17 +580,31 @@ async fn run_ws_hub_bridge<S>(
         let _ = ws_sink.close().await;
     });
 
-    serve_hub_peer_with_node_id(
+    serve_hub_peer_internal(
         engine,
         in_rx,
         out_tx,
         heartbeat_interval,
         shutdown_rx,
         node_id_override,
+        Some(Arc::clone(&progress)),
     )
     .await;
     reader_task.abort();
     writer_task.abort();
+
+    let raw_code = progress.close_code.load(Ordering::Acquire);
+    let close_code = (raw_code != 0).then_some(raw_code);
+    let oversize_error =
+        progress.oversize_error.load(Ordering::Acquire) || close_code == Some(WS_CLOSE_MESSAGE_TOO_BIG);
+    let confirmed_business_progress =
+        !oversize_error && progress.confirmed_business_progress.load(Ordering::Acquire);
+
+    WsBridgeOutcome {
+        close_code,
+        oversize_error,
+        confirmed_business_progress,
+    }
 }
 
 /// Runs a WebSocket listener speaking Hub Protocol v1 JSON envelopes on `/`, `/ws`, and `/v1/ws`,
@@ -573,9 +752,8 @@ pub async fn connect_outbound_ws(
         match connect_outcome {
             Ok((ws_stream, _resp)) => {
                 info!(url = %hub_ws_url, "Connected outbound worker to Hub WebSocket");
-                backoff = initial_backoff;
 
-                run_ws_hub_bridge(
+                let outcome = run_ws_hub_bridge(
                     ws_stream,
                     engine.clone(),
                     heartbeat_interval,
@@ -588,7 +766,26 @@ pub async fn connect_outbound_ws(
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                warn!(url = %hub_ws_url, backoff_ms = backoff.as_millis() as u64, "Outbound Hub connection closed; reconnecting");
+                // Long-lived outbound worker reconnects remain unbounded so headless nodes
+                // recover after Hub restarts, but backoff only refills after confirmed
+                // business progress on a non-1009 connection (never on WS open or register).
+                if outcome.confirmed_business_progress && !outcome.oversize_error {
+                    backoff = initial_backoff;
+                    warn!(
+                        url = %hub_ws_url,
+                        close_code = ?outcome.close_code,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "Outbound Hub connection closed after confirmed business progress; reconnecting"
+                    );
+                } else {
+                    warn!(
+                        url = %hub_ws_url,
+                        close_code = ?outcome.close_code,
+                        oversize_error = outcome.oversize_error,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "Outbound Hub connection closed without confirmed business progress; backing off"
+                    );
+                }
             }
             Err(WsError::Http(resp))
                 if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
@@ -1412,5 +1609,197 @@ mod tests {
                 "{msg_type}.{field} must preserve distinct remote node id"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn outbound_worker_backoff_grows_on_repeated_1009_and_no_progress_drops() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "worker-1009-backoff".to_string(),
+            node_name: "Backoff Worker".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_handle = tokio::spawn(connect_outbound_ws(
+            format!("ws://{addr}/v1/ws"),
+            None,
+            engine,
+            Duration::from_secs(30),
+            Duration::from_secs(4),
+            shutdown_rx,
+        ));
+
+        // Accept 3 connections; on each, read node.register + node.inventory and close with 1009.
+        // Initial backoff is 500ms: on fixed code, gap 1->2 is ~500ms and gap 2->3 is ~1000ms.
+        // On buggy code that resets `backoff = initial_backoff` in Ok((ws_stream, _)), gap 2->3 stays ~500ms.
+        let mut accept_instants = Vec::new();
+        for _ in 0..3 {
+            let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            accept_instants.push(tokio::time::Instant::now());
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("accept ws");
+            // Drain node.register and node.inventory (control-plane only, not business progress).
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Size,
+                    reason: std::borrow::Cow::Borrowed("message too big"),
+                })))
+                .await;
+            let _ = ws.close(None).await;
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
+
+        let gap1 = accept_instants[1].duration_since(accept_instants[0]);
+        let gap2 = accept_instants[2].duration_since(accept_instants[1]);
+        assert!(
+            gap2 >= Duration::from_millis(850),
+            "expected exponential backoff growth on repeated 1009 without progress: gap1={gap1:?}, gap2={gap2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_envelope_blocks_oversized_utf8_frame_and_emits_compact_error() {
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        // 13 MiB UTF-8 payload (> 12 MiB sender ceiling, < 16 MiB Hub limit).
+        let huge_text = "测".repeat(4_500_000); // 13.5 MB UTF-8 bytes
+        let mut env = Envelope::new(
+            "msg-huge-1",
+            "session.snapshot",
+            now_rfc3339(),
+            json!({
+                "sessionId": "sess-oversized",
+                "blob": huge_text,
+            }),
+        );
+        env.correlation_id = Some("sub-corr-1".to_string());
+        env.node_id = Some("acpd-test".to_string());
+
+        let res = send_envelope(&tx, &env).await;
+        assert!(res.is_ok(), "oversized envelope should be blocked cleanly without killing channel");
+
+        let emitted = rx.try_recv().expect("should emit compact error envelope for correlated oversized frame");
+        assert!(
+            emitted.len() < 4096,
+            "emitted frame must be compact error, got {} bytes",
+            emitted.len()
+        );
+        let parsed: Envelope = serde_json::from_str(&emitted).expect("parse error envelope");
+        assert_eq!(parsed.message_type, "error");
+        assert_eq!(parsed.correlation_id.as_deref(), Some("sub-corr-1"));
+        assert_eq!(parsed.payload["code"], "payload_too_large");
+    }
+
+    #[tokio::test]
+    async fn outbound_worker_backoff_grows_on_proxy_masked_drop_after_unconfirmed_response_and_refills_on_confirmed_progress() {
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "worker-progress-refill".to_string(),
+            node_name: "Progress Worker".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_handle = tokio::spawn(connect_outbound_ws(
+            format!("ws://{addr}/v1/ws"),
+            None,
+            engine,
+            Duration::from_secs(30),
+            Duration::from_secs(4),
+            shutdown_rx,
+        ));
+
+        let mut accept_instants = Vec::new();
+        for turn in 0..4 {
+            let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            accept_instants.push(tokio::time::Instant::now());
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("accept ws");
+            // Drain register + inventory.
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+
+            // Send session.create and read ack.
+            let create = Envelope::new(
+                format!("create-{turn}"),
+                "session.create",
+                now_rfc3339(),
+                json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "Check" }),
+            );
+            ws.send(Message::Text(serde_json::to_string(&create).unwrap()))
+                .await
+                .expect("send create");
+            let ack_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .expect("ack timeout")
+                .expect("ack frame")
+                .expect("ack ok");
+            let ack: Envelope = serde_json::from_str(ack_msg.to_text().unwrap()).unwrap();
+            assert_eq!(ack.message_type, "ack");
+
+            if turn == 2 {
+                // On turn 2, send a keepalive Ping AFTER receiving ack (and read Pong),
+                // proving the peer accepted our response frame before a clean disconnect.
+                let ping = b"confirm-progress".to_vec();
+                ws.send(Message::Ping(ping.clone()))
+                    .await
+                    .expect("send ping");
+                let pong = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let frame = ws.next().await.expect("ws frame").expect("ws ok");
+                        if matches!(frame, Message::Pong(_)) {
+                            return frame;
+                        }
+                    }
+                })
+                .await
+                .expect("pong timeout");
+                assert_eq!(pong, Message::Pong(ping));
+            }
+            // Abruptly drop socket (simulating proxy-masked 1006 on turns 0 & 1, clean drop on turn 2).
+            drop(ws);
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
+
+        let gap_after_turn0 = accept_instants[1].duration_since(accept_instants[0]); // ~500ms
+        let gap_after_turn1 = accept_instants[2].duration_since(accept_instants[1]); // ~1000ms (no confirmation!)
+        let gap_after_turn2 = accept_instants[3].duration_since(accept_instants[2]); // ~500ms (refilled after confirmed progress!)
+
+        assert!(
+            gap_after_turn1 >= Duration::from_millis(850),
+            "unconfirmed response followed by abrupt drop must NOT refill backoff: g0={gap_after_turn0:?}, g1={gap_after_turn1:?}"
+        );
+        assert!(
+            gap_after_turn2 < Duration::from_millis(850),
+            "confirmed business progress followed by non-1009 drop should refill backoff to 500ms: g1={gap_after_turn1:?}, g2={gap_after_turn2:?}"
+        );
     }
 }
