@@ -84,6 +84,8 @@ struct PendingDirtyEntry {
 struct SessionWireSeqState {
     current_seq: u64,
     has_emitted_baseline: bool,
+    last_engine_seq: Option<u64>,
+    pending_gap_before_next_delta: bool,
     ring: VecDeque<(CatalogSessionDelta, usize)>,
     ring_bytes: usize,
 }
@@ -95,8 +97,15 @@ enum WireReplayDecision {
 }
 
 impl SessionWireSeqState {
-    fn stamp_snapshot(&mut self, engine_seq: u64, clear_ring: bool) -> u64 {
-        if !self.has_emitted_baseline {
+    fn stamp_snapshot(&mut self, engine_seq: u64, is_correlated: bool) -> u64 {
+        let had_baseline = self.has_emitted_baseline;
+        let stale = self.last_engine_seq.is_some_and(|prev| engine_seq < prev);
+        let correlated_skipped_engine = had_baseline
+            && is_correlated
+            && self.last_engine_seq.is_some_and(|prev| engine_seq > prev);
+        let clear_ring = !had_baseline || !is_correlated || stale || correlated_skipped_engine;
+
+        if !had_baseline {
             self.current_seq = self.current_seq.max(engine_seq);
             self.has_emitted_baseline = true;
         }
@@ -104,10 +113,59 @@ impl SessionWireSeqState {
             self.ring.clear();
             self.ring_bytes = 0;
         }
+
+        if stale {
+            // Snapshot content predates an already-observed engine delta: never let subsequent
+            // deltas appear contiguous after this stale baseline, and never regress
+            // `last_engine_seq`.
+            self.pending_gap_before_next_delta = true;
+        } else if correlated_skipped_engine {
+            // A unicast snapshot jumped past unseen engine deltas: already-subscribed peers on
+            // this shared connection missed those deltas and do not receive this unicast snapshot,
+            // so force a visible gap on the next emitted delta.
+            self.last_engine_seq = Some(engine_seq);
+            self.pending_gap_before_next_delta = true;
+        } else {
+            self.last_engine_seq = Some(engine_seq);
+            if !had_baseline || !is_correlated {
+                self.pending_gap_before_next_delta = false;
+            }
+        }
         self.current_seq
     }
 
+    /// Tracks engine sequence continuity BEFORE `AffinitiesReplace` filtering or running-entry
+    /// throttle deferral so suppressed deltas advance `last_engine_seq` without false gaps while
+    /// any missed/out-of-order engine delta forces a visible wire seq gap on the next emitted
+    /// delta.
+    fn observe_engine_delta(&mut self, engine_seq: u64) -> bool {
+        match self.last_engine_seq {
+            Some(prev) => {
+                if engine_seq != prev.saturating_add(1) {
+                    self.pending_gap_before_next_delta = true;
+                    self.ring.clear();
+                    self.ring_bytes = 0;
+                }
+                if engine_seq > prev {
+                    self.last_engine_seq = Some(engine_seq);
+                }
+            }
+            None => {
+                self.last_engine_seq = Some(engine_seq);
+            }
+        }
+        self.pending_gap_before_next_delta
+    }
+
     fn next_delta_seq(&mut self) -> u64 {
+        if self.pending_gap_before_next_delta {
+            self.pending_gap_before_next_delta = false;
+            self.ring.clear();
+            self.ring_bytes = 0;
+            // Burn one wire seq so strict `seq == last + 1` receivers observe a visible gap and
+            // trigger standard `session.subscribe` resync.
+            self.current_seq = self.current_seq.saturating_add(1);
+        }
         self.current_seq = self.current_seq.saturating_add(1);
         self.current_seq
     }
@@ -127,7 +185,7 @@ impl SessionWireSeqState {
     }
 
     fn replay_since(&self, from_seq: u64) -> WireReplayDecision {
-        if !self.has_emitted_baseline {
+        if !self.has_emitted_baseline || self.pending_gap_before_next_delta {
             return WireReplayDecision::NeedSnapshot;
         }
         if from_seq == self.current_seq {
@@ -871,7 +929,7 @@ impl DaemonCatalogBridge {
 
         let wire_seq = self
             .wire_session_mut(&session_id)
-            .stamp_snapshot(snap.seq, clear_session_stream_state);
+            .stamp_snapshot(snap.seq, is_correlated);
 
         let shell = EnvelopeShell {
             id: env.id.clone(),
@@ -957,6 +1015,13 @@ impl DaemonCatalogBridge {
             };
         };
 
+        // Record engine seq continuity BEFORE filtering `AffinitiesReplace` or deferring running
+        // updates so suppressed deltas advance `last_engine_seq` cleanly while any missed engine
+        // delta forces a visible wire seq gap immediately.
+        let gap_active = self
+            .wire_session_mut(&delta.session_id)
+            .observe_engine_delta(delta.seq);
+
         // Pre-projection O(1) throttle gate (`ADR 0007 §4.4`):
         // Check throttle eligibility BEFORE fetching/cloning any TranscriptEntry or hashing output.
         let mut immediate_raw_ops: Vec<TranscriptDeltaOp> = Vec::with_capacity(delta.ops.len());
@@ -965,25 +1030,27 @@ impl DaemonCatalogBridge {
                 // Host-persistence-only; emits 0 wire frames and does NOT advance wire_seq.
                 continue;
             }
-            if let Some((entry_id, due_at)) =
-                self.check_pre_projection_defer(&delta.session_id, &op, now)
-            {
-                let key = format!("{}/{entry_id}", delta.session_id);
-                self.pending_dirty
-                    .entry(key)
-                    .and_modify(|existing| {
-                        if due_at < existing.due_at {
-                            existing.due_at = due_at;
-                        }
-                    })
-                    .or_insert_with(|| PendingDirtyEntry {
-                        session_id: delta.session_id.clone(),
-                        entry_id,
-                        coalesce_window_ms: delta.coalesce_window_ms,
-                        node_id: Some(effective_node_id.to_string()),
-                        due_at,
-                    });
-                continue;
+            if !gap_active {
+                if let Some((entry_id, due_at)) =
+                    self.check_pre_projection_defer(&delta.session_id, &op, now)
+                {
+                    let key = format!("{}/{entry_id}", delta.session_id);
+                    self.pending_dirty
+                        .entry(key)
+                        .and_modify(|existing| {
+                            if due_at < existing.due_at {
+                                existing.due_at = due_at;
+                            }
+                        })
+                        .or_insert_with(|| PendingDirtyEntry {
+                            session_id: delta.session_id.clone(),
+                            entry_id,
+                            coalesce_window_ms: delta.coalesce_window_ms,
+                            node_id: Some(effective_node_id.to_string()),
+                            due_at,
+                        });
+                    continue;
+                }
             }
             if let Some(eid) = raw_op_entry_id(&op) {
                 let key = format!("{}/{eid}", delta.session_id);
@@ -1843,7 +1910,7 @@ mod tests {
             now_rfc3339(),
             serde_json::to_value(SessionDelta {
                 session_id: sid.to_string(),
-                seq: 17,
+                seq: 18,
                 coalesce_window_ms: 0,
                 ops: vec![TranscriptDeltaOp::EntryAppend {
                     entry: big_entry.clone(),
@@ -1880,13 +1947,13 @@ mod tests {
                     make_tool_entry(ToolCallStatus::Completed, &final_text),
                     big_entry,
                 ],
-                18,
+                19,
             ))
             .await;
         let done_routed = bridge
             .translate_outbound(
                 &engine,
-                make_patch_env(18, ToolCallStatus::Completed, &final_text),
+                make_patch_env(19, ToolCallStatus::Completed, &final_text),
                 "node-seq-test",
                 t0 + Duration::from_millis(310),
             )
@@ -2080,45 +2147,50 @@ mod tests {
         client_a.apply_envelope(&r6.delta_frames[0]);
         assert_eq!(client_a.last_seq, 6);
 
-        let spam = bridge
-            .translate_outbound(
-                &engine,
-                Envelope::new(
-                    "d-spam",
-                    "session.delta",
-                    now_rfc3339(),
-                    serde_json::to_value(SessionDelta {
-                        session_id: sid.to_string(),
-                        seq: 24,
-                        coalesce_window_ms: 50,
-                        ops: vec![TranscriptDeltaOp::ToolCallPatch {
-                            entry_id: "tc-live-1".to_string(),
-                            tool_call_id: "call-live-1".to_string(),
-                            title: None,
-                            kind: None,
-                            status: Some(ToolCallStatus::InProgress),
-                            content: Some(vec![ToolCallContent::Content {
-                                content: ContentBlock::Text {
-                                    text: "chunk-0\nchunk-1\n".to_string(),
-                                },
-                            }]),
-                            locations: None,
-                            raw_input: None,
-                            raw_output: None,
-                            terminal_exit_code: None,
-                            terminal_meta_id: None,
-                            terminal_output_delta: None,
-                        }],
-                    })
-                    .unwrap(),
-                ),
-                "node-multi-sub",
-                t0 + Duration::from_millis(30),
-            )
-            .await;
-        assert!(spam.delta_frames.is_empty());
+        // Contiguous throttled spam chunks advance engine_seq from 7..=24 inside the 250ms window
+        // while wire_seq stays at 6 (creating real engine_seq vs wire_seq drift without dropping
+        // any engine delta).
+        for engine_seq in 7..=24u64 {
+            let spam = bridge
+                .translate_outbound(
+                    &engine,
+                    Envelope::new(
+                        format!("d-spam-{engine_seq}"),
+                        "session.delta",
+                        now_rfc3339(),
+                        serde_json::to_value(SessionDelta {
+                            session_id: sid.to_string(),
+                            seq: engine_seq,
+                            coalesce_window_ms: 50,
+                            ops: vec![TranscriptDeltaOp::ToolCallPatch {
+                                entry_id: "tc-live-1".to_string(),
+                                tool_call_id: "call-live-1".to_string(),
+                                title: None,
+                                kind: None,
+                                status: Some(ToolCallStatus::InProgress),
+                                content: Some(vec![ToolCallContent::Content {
+                                    content: ContentBlock::Text {
+                                        text: format!("chunk-0\nchunk-{engine_seq}\n"),
+                                    },
+                                }]),
+                                locations: None,
+                                raw_input: None,
+                                raw_output: None,
+                                terminal_exit_code: None,
+                                terminal_meta_id: None,
+                                terminal_output_delta: None,
+                            }],
+                        })
+                        .unwrap(),
+                    ),
+                    "node-multi-sub",
+                    t0 + Duration::from_millis(10 + engine_seq * 2),
+                )
+                .await;
+            assert!(spam.delta_frames.is_empty());
+        }
 
-        // Client B joins with stale fromSeq=0 (NeedSnapshot) while engine_seq has drifted to 25.
+        // Client B joins with stale fromSeq=0 (NeedSnapshot) while engine_seq has drifted to 24.
         let sub_b = Envelope::new(
             "sub-b",
             "session.subscribe",
@@ -2135,9 +2207,9 @@ mod tests {
             other => panic!("expected NeedSnapshot forward, got {other:?}"),
         }
 
-        // Engine emits a correlated unicast snapshot for Client B at drifted engine_seq = 25.
+        // Engine emits a correlated unicast snapshot for Client B at drifted engine_seq = 24.
         engine
-            .handle_envelope(hydrate(vec![make_tool_entry("chunk-0\nchunk-1\n")], 25))
+            .handle_envelope(hydrate(vec![make_tool_entry("chunk-0\nchunk-24\n")], 24))
             .await;
         let mut rx_b = engine.subscribe_events();
         engine
@@ -2349,5 +2421,725 @@ mod tests {
             }
             other => panic!("expected invalid_cursor error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_engine_delta_surfaces_wire_seq_gap_and_recovers_full_prose_after_resync() {
+        let engine = make_test_engine("node-gap-a").await;
+        let sid = "sess-gap-a";
+        let ts = now_rfc3339();
+
+        let make_user = |id: &str, text: &str| TranscriptEntry::UserPrompt {
+            id: id.to_string(),
+            timestamp: ts.clone(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            sender_device_name: None,
+            is_steered: false,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+        };
+        let make_asst = |id: &str, text: &str| TranscriptEntry::AssistantMessage {
+            id: id.to_string(),
+            timestamp: ts.clone(),
+            text: text.to_string(),
+            is_streaming: false,
+            message_id: None,
+            agent_id: Some("agy".to_string()),
+            model_id: None,
+            model_label: None,
+            turn_usage: None,
+            turn_duration_ms: None,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+            summary_of_branch_id: None,
+            landed_by: None,
+            merge_group_id: None,
+            landed_trace: Vec::new(),
+        };
+        let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
+            Envelope::new(
+                format!("hyd-a-{seq}"),
+                "session.hydrate",
+                now_rfc3339(),
+                json!({
+                    "sessionId": sid,
+                    "agentId": "agy",
+                    "workspacePath": "/tmp/synth-ws",
+                    "title": "Gap Recovery Session",
+                    "initialSeq": seq,
+                    "entries": entries,
+                }),
+            )
+        };
+
+        let u0 = make_user("u-0", "initial prompt");
+        let a1 = make_asst("a-1", "first reply");
+        let a2 = make_asst("a-2", "dropped middle reply");
+        let a3 = make_asst("a-3", "third reply");
+        let a4 = make_asst("a-4", "post-resync reply");
+
+        engine.handle_envelope(hydrate(vec![u0.clone()], 5)).await;
+
+        let mut bridge = DaemonCatalogBridge::new();
+        let mut client = StrictClientSyncReceiver::new();
+        let t0 = Instant::now();
+
+        // Baseline snapshot at engine_seq = 5.
+        let mut rx = engine.subscribe_events();
+        engine
+            .handle_envelope(Envelope::new(
+                "sub-init-a",
+                "session.subscribe",
+                now_rfc3339(),
+                json!({ "sessionId": sid }),
+            ))
+            .await;
+        let snap5 = loop {
+            let ev = rx.recv().await.expect("engine broadcast");
+            if ev.message_type == "session.snapshot" {
+                break ev;
+            }
+        };
+        for f in bridge
+            .translate_outbound(&engine, snap5, "node-gap-a", t0)
+            .await
+            .page_frames
+        {
+            client.apply_envelope(&f);
+        }
+        assert_eq!(client.resync_requests, 0);
+
+        // Engine delta seq = 6 arrives cleanly.
+        let d6 = Envelope::new(
+            "d-6",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 6,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend { entry: a1.clone() }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(&engine, d6, "node-gap-a", t0 + Duration::from_millis(10))
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+        assert_eq!(client.resync_requests, 0);
+        assert_eq!(
+            client.prose_by_id.get("a-1").map(String::as_str),
+            Some("first reply")
+        );
+
+        // Engine advances through seq = 7 (a-2) and seq = 8 (a-3), but delta(7) is DROPPED
+        // before reaching the bridge (simulating broadcast RecvError::Lagged).
+        engine
+            .handle_envelope(hydrate(
+                vec![u0.clone(), a1.clone(), a2.clone(), a3.clone()],
+                8,
+            ))
+            .await;
+        let d8 = Envelope::new(
+            "d-8",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 8,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend { entry: a3.clone() }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(&engine, d8, "node-gap-a", t0 + Duration::from_millis(20))
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        assert!(
+            client.resync_requests >= 1,
+            "strict last+1 receiver MUST request resync when an intermediate engine delta was dropped"
+        );
+
+        // Receiver performs resync using its last known wire seq.
+        let resync_sub = Envelope::new(
+            "sub-resync-a",
+            "session.subscribe",
+            now_rfc3339(),
+            json!({ "sessionId": sid, "fromSeq": client.last_seq }),
+        );
+        let forwarded = match bridge
+            .handle_inbound(&engine, resync_sub, "node-gap-a")
+            .await
+        {
+            InboundDisposition::ForwardToEngine(env) => env,
+            other => panic!("resync after gap must fall back to engine snapshot, got {other:?}"),
+        };
+        let mut rx_resync = engine.subscribe_events();
+        engine.handle_envelope(forwarded).await;
+        let fresh_snap = loop {
+            let ev = rx_resync.recv().await.expect("engine broadcast");
+            if ev.message_type == "session.snapshot" {
+                break ev;
+            }
+        };
+        for f in bridge
+            .translate_outbound(
+                &engine,
+                fresh_snap,
+                "node-gap-a",
+                t0 + Duration::from_millis(30),
+            )
+            .await
+            .page_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        assert_eq!(
+            client.prose_by_id.get("u-0").map(String::as_str),
+            Some("initial prompt")
+        );
+        assert_eq!(
+            client.prose_by_id.get("a-1").map(String::as_str),
+            Some("first reply")
+        );
+        assert_eq!(
+            client.prose_by_id.get("a-2").map(String::as_str),
+            Some("dropped middle reply")
+        );
+        assert_eq!(
+            client.prose_by_id.get("a-3").map(String::as_str),
+            Some("third reply")
+        );
+
+        // Subsequent contiguous delta(9) applies cleanly without triggering extra resyncs.
+        let resyncs_before_d9 = client.resync_requests;
+        let d9 = Envelope::new(
+            "d-9",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 9,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend { entry: a4 }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(&engine, d9, "node-gap-a", t0 + Duration::from_millis(40))
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+        assert_eq!(client.resync_requests, resyncs_before_d9);
+        assert_eq!(
+            client.prose_by_id.get("a-4").map(String::as_str),
+            Some("post-resync reply")
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_after_newer_delta_forces_resync_and_recovers_full_prose() {
+        let engine = make_test_engine("node-gap-b").await;
+        let sid = "sess-gap-b";
+        let ts = now_rfc3339();
+
+        let make_user = |id: &str, text: &str| TranscriptEntry::UserPrompt {
+            id: id.to_string(),
+            timestamp: ts.clone(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            invoked_skill_label: None,
+            compat_notice: None,
+            sender_device_name: None,
+            is_steered: false,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+        };
+        let make_asst = |id: &str, text: &str| TranscriptEntry::AssistantMessage {
+            id: id.to_string(),
+            timestamp: ts.clone(),
+            text: text.to_string(),
+            is_streaming: false,
+            message_id: None,
+            agent_id: Some("agy".to_string()),
+            model_id: None,
+            model_label: None,
+            turn_usage: None,
+            turn_duration_ms: None,
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+            summary_of_branch_id: None,
+            landed_by: None,
+            merge_group_id: None,
+            landed_trace: Vec::new(),
+        };
+        let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
+            Envelope::new(
+                format!("hyd-b-{seq}"),
+                "session.hydrate",
+                now_rfc3339(),
+                json!({
+                    "sessionId": sid,
+                    "agentId": "agy",
+                    "workspacePath": "/tmp/synth-ws",
+                    "title": "Stale Snapshot Session",
+                    "initialSeq": seq,
+                    "entries": entries,
+                }),
+            )
+        };
+
+        let u0 = make_user("u-0", "base prompt");
+        let a6 = make_asst("a-6", "delta-6 reply");
+        let a7 = make_asst("a-7", "delta-7 reply");
+        let a8 = make_asst("a-8", "delta-8 reply");
+
+        // Capture snapshot(N=5) from engine, then hold it back so delta(N+1=6) arrives first.
+        engine.handle_envelope(hydrate(vec![u0.clone()], 5)).await;
+        let mut rx = engine.subscribe_events();
+        engine
+            .handle_envelope(Envelope::new(
+                "sub-stale-b",
+                "session.subscribe",
+                now_rfc3339(),
+                json!({ "sessionId": sid }),
+            ))
+            .await;
+        let stale_snap5 = loop {
+            let ev = rx.recv().await.expect("engine broadcast");
+            if ev.message_type == "session.snapshot" {
+                break ev;
+            }
+        };
+
+        // Advance engine state to seq = 7 (containing a-6 and a-7).
+        engine
+            .handle_envelope(hydrate(vec![u0.clone(), a6.clone(), a7.clone()], 7))
+            .await;
+
+        let mut bridge = DaemonCatalogBridge::new();
+        let mut client = StrictClientSyncReceiver::new();
+        let t0 = Instant::now();
+
+        // 1. delta(N+1 = 6) reaches bridge BEFORE snapshot(N = 5).
+        let d6 = Envelope::new(
+            "d-6",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 6,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend { entry: a6.clone() }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(&engine, d6, "node-gap-b", t0)
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        // 2. Stale snapshot(N = 5) reaches bridge AFTER delta(6) and resets client state.
+        for f in bridge
+            .translate_outbound(
+                &engine,
+                stale_snap5,
+                "node-gap-b",
+                t0 + Duration::from_millis(5),
+            )
+            .await
+            .page_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        // 3. delta(N+2 = 7) reaches bridge; MUST NOT be numbered contiguously after stale snapshot(5).
+        let d7 = Envelope::new(
+            "d-7",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 7,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend { entry: a7.clone() }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(&engine, d7, "node-gap-b", t0 + Duration::from_millis(10))
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        assert!(
+            client.resync_requests >= 1,
+            "strict last+1 receiver MUST request resync when delta(N+1) preceded stale snapshot(N)"
+        );
+
+        // 4. Receiver resyncs and obtains fresh baseline matching engine state.
+        let resync_sub = Envelope::new(
+            "sub-resync-b",
+            "session.subscribe",
+            now_rfc3339(),
+            json!({ "sessionId": sid, "fromSeq": client.last_seq }),
+        );
+        let forwarded = match bridge
+            .handle_inbound(&engine, resync_sub, "node-gap-b")
+            .await
+        {
+            InboundDisposition::ForwardToEngine(env) => env,
+            other => panic!(
+                "resync after stale snapshot must fall back to engine snapshot, got {other:?}"
+            ),
+        };
+        let mut rx_resync = engine.subscribe_events();
+        engine.handle_envelope(forwarded).await;
+        let fresh_snap = loop {
+            let ev = rx_resync.recv().await.expect("engine broadcast");
+            if ev.message_type == "session.snapshot" {
+                break ev;
+            }
+        };
+        for f in bridge
+            .translate_outbound(
+                &engine,
+                fresh_snap,
+                "node-gap-b",
+                t0 + Duration::from_millis(20),
+            )
+            .await
+            .page_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        assert_eq!(
+            client.prose_by_id.get("u-0").map(String::as_str),
+            Some("base prompt")
+        );
+        assert_eq!(
+            client.prose_by_id.get("a-6").map(String::as_str),
+            Some("delta-6 reply")
+        );
+        assert_eq!(
+            client.prose_by_id.get("a-7").map(String::as_str),
+            Some("delta-7 reply")
+        );
+
+        // 5. Following contiguous delta(8) applies cleanly with zero further resyncs.
+        let resyncs_before_d8 = client.resync_requests;
+        let d8 = Envelope::new(
+            "d-8",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 8,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend { entry: a8 }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(&engine, d8, "node-gap-b", t0 + Duration::from_millis(30))
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+        assert_eq!(client.resync_requests, resyncs_before_d8);
+        assert_eq!(
+            client.prose_by_id.get("a-8").map(String::as_str),
+            Some("delta-8 reply")
+        );
+    }
+
+    #[tokio::test]
+    async fn affinities_replace_and_throttled_deltas_produce_zero_spurious_gaps() {
+        let engine = make_test_engine("node-no-gap-c").await;
+        let sid = "sess-no-gap-c";
+        let ts = now_rfc3339();
+
+        let make_tool = |status: ToolCallStatus, out: &str| TranscriptEntry::ToolCall {
+            id: "tc-c-1".to_string(),
+            timestamp: ts.clone(),
+            tool_call_id: "call-c-1".to_string(),
+            title: "cargo test".to_string(),
+            kind: Some("execute".to_string()),
+            status,
+            content: vec![ToolCallContent::Content {
+                content: ContentBlock::Text {
+                    text: out.to_string(),
+                },
+            }],
+            locations: Vec::new(),
+            raw_input: Some(json!({"cmd": "cargo test"})),
+            raw_output: None,
+            agent_id: Some("agy".to_string()),
+            branch_id: None,
+            detached: false,
+            detached_at_epoch: None,
+        };
+        let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
+            Envelope::new(
+                format!("hyd-c-{seq}"),
+                "session.hydrate",
+                now_rfc3339(),
+                json!({
+                    "sessionId": sid,
+                    "agentId": "agy",
+                    "workspacePath": "/tmp/synth-ws",
+                    "title": "No Spurious Gap Session",
+                    "initialSeq": seq,
+                    "entries": entries,
+                }),
+            )
+        };
+
+        engine.handle_envelope(hydrate(Vec::new(), 10)).await;
+        let mut rx = engine.subscribe_events();
+        engine
+            .handle_envelope(Envelope::new(
+                "sub-c",
+                "session.subscribe",
+                now_rfc3339(),
+                json!({ "sessionId": sid }),
+            ))
+            .await;
+        let snap10 = loop {
+            let ev = rx.recv().await.expect("engine broadcast");
+            if ev.message_type == "session.snapshot" {
+                break ev;
+            }
+        };
+
+        let mut bridge = DaemonCatalogBridge::with_throttle_window(Duration::from_millis(250));
+        let mut client = StrictClientSyncReceiver::new();
+        let t0 = Instant::now();
+
+        for f in bridge
+            .translate_outbound(&engine, snap10, "node-no-gap-c", t0)
+            .await
+            .page_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        // seq 11: AffinitiesReplace-only (emits 0 frames).
+        let d11 = Envelope::new(
+            "d-11",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 11,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::AffinitiesReplace {
+                    provider_affinities: Default::default(),
+                    acp_session_id: None,
+                }],
+            })
+            .unwrap(),
+        );
+        assert!(bridge
+            .translate_outbound(&engine, d11, "node-no-gap-c", t0 + Duration::from_millis(5))
+            .await
+            .delta_frames
+            .is_empty());
+
+        // seq 12: EntryAppend starts running tool.
+        let d12 = Envelope::new(
+            "d-12",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 12,
+                coalesce_window_ms: 50,
+                ops: vec![TranscriptDeltaOp::EntryAppend {
+                    entry: make_tool(ToolCallStatus::InProgress, "tick-0\n"),
+                }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(
+                &engine,
+                d12,
+                "node-no-gap-c",
+                t0 + Duration::from_millis(10),
+            )
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        // seq 13..=15: 3 throttled ToolCallPatch chunks inside 250ms window (0 frames emitted).
+        for (idx, seq) in (13..=15u64).enumerate() {
+            let d = Envelope::new(
+                format!("d-{seq}"),
+                "session.delta",
+                now_rfc3339(),
+                serde_json::to_value(SessionDelta {
+                    session_id: sid.to_string(),
+                    seq,
+                    coalesce_window_ms: 50,
+                    ops: vec![TranscriptDeltaOp::ToolCallPatch {
+                        entry_id: "tc-c-1".to_string(),
+                        tool_call_id: "call-c-1".to_string(),
+                        title: None,
+                        kind: None,
+                        status: Some(ToolCallStatus::InProgress),
+                        content: Some(vec![ToolCallContent::Content {
+                            content: ContentBlock::Text {
+                                text: format!("tick-{}\n", idx + 1),
+                            },
+                        }]),
+                        locations: None,
+                        raw_input: None,
+                        raw_output: None,
+                        terminal_exit_code: None,
+                        terminal_meta_id: None,
+                        terminal_output_delta: None,
+                    }],
+                })
+                .unwrap(),
+            );
+            assert!(bridge
+                .translate_outbound(
+                    &engine,
+                    d,
+                    "node-no-gap-c",
+                    t0 + Duration::from_millis(20 + (idx as u64) * 20),
+                )
+                .await
+                .delta_frames
+                .is_empty());
+        }
+
+        // seq 16: Another AffinitiesReplace-only before timer flush.
+        let d16 = Envelope::new(
+            "d-16",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 16,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::AffinitiesReplace {
+                    provider_affinities: Default::default(),
+                    acp_session_id: None,
+                }],
+            })
+            .unwrap(),
+        );
+        assert!(bridge
+            .translate_outbound(
+                &engine,
+                d16,
+                "node-no-gap-c",
+                t0 + Duration::from_millis(90)
+            )
+            .await
+            .delta_frames
+            .is_empty());
+
+        // Timer flush emits coalesced patch with zero gap.
+        engine
+            .handle_envelope(hydrate(
+                vec![make_tool(ToolCallStatus::InProgress, "tick-0\ntick-3\n")],
+                16,
+            ))
+            .await;
+        for f in bridge
+            .flush_due_throttled(&engine, t0 + Duration::from_millis(265))
+            .await
+        {
+            client.apply_envelope(&f);
+        }
+
+        // seq 17: Follow-up prose delta applies with zero spurious gap.
+        let d17 = Envelope::new(
+            "d-17",
+            "session.delta",
+            now_rfc3339(),
+            serde_json::to_value(SessionDelta {
+                session_id: sid.to_string(),
+                seq: 17,
+                coalesce_window_ms: 0,
+                ops: vec![TranscriptDeltaOp::EntryAppend {
+                    entry: TranscriptEntry::AssistantMessage {
+                        id: "a-17".to_string(),
+                        timestamp: ts,
+                        text: "all green".to_string(),
+                        is_streaming: false,
+                        message_id: None,
+                        agent_id: Some("agy".to_string()),
+                        model_id: None,
+                        model_label: None,
+                        turn_usage: None,
+                        turn_duration_ms: None,
+                        branch_id: None,
+                        detached: false,
+                        detached_at_epoch: None,
+                        summary_of_branch_id: None,
+                        landed_by: None,
+                        merge_group_id: None,
+                        landed_trace: Vec::new(),
+                    },
+                }],
+            })
+            .unwrap(),
+        );
+        for f in bridge
+            .translate_outbound(
+                &engine,
+                d17,
+                "node-no-gap-c",
+                t0 + Duration::from_millis(280),
+            )
+            .await
+            .delta_frames
+        {
+            client.apply_envelope(&f);
+        }
+
+        assert_eq!(client.resync_requests, 0);
+        assert_eq!(client.duplicate_drops, 0);
+        assert_eq!(
+            client.prose_by_id.get("a-17").map(String::as_str),
+            Some("all green")
+        );
     }
 }

@@ -818,7 +818,7 @@ impl AcpdEngine {
             .as_ref()
             .map(|m| m.config_slots.clone())
             .unwrap_or_default();
-        let (header, old_live, snapshot_to_emit, superseded_child) = {
+        let (header, old_live, superseded_child) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -959,7 +959,6 @@ impl AcpdEngine {
                 _ => None,
             };
 
-            let mut snapshot_to_emit = None;
             if let Some((pending_id, orig_from)) = pending_origin {
                 if orig_from == req.target_agent_id {
                     // Reverting back to origin provider before any turn was sent: drop pending banner.
@@ -988,7 +987,16 @@ impl AcpdEngine {
                     sess.state.refresh_branch_header_fields();
                     sess.state.seq = sess.state.seq.saturating_add(1);
                     let snap = build_session_snapshot(sess, Vec::new());
-                    snapshot_to_emit = Some(snap);
+                    let mut env = Envelope::new(
+                        new_msg_id(),
+                        "session.snapshot",
+                        now_rfc3339(),
+                        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+                    );
+                    env.node_id = Some(self.inner.config.node_id.clone());
+                    // Emit inside the `sessions` lock so no subsequent `session.delta(seq+1)` can
+                    // overtake this `session.snapshot(seq)` on the broadcast channel.
+                    self.emit(env);
                 } else {
                     // Switching A -> B -> C before sending a turn: update pending handoff in place.
                     if !sess
@@ -1078,27 +1086,11 @@ impl AcpdEngine {
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }
-            (
-                sess.state.header.clone(),
-                old_live,
-                snapshot_to_emit,
-                superseded_child,
-            )
+            (sess.state.header.clone(), old_live, superseded_child)
         };
 
         if let Some(child_ev) = superseded_child {
             self.emit_and_deliver_child_completed(child_ev).await;
-        }
-
-        if let Some(snap) = snapshot_to_emit {
-            let mut env = Envelope::new(
-                new_msg_id(),
-                "session.snapshot",
-                now_rfc3339(),
-                serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
-            );
-            env.node_id = Some(self.inner.config.node_id.clone());
-            self.emit(env);
         }
 
         if let Some(mut live) = old_live {
@@ -1345,7 +1337,7 @@ impl AcpdEngine {
                 deltas: Vec<crate::hub::SessionDelta>,
                 pending: Vec<ApprovalRequestedEvent>,
             },
-            Snapshot(Box<SessionSnapshotEvent>),
+            SnapshotEmitted,
         }
 
         let reply = {
@@ -1360,6 +1352,23 @@ impl AcpdEngine {
             };
             sess.subscribers = sess.subscribers.saturating_add(1);
             sess.touch_activity();
+
+            let emit_snapshot_locked =
+                |sess: &ManagedSession, pending: Vec<ApprovalRequestedEvent>| {
+                    let snapshot = build_session_snapshot(sess, pending);
+                    let mut env = Envelope::new(
+                        new_msg_id(),
+                        "session.snapshot",
+                        now_rfc3339(),
+                        serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
+                    );
+                    env.node_id = Some(self.inner.config.node_id.clone());
+                    env.correlation_id = Some(corr_id.clone());
+                    // Emit while holding the `sessions` lock so no concurrent `session.delta(seq+1)`
+                    // can enqueue ahead of this `session.snapshot(seq)` on the broadcast channel.
+                    self.emit(env);
+                    SubReply::SnapshotEmitted
+                };
 
             if let Some(from_seq) = req.from_seq {
                 match sess.delta_ring.replay_since(from_seq) {
@@ -1379,12 +1388,12 @@ impl AcpdEngine {
                     }
                     ReplayDecision::UpToDate | ReplayDecision::NeedSnapshot => {
                         let pending = self.pending_approvals_for(&req.session_id).await;
-                        SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
+                        emit_snapshot_locked(sess, pending)
                     }
                 }
             } else {
                 let pending = self.pending_approvals_for(&req.session_id).await;
-                SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
+                emit_snapshot_locked(sess, pending)
             }
         };
 
@@ -1410,17 +1419,7 @@ impl AcpdEngine {
                     self.emit_approval_requested(&event);
                 }
             }
-            SubReply::Snapshot(snapshot) => {
-                let mut env = Envelope::new(
-                    new_msg_id(),
-                    "session.snapshot",
-                    now_rfc3339(),
-                    serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
-                );
-                env.node_id = Some(self.inner.config.node_id.clone());
-                env.correlation_id = Some(corr_id);
-                self.emit(env);
-            }
+            SubReply::SnapshotEmitted => {}
         }
     }
 
