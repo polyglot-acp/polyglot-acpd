@@ -19,6 +19,7 @@ Engineering charter and mandatory conventions for human contributors and coding 
 
 Every top-level domain directory and every secondary subdirectory inside `crates/acpd-core/src/` (and each crate root under `crates/`) MUST maintain a `README.md`:
 
+- **Read directory `README.md` first:** Before entering a directory, read its `README.md` (or the nearest ancestor directory's `README.md` if absent) and use it to decide which files to open.
 - **Top-level domain `README.md` (Boundary & Admission Gate):**
   - Defines the **domain scope** and explicit **exclusion boundaries** (what belongs here and what MUST NOT enter this directory).
   - Do **not** enumerate every feature ever added at the top level (exhaustive lists encourage unbounded scope creep); enforce architectural boundaries instead.
