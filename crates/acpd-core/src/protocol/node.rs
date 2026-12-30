@@ -602,9 +602,9 @@ pub struct ApprovalRequestedEvent {
     /// Engine populates normalized permission details when `kind` is `Permission`; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PendingPermissionPayload>,
-    /// Engine populates the interactive question payload when `kind` is `Question`; clients treat it as read-only.
+    /// Engine populates the canonical interactive question payload when `kind` is `Question`; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<Value>,
+    pub question: Option<super::PendingQuestionPayload>,
 }
 
 /// `projects.add` request payload.

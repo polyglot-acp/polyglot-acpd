@@ -10,7 +10,7 @@ use crate::acp::{
 use crate::hub::{
     AgentActivityState, ApprovalDecideRequest, ApprovalKind, ApprovalOutcome,
     ApprovalRequestedEvent, ApprovalResolvedEvent, Envelope, PendingPermissionPayload,
-    SessionStatus, TranscriptDeltaOp,
+    PendingQuestionPayload, SessionStatus, TranscriptDeltaOp,
 };
 use crate::now_rfc3339;
 use crate::providers::grok::{
@@ -356,6 +356,7 @@ impl AcpdEngine {
                         return;
                     }
                 };
+                let question = PendingQuestionPayload::from_elicitation(&parsed, &approval_id);
                 let event = ApprovalRequestedEvent {
                     approval_id: approval_id.clone(),
                     node_id: Some(self.inner.config.node_id.clone()),
@@ -365,7 +366,7 @@ impl AcpdEngine {
                     received_at: now,
                     expires_at: None,
                     permission: None,
-                    question: serde_json::to_value(parsed).ok(),
+                    question: Some(question),
                 };
                 self.register_and_emit_approval(
                     session_id,
@@ -397,6 +398,7 @@ impl AcpdEngine {
                     }
                 };
                 let (elicit, question_keys) = normalize_grok_ask_user_question(&parsed);
+                let question = PendingQuestionPayload::from_elicitation(&elicit, &approval_id);
                 let event = ApprovalRequestedEvent {
                     approval_id: approval_id.clone(),
                     node_id: Some(self.inner.config.node_id.clone()),
@@ -406,7 +408,7 @@ impl AcpdEngine {
                     received_at: now,
                     expires_at: None,
                     permission: None,
-                    question: serde_json::to_value(elicit).ok(),
+                    question: Some(question),
                 };
                 self.register_and_emit_approval(
                     session_id,

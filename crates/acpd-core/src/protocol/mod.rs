@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod branch;
+mod catalog;
 mod command;
 mod hook;
 mod node;
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use self::branch::*;
+pub use self::catalog::*;
 pub use self::command::*;
 pub use self::hook::*;
 pub use self::node::*;

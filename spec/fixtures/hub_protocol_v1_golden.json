@@ -99,10 +99,17 @@
         "seq": 12,
         "entries": [
           {
-            "id": "ent-u1",
-            "timestamp": "2026-12-15T06:00:00Z",
             "type": "user_prompt",
+            "id": "ent-u1",
+            "seq": 0,
+            "timestamp": "2026-12-15T06:00:00Z",
             "text": "Inspect contract tests",
+            "textSlice": {
+              "offsetBytes": 0,
+              "lengthBytes": 22,
+              "totalBytes": 22,
+              "isComplete": true
+            },
             "attachments": [
               {
                 "kind": "image",
@@ -112,30 +119,51 @@
             ]
           },
           {
-            "id": "ent-th1",
-            "timestamp": "2026-12-15T06:00:01Z",
             "type": "thought",
-            "text": "Checking schema alignment.",
+            "id": "ent-th1",
+            "seq": 1,
+            "timestamp": "2026-12-15T06:00:01Z",
             "startedAt": "2026-12-15T06:00:01Z",
             "completedAt": null,
+            "durationMs": null,
+            "details": [
+              {
+                "kind": "thought",
+                "byteSize": 25,
+                "count": 1
+              }
+            ],
+            "detailTag": "live:boot-golden-1:1",
             "agentId": "agy",
             "modelId": "gemini-4-neon"
           },
           {
-            "id": "ent-tc1",
-            "timestamp": "2026-12-15T06:00:02Z",
             "type": "tool_call",
+            "id": "ent-tc1",
+            "seq": 2,
+            "timestamp": "2026-12-15T06:00:02Z",
             "toolCallId": "call-1",
             "title": "Run cargo test",
             "kind": "execute",
             "status": "in_progress",
+            "durationMs": null,
+            "changedFiles": [],
+            "details": [],
+            "detailTag": "live:boot-golden-1:2",
             "agentId": "agy"
           },
           {
-            "id": "ent-a1",
-            "timestamp": "2026-12-15T06:00:03Z",
             "type": "assistant_message",
+            "id": "ent-a1",
+            "seq": 3,
+            "timestamp": "2026-12-15T06:00:03Z",
             "text": "Running checks...",
+            "textSlice": {
+              "offsetBytes": 0,
+              "lengthBytes": 17,
+              "totalBytes": 17,
+              "isComplete": true
+            },
             "isStreaming": true,
             "agentId": "agy",
             "modelId": "gemini-4-neon"
@@ -149,7 +177,11 @@
           }
         ],
         "isQueuePaused": true,
-        "queuePauseReason": "manual"
+        "queuePauseReason": "manual",
+        "totalEntryCount": 4,
+        "hasMoreBefore": false,
+        "nextBeforeCursor": null,
+        "pendingApprovalIds": []
       }
     },
     "session_delta_queue_replace": {
@@ -198,16 +230,34 @@
         "coalesceWindowMs": 16,
         "ops": [
           {
-            "op": "entry_finalize",
+            "op": "thought_patch",
             "entryId": "ent-th1",
-            "completedAt": "2026-12-15T06:00:24Z"
+            "completedAt": "2026-12-15T06:00:24Z",
+            "durationMs": 23000,
+            "details": [
+              {
+                "kind": "thought",
+                "byteSize": 25,
+                "count": 1
+              }
+            ],
+            "detailTag": "sha256:1111222233334444"
           },
           {
             "op": "tool_call_patch",
             "entryId": "ent-tc1",
             "toolCallId": "call-1",
             "status": "completed",
-            "rawOutput": "ok"
+            "durationMs": 23000,
+            "changedFiles": [],
+            "details": [
+              {
+                "kind": "tool_output",
+                "byteSize": 4,
+                "count": 1
+              }
+            ],
+            "detailTag": "sha256:0123456789abcdef"
           },
           {
             "op": "entry_finalize",
@@ -237,11 +287,10 @@
         "receivedAt": "2026-12-15T06:00:30Z",
         "permission": {
           "toolCallId": "call-2",
-          "toolCall": {
-            "toolCallId": "call-2",
-            "title": "Run shell command",
-            "kind": "execute"
-          },
+          "toolName": "run_command",
+          "title": "Run shell command",
+          "kind": "execute",
+          "commandPreview": "cargo test --workspace",
           "options": [
             {
               "optionId": "allow-once",
@@ -253,7 +302,34 @@
               "name": "Reject",
               "kind": "reject_once"
             }
-          ]
+          ],
+          "changedFiles": [],
+          "details": [
+            {
+              "kind": "tool_input",
+              "byteSize": 36,
+              "count": 1
+            }
+          ],
+          "inlineDetail": [
+            {
+              "kind": "tool_input",
+              "partIndex": 0,
+              "partGeneration": "sha256:aaaabbbbccccdddd",
+              "replaced": false,
+              "encoding": "json",
+              "data": "{\"command\":\"cargo test --workspace\"}",
+              "slice": {
+                "offsetBytes": 0,
+                "lengthBytes": 36,
+                "totalBytes": 36,
+                "isComplete": true
+              }
+            }
+          ],
+          "hasMoreDetail": false,
+          "nextDetailCursor": null,
+          "totalDetailBytes": 36
         }
       }
     },
@@ -392,9 +468,16 @@
         "anchorEntryId": "entry-2",
         "previousEpoch": 0,
         "mainlineEpoch": 1,
-        "detachedEntryIds": ["entry-3", "entry-branch-1"],
-        "detachedBranchIds": ["br-1"],
-        "invalidatedHandleKeys": ["main:codex:0"]
+        "detachedEntryIds": [
+          "entry-3",
+          "entry-branch-1"
+        ],
+        "detachedBranchIds": [
+          "br-1"
+        ],
+        "invalidatedHandleKeys": [
+          "main:codex:0"
+        ]
       }
     },
     "session_mainline_undo_reset": {
@@ -446,9 +529,15 @@
         "sessionId": "sess-golden-1",
         "prompt": "Compare architecture trade-offs for acme/demo-app",
         "targets": [
-          { "agentProfileId": "codex" },
-          { "agentProfileId": "agy" },
-          { "agentProfileId": "deepseek" }
+          {
+            "agentProfileId": "codex"
+          },
+          {
+            "agentProfileId": "agy"
+          },
+          {
+            "agentProfileId": "deepseek"
+          }
         ],
         "autoLand": false,
         "fanoutDepth": 0
@@ -588,7 +677,10 @@
         "branchId": "br-codex-1",
         "title": "Perf deep dive",
         "pinned": true,
-        "tags": ["perf", "reviewed"]
+        "tags": [
+          "perf",
+          "reviewed"
+        ]
       }
     },
     "session_branch_restore": {
@@ -641,7 +733,10 @@
       "payload": {
         "nodeId": "node-desktop-1",
         "sessionId": "sess-golden-1",
-        "branchIds": ["br-agy-1", "br-deepseek-1"],
+        "branchIds": [
+          "br-agy-1",
+          "br-deepseek-1"
+        ],
         "switchAdopted": false,
         "summaryTexts": {
           "br-agy-1": "Verified lock-free read path."
@@ -732,10 +827,19 @@
         "anchorEntryId": "entry-u2",
         "previousEpoch": 1,
         "mainlineEpoch": 2,
-        "detachedEntryIds": ["entry-u2", "land_1"],
-        "detachedBranchIds": ["br-u2-1"],
-        "unlandedBranchIds": ["br-u1-1"],
-        "invalidatedHandleKeys": ["main:agy:1"],
+        "detachedEntryIds": [
+          "entry-u2",
+          "land_1"
+        ],
+        "detachedBranchIds": [
+          "br-u2-1"
+        ],
+        "unlandedBranchIds": [
+          "br-u1-1"
+        ],
+        "invalidatedHandleKeys": [
+          "main:agy:1"
+        ],
         "noOp": false
       }
     },
@@ -802,7 +906,10 @@
       "payload": {
         "nodeId": "node-desktop-1",
         "sessionId": "sess-golden-1",
-        "branchIds": ["br-agy-1", "br-deepseek-1"],
+        "branchIds": [
+          "br-agy-1",
+          "br-deepseek-1"
+        ],
         "switchAdopted": false,
         "disposeUpstream": true,
         "landedBy": "user",
@@ -868,7 +975,14 @@
               "modelLabel": "Gemini 4 Neon",
               "summaryOfBranchId": "br-agy-1",
               "landedBy": "user",
-              "mergeGroupId": "mg-golden-0002"
+              "mergeGroupId": "mg-golden-0002",
+              "seq": 5,
+              "textSlice": {
+                "offsetBytes": 0,
+                "lengthBytes": 39,
+                "totalBytes": 39,
+                "isComplete": true
+              }
             }
           },
           {
@@ -892,9 +1006,14 @@
             "anchorEntryId": "entry-u2",
             "previousEpoch": 2,
             "mainlineEpoch": 3,
-            "detachedEntryIds": ["entry-u2", "land_1"],
+            "detachedEntryIds": [
+              "entry-u2",
+              "land_1"
+            ],
             "detachedBranchIds": [],
-            "unlandedBranchIds": ["br-agy-1"]
+            "unlandedBranchIds": [
+              "br-agy-1"
+            ]
           }
         ]
       }
@@ -927,10 +1046,19 @@
                 {
                   "type": "thought",
                   "id": "br_th_1",
+                  "seq": 0,
                   "timestamp": "2026-12-17T04:00:50Z",
-                  "text": "Inspecting recent session metadata before summarizing.",
                   "startedAt": "2026-12-17T04:00:50Z",
                   "completedAt": "2026-12-17T04:00:52Z",
+                  "durationMs": 2000,
+                  "details": [
+                    {
+                      "kind": "thought",
+                      "byteSize": 52,
+                      "count": 1
+                    }
+                  ],
+                  "detailTag": "sha256:5555666677778888",
                   "agentId": "agy",
                   "modelId": "gemini-4-neon",
                   "modelLabel": "Gemini 4 Neon"
@@ -938,14 +1066,27 @@
                 {
                   "type": "tool_call",
                   "id": "br_tc_1",
+                  "seq": 1,
                   "timestamp": "2026-12-17T04:00:53Z",
                   "toolCallId": "call_001",
                   "title": "MCP Tool polyglot_list_sessions",
                   "kind": "execute",
                   "status": "completed",
-                  "agentId": "agy"
+                  "durationMs": 120,
+                  "changedFiles": [],
+                  "details": [],
+                  "detailTag": "empty",
+                  "agentId": "agy",
+                  "toolName": "polyglot_list_sessions"
                 }
-              ]
+              ],
+              "seq": 6,
+              "textSlice": {
+                "offsetBytes": 0,
+                "lengthBytes": 0,
+                "totalBytes": 0,
+                "isComplete": true
+              }
             }
           }
         ]
@@ -984,7 +1125,14 @@
               "trigger": "manual",
               "summary": "Retained protocol contract invariants.",
               "tokensBefore": 180000,
-              "tokensAfter": 24000
+              "tokensAfter": 24000,
+              "seq": 7,
+              "summarySlice": {
+                "offsetBytes": 0,
+                "lengthBytes": 38,
+                "totalBytes": 38,
+                "isComplete": true
+              }
             }
           },
           {
@@ -1174,7 +1322,14 @@
               "childTitle": "Integration Audit Worker",
               "sourceNodeId": "node-worker-2",
               "status": "completed",
-              "summary": "All 14 integration checks passed with zero regressions."
+              "summary": "All 14 integration checks passed with zero regressions.",
+              "seq": 8,
+              "summarySlice": {
+                "offsetBytes": 0,
+                "lengthBytes": 55,
+                "totalBytes": 55,
+                "isComplete": true
+              }
             }
           },
           {
@@ -1187,7 +1342,8 @@
               "childTitle": "Acme Utils CI Audit",
               "sourceNodeId": "node-worker-2",
               "status": "failed",
-              "error": "Build failed: missing lockfile entry for acme-utils."
+              "error": "Build failed: missing lockfile entry for acme-utils.",
+              "seq": 9
             }
           }
         ]
@@ -1234,8 +1390,12 @@
       "payload": {
         "providerId": "grok",
         "workingDirectory": "/repo",
-        "extensionMethods": ["_x.ai/billing"],
-        "optionalExtensionMethods": ["_x.ai/rate_limits"],
+        "extensionMethods": [
+          "_x.ai/billing"
+        ],
+        "optionalExtensionMethods": [
+          "_x.ai/rate_limits"
+        ],
         "promptText": "/status",
         "envOverrides": {
           "NO_COLOR": "1"
@@ -1268,6 +1428,609 @@
         "text": "Run cargo test --workspace",
         "workflowModeName": "review",
         "pauseReason": null
+      }
+    },
+    "session_entries_page_req": {
+      "version": 1,
+      "id": "msg-golden-entries-page-req-1",
+      "type": "session.entries.page",
+      "timestamp": "2026-12-30T10:00:00Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "beforeCursor": {
+          "entrySeq": 12,
+          "textEndByte": null
+        },
+        "maxEntries": 80
+      }
+    },
+    "session_entries_page_res_text_slice": {
+      "version": 1,
+      "id": "msg-golden-entries-page-res-1",
+      "type": "session.entries.page.result",
+      "timestamp": "2026-12-30T10:00:01Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "msg-golden-entries-page-req-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "entries": [
+          {
+            "type": "assistant_message",
+            "id": "ent-long-10",
+            "seq": 10,
+            "timestamp": "2026-12-30T09:58:00Z",
+            "text": "tail chunk of a long assistant reply",
+            "textSlice": {
+              "offsetBytes": 131072,
+              "lengthBytes": 36,
+              "totalBytes": 131108,
+              "isComplete": false
+            },
+            "isStreaming": false,
+            "agentId": "agy",
+            "modelId": "gemini-4-neon"
+          },
+          {
+            "type": "tool_call",
+            "id": "ent-portal-11",
+            "seq": 11,
+            "timestamp": "2026-12-30T09:59:00Z",
+            "toolCallId": "call-portal-1",
+            "title": "Dispatch worker session",
+            "kind": "execute",
+            "status": "completed",
+            "durationMs": 450,
+            "changedFiles": [
+              {
+                "path": "src/lib.rs",
+                "addedLines": 12,
+                "removedLines": 3,
+                "isDeleted": false
+              }
+            ],
+            "details": [
+              {
+                "kind": "tool_input",
+                "byteSize": 256,
+                "count": 1
+              },
+              {
+                "kind": "tool_output",
+                "byteSize": 512,
+                "count": 1
+              }
+            ],
+            "detailTag": "sha256:9999aaaabbbbcccc",
+            "agentId": "agy",
+            "toolName": "polyglot_send_to_session",
+            "portal": {
+              "action": "send_to_session",
+              "outcome": "dispatched",
+              "targetSessionId": "sess-worker-2",
+              "targetNodeId": "node-desktop-1",
+              "targetNodeName": "Desktop A",
+              "targetTitle": "Schema audit"
+            }
+          }
+        ],
+        "totalEntryCount": 12,
+        "hasMoreBefore": true,
+        "nextBeforeCursor": {
+          "entrySeq": 10,
+          "textEndByte": 131072
+        }
+      }
+    },
+    "session_delta_running_patches": {
+      "version": 1,
+      "id": "msg-golden-running-patches-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-30T10:00:02Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "seq": 212,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "local_shell_patch",
+            "entryId": "ent-sh-1",
+            "exitCode": null,
+            "isRunning": true,
+            "durationMs": 1250,
+            "details": [
+              {
+                "kind": "shell_stdout",
+                "byteSize": 4096,
+                "count": 1
+              }
+            ],
+            "detailTag": "live:boot-golden-1:8"
+          },
+          {
+            "op": "tool_call_patch",
+            "entryId": "ent-tc-2",
+            "toolCallId": "call-branch-1",
+            "status": "completed",
+            "durationMs": 320,
+            "changedFiles": [],
+            "details": [
+              {
+                "kind": "tool_output",
+                "byteSize": 180,
+                "count": 1
+              }
+            ],
+            "detailTag": "sha256:abcdef0123456789",
+            "toolName": "polyglot_branch_fanout",
+            "portal": {
+              "action": "branch_fanout",
+              "outcome": "ok",
+              "branches": [
+                {
+                  "branchId": "br-codex-1",
+                  "agentProfileId": "codex",
+                  "title": "Spear pass"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "session_entry_detail_get": {
+      "version": 1,
+      "id": "msg-golden-detail-get-1",
+      "type": "session.entry.detail.get",
+      "timestamp": "2026-12-30T10:00:03Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "target": {
+          "kind": "entry",
+          "entryId": "ent-tc1",
+          "traceEntryId": null
+        },
+        "kinds": [
+          "tool_input",
+          "terminal"
+        ],
+        "cursor": null,
+        "ifNoneMatchTag": "live:boot-golden-1:2"
+      }
+    },
+    "session_entry_detail_res_prefix": {
+      "version": 1,
+      "id": "msg-golden-detail-res-prefix-1",
+      "type": "session.entry.detail.result",
+      "timestamp": "2026-12-30T10:00:04Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "msg-golden-detail-get-1",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "target": {
+          "kind": "entry",
+          "entryId": "ent-tc1",
+          "traceEntryId": null
+        },
+        "detailTag": "live:boot-golden-1:3",
+        "notModified": false,
+        "resetToStart": false,
+        "items": [
+          {
+            "kind": "tool_input",
+            "partIndex": 0,
+            "partGeneration": "sha256:1234567890abcdef",
+            "replaced": false,
+            "encoding": "json",
+            "data": "{\"cmd\":\"cargo test\"}",
+            "slice": {
+              "offsetBytes": 0,
+              "lengthBytes": 20,
+              "totalBytes": 20,
+              "isComplete": true
+            }
+          },
+          {
+            "kind": "terminal",
+            "partIndex": 1,
+            "partGeneration": "live:boot-golden-1:p1",
+            "replaced": false,
+            "terminalId": "term-1",
+            "command": "cargo test",
+            "exitCode": null,
+            "output": "running 12 tests\n",
+            "slice": {
+              "offsetBytes": 0,
+              "lengthBytes": 17,
+              "totalBytes": 4096,
+              "isComplete": false
+            }
+          }
+        ],
+        "hasMore": true,
+        "nextCursor": {
+          "partIndex": 1,
+          "partGeneration": "live:boot-golden-1:p1",
+          "byteOffset": 17
+        }
+      }
+    },
+    "session_entry_detail_res_replaced": {
+      "version": 1,
+      "id": "msg-golden-detail-res-replaced-1",
+      "type": "session.entry.detail.result",
+      "timestamp": "2026-12-30T10:00:05Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "msg-golden-detail-get-2",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "target": {
+          "kind": "entry",
+          "entryId": "ent-tc1",
+          "traceEntryId": null
+        },
+        "detailTag": "live:boot-golden-1:4",
+        "notModified": false,
+        "resetToStart": false,
+        "items": [
+          {
+            "kind": "tool_output",
+            "partIndex": 0,
+            "partGeneration": "live:boot-golden-1:p2",
+            "replaced": true,
+            "encoding": "text",
+            "data": "replaced full summary output",
+            "slice": {
+              "offsetBytes": 0,
+              "lengthBytes": 28,
+              "totalBytes": 28,
+              "isComplete": true
+            }
+          }
+        ],
+        "hasMore": false,
+        "nextCursor": null
+      }
+    },
+    "session_entry_detail_res_diff": {
+      "version": 1,
+      "id": "msg-golden-detail-res-diff-1",
+      "type": "session.entry.detail.result",
+      "timestamp": "2026-12-30T10:00:06Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "msg-golden-detail-get-3",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "target": {
+          "kind": "entry",
+          "entryId": "ent-tc-diff",
+          "traceEntryId": null
+        },
+        "detailTag": "sha256:fedcba9876543210",
+        "notModified": false,
+        "resetToStart": false,
+        "items": [
+          {
+            "kind": "diff",
+            "partIndex": 0,
+            "partGeneration": "sha256:fedcba9876543210",
+            "replaced": false,
+            "path": "src/main.rs",
+            "isDeleted": false,
+            "addedLines": 1,
+            "removedLines": 1,
+            "oldText": "fn main() {}\n",
+            "newText": "fn main() { println!(\"ok\"); }\n",
+            "slice": {
+              "section": "new",
+              "offsetBytes": 0,
+              "lengthBytes": 30,
+              "totalOldBytes": 13,
+              "totalNewBytes": 30,
+              "isComplete": true
+            }
+          }
+        ],
+        "hasMore": false,
+        "nextCursor": null
+      }
+    },
+    "session_entry_detail_res_asset_ref": {
+      "version": 1,
+      "id": "msg-golden-detail-res-asset-1",
+      "type": "session.entry.detail.result",
+      "timestamp": "2026-12-30T10:00:07Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "msg-golden-detail-get-4",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "target": {
+          "kind": "entry",
+          "entryId": "ent-tc-img",
+          "traceEntryId": null
+        },
+        "detailTag": "sha256:a1b2c3d4e5f60718",
+        "notModified": false,
+        "resetToStart": false,
+        "items": [
+          {
+            "kind": "image",
+            "partIndex": 0,
+            "partGeneration": "sha256:a1b2c3d4e5f60718",
+            "replaced": false,
+            "assetId": "img-0",
+            "mimeType": "image/png",
+            "byteSize": 5242880,
+            "width": 1024,
+            "height": 1024,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "source": {
+              "kind": "entry_asset",
+              "sessionId": "sess-golden-1",
+              "entryId": "ent-tc-img",
+              "traceEntryId": null,
+              "assetId": "img-0"
+            }
+          },
+          {
+            "kind": "tool_output",
+            "partIndex": 1,
+            "partGeneration": "sha256:b1c2d3e4f5061728",
+            "replaced": false,
+            "encoding": "json",
+            "data": "{\"image\":{\"$polyglotAssetRef\":\"img-0\"}}",
+            "slice": {
+              "offsetBytes": 0,
+              "lengthBytes": 39,
+              "totalBytes": 39,
+              "isComplete": true
+            }
+          }
+        ],
+        "hasMore": false,
+        "nextCursor": null
+      }
+    },
+    "session_entry_detail_res_approval": {
+      "version": 1,
+      "id": "msg-golden-detail-res-approval-1",
+      "type": "session.entry.detail.result",
+      "timestamp": "2026-12-30T10:00:08Z",
+      "nodeId": "node-desktop-1",
+      "correlationId": "msg-golden-detail-get-5",
+      "payload": {
+        "sessionId": "sess-golden-1",
+        "target": {
+          "kind": "approval",
+          "approvalId": "apr-golden-large-1"
+        },
+        "detailTag": "sha256:0f1e2d3c4b5a6978",
+        "notModified": false,
+        "resetToStart": false,
+        "items": [
+          {
+            "kind": "tool_input",
+            "partIndex": 0,
+            "partGeneration": "sha256:0f1e2d3c4b5a6978",
+            "replaced": false,
+            "encoding": "json",
+            "data": "continued approval arguments page 2",
+            "slice": {
+              "offsetBytes": 196608,
+              "lengthBytes": 35,
+              "totalBytes": 196643,
+              "isComplete": true
+            }
+          }
+        ],
+        "hasMore": false,
+        "nextCursor": null
+      }
+    },
+    "node_file_stream_pull_path": {
+      "version": 1,
+      "id": "msg-golden-stream-pull-path-1",
+      "type": "node.file.stream.pull",
+      "timestamp": "2026-12-30T10:00:09Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "streamId": "stream-path-1",
+        "source": {
+          "kind": "path",
+          "path": "/repo/assets/preview.png",
+          "workspacePath": "/repo"
+        },
+        "maxWidth": 1200,
+        "ifNoneMatch": "\"etag-demo-1\""
+      }
+    },
+    "node_file_stream_pull_entry_asset": {
+      "version": 1,
+      "id": "msg-golden-stream-pull-asset-1",
+      "type": "node.file.stream.pull",
+      "timestamp": "2026-12-30T10:00:10Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "streamId": "stream-asset-1",
+        "source": {
+          "kind": "entry_asset",
+          "sessionId": "sess-golden-1",
+          "entryId": "ent-tc-img",
+          "traceEntryId": null,
+          "assetId": "img-0"
+        },
+        "maxWidth": 1024,
+        "ifNoneMatch": null
+      }
+    },
+    "approval_requested_permission_paginated": {
+      "version": 1,
+      "id": "msg-golden-apr-perm-paged-1",
+      "type": "approval.requested",
+      "timestamp": "2026-12-30T10:00:11Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "approvalId": "apr-golden-large-1",
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "kind": "permission",
+        "receivedAt": "2026-12-30T10:00:11Z",
+        "permission": {
+          "toolCallId": "call-large-edit",
+          "toolName": "write_file",
+          "title": "Write generated schema",
+          "kind": "edit",
+          "commandPreview": "write_file /repo/generated.json",
+          "options": [
+            {
+              "optionId": "allow-once",
+              "name": "Allow once",
+              "kind": "allow_once"
+            },
+            {
+              "optionId": "allow-always",
+              "name": "Allow always",
+              "kind": "allow_always"
+            },
+            {
+              "optionId": "reject-once",
+              "name": "Reject",
+              "kind": "reject_once"
+            }
+          ],
+          "changedFiles": [
+            {
+              "path": "/repo/generated.json",
+              "addedLines": 8000,
+              "removedLines": 0,
+              "isDeleted": false
+            }
+          ],
+          "details": [
+            {
+              "kind": "tool_input",
+              "byteSize": 524288,
+              "count": 1
+            }
+          ],
+          "inlineDetail": [
+            {
+              "kind": "tool_input",
+              "partIndex": 0,
+              "partGeneration": "sha256:0f1e2d3c4b5a6978",
+              "replaced": false,
+              "encoding": "json",
+              "data": "{\"path\":\"/repo/generated.json\",\"content\":\"page 1 excerpt...\"}",
+              "slice": {
+                "offsetBytes": 0,
+                "lengthBytes": 61,
+                "totalBytes": 524288,
+                "isComplete": false
+              }
+            }
+          ],
+          "hasMoreDetail": true,
+          "nextDetailCursor": {
+            "partIndex": 0,
+            "partGeneration": "sha256:0f1e2d3c4b5a6978",
+            "byteOffset": 61
+          },
+          "totalDetailBytes": 524288
+        }
+      }
+    },
+    "approval_requested_question": {
+      "version": 1,
+      "id": "msg-golden-apr-question-1",
+      "type": "approval.requested",
+      "timestamp": "2026-12-30T10:00:12Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "approvalId": "apr-golden-q-1",
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "kind": "question",
+        "receivedAt": "2026-12-30T10:00:12Z",
+        "question": {
+          "id": "elicit-1",
+          "mode": "elicitation_form",
+          "message": "Select deployment target",
+          "url": null,
+          "questions": [
+            {
+              "id": "target_env",
+              "question": "Which environment should be targeted?",
+              "header": "Target",
+              "options": [
+                {
+                  "value": "staging",
+                  "label": "Staging",
+                  "description": "Pre-production verification cluster",
+                  "isRecommended": true
+                },
+                {
+                  "value": "canary",
+                  "label": "Canary",
+                  "description": "Single-instance canary node",
+                  "isRecommended": false
+                }
+              ],
+              "isMultiSelect": false,
+              "allowOther": true,
+              "isSecret": false,
+              "isBoolean": false,
+              "isNumeric": false
+            }
+          ]
+        }
+      }
+    },
+    "approval_requested_cross_session_paginated": {
+      "version": 1,
+      "id": "msg-golden-apr-dispatch-paged-1",
+      "type": "approval.requested",
+      "timestamp": "2026-12-30T10:00:13Z",
+      "nodeId": "node-desktop-1",
+      "payload": {
+        "approvalId": "apr-golden-dispatch-1",
+        "nodeId": "node-desktop-1",
+        "sessionId": "sess-golden-1",
+        "kind": "cross_session_dispatch",
+        "receivedAt": "2026-12-30T10:00:13Z",
+        "crossSessionDispatch": {
+          "id": "disp-1",
+          "callerSessionId": "sess-golden-1",
+          "callerSessionTitle": "Coordinator",
+          "targetSessionId": "sess-worker-2",
+          "targetSessionTitle": "Worker",
+          "targetWorkspacePath": "/repo",
+          "targetProjectName": "demo-app",
+          "prompt": "First page of a long delegated specification...",
+          "promptSlice": {
+            "offsetBytes": 0,
+            "lengthBytes": 47,
+            "totalBytes": 300000,
+            "isComplete": false
+          },
+          "delegationChain": [
+            "sess-golden-1"
+          ],
+          "delegationDepth": 1,
+          "maxDelegationDepth": 4,
+          "isSameProject": true,
+          "willCreateSession": false,
+          "hasMoreDetail": true,
+          "nextDetailCursor": {
+            "partIndex": 0,
+            "partGeneration": "sha256:77889900aabbccdd",
+            "byteOffset": 47
+          },
+          "totalDetailBytes": 300000
+        }
       }
     }
   }
