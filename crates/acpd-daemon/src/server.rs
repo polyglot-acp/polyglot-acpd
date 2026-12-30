@@ -1,6 +1,7 @@
 //! Cross-platform UDS (`AF_UNIX` on Unix and Windows 10/11) and loopback WebSocket server
 //! exposing [`AcpdEngine`] over Polyglot Node/Hub Protocol v1.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,29 +24,129 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 /// Default outbound wire frame byte ceiling (12 MiB UTF-8), strictly below the
-/// Hub's 16 MiB `defaultMaxMessageSize` (`polyglot-server/internal/hub/conn.go:24`).
+/// Hub's 16 MiB `defaultMaxMessageSize` (`polyglot-server/internal/hub/conn.go:28`).
 pub const DEFAULT_MAX_OUTBOUND_FRAME_BYTES: usize = 12 * 1024 * 1024;
+/// Minimum duration an outbound Hub connection must remain stably open alongside
+/// real non-auto-resubscribe business progress before refilling reconnect backoff
+/// (aligned with `polyglot_core`'s `defaultReconnectBackoffResetDelay`).
+pub const DEFAULT_BACKOFF_RESET_STABLE_WINDOW: Duration = Duration::from_secs(60);
 const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
+const MAX_PENDING_BUSINESS_IDS: usize = 256;
 
 #[derive(Debug, Default)]
 struct WsBridgeProgress {
-    business_response_sent: AtomicBool,
-    confirmed_business_progress: AtomicBool,
+    pending_business_ids: Mutex<HashSet<String>>,
+    had_business_progress: AtomicBool,
     close_code: AtomicU16,
     oversize_error: AtomicBool,
+}
+
+impl WsBridgeProgress {
+    fn record_inbound_business_request(&self, env: &Envelope) {
+        if !is_business_inbound_request(&env.message_type) {
+            return;
+        }
+        let key = env
+            .correlation_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(env.id.as_str())
+            .trim();
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.pending_business_ids.lock() {
+            if guard.len() >= MAX_PENDING_BUSINESS_IDS {
+                guard.clear();
+            }
+            guard.insert(key.to_string());
+        }
+    }
+
+    fn observe_outbound_sent(&self, env: &Envelope) {
+        if env.message_type == "error" {
+            return;
+        }
+        if env.message_type == "ack"
+            && env.payload.get("ok").and_then(|v| v.as_bool()) == Some(false)
+        {
+            return;
+        }
+        if let Some(corr) = env.correlation_id.as_deref().map(str::trim) {
+            if !corr.is_empty() {
+                let matched = self
+                    .pending_business_ids
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut guard| guard.remove(corr));
+                if matched {
+                    self.had_business_progress.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        // Only explicit live session/approval stream events count without a correlated
+        // business request; session.snapshot, subscribe acks, and unknown types default false.
+        if matches!(
+            env.message_type.as_str(),
+            "session.delta"
+                | "approval.request"
+                | "approval.requested"
+                | "orchestration.child_completed"
+        ) {
+            self.had_business_progress.store(true, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 struct WsBridgeOutcome {
     close_code: Option<u16>,
     oversize_error: bool,
-    confirmed_business_progress: bool,
+    had_business_progress: bool,
 }
 
-fn is_business_outbound_envelope(message_type: &str) -> bool {
-    !matches!(
+/// Positive allowlist of inbound client/Hub business requests whose replies count
+/// as business progress. Auto-resubscribe (`session.subscribe`), control-plane
+/// lifecycle frames, and all unknown types return `false`.
+fn is_business_inbound_request(message_type: &str) -> bool {
+    matches!(
         message_type,
-        "node.register" | "node.inventory" | "node.heartbeat" | "error"
+        "session.create"
+            | "session.update"
+            | "session.search"
+            | "session.config.set"
+            | "session.switch_provider"
+            | "session.compact"
+            | "session.background_task.cancel"
+            | "session.entries.page"
+            | "session.shell"
+            | "shell.highlight"
+            | "shell.complete"
+            | "session.prompt"
+            | "prompt.send"
+            | "prompt.queue.control"
+            | "approval.decide"
+            | "approval.decision"
+            | "node.sessions.list"
+            | "node.skills.list"
+            | "node.file.read"
+            | "node.file.write"
+            | "session.dispatch"
+            | "orchestration.send_to_session"
+            | "session.mainline.reset"
+            | "session.mainline.undo_reset"
+            | "session.branch.broadcast"
+            | "session.branch.fork"
+            | "session.branch.send"
+            | "session.branch.land"
+            | "session.branch.land_batch"
+            | "session.branch.cancel"
+            | "session.branch.prune"
+            | "session.branch.restore"
+            | "session.branch.update"
+            | "session.branch.peek"
+            | "session.branch.dispose"
     )
 }
 
@@ -145,13 +246,10 @@ async fn serve_hub_peer_internal(
                 match event {
                     Ok(env) => {
                         let out_env = apply_node_id_override(&env, override_ref);
-                        let is_business = is_business_outbound_envelope(&out_env.message_type);
                         match send_envelope_bounded(&outbound_tx, &out_env, DEFAULT_MAX_OUTBOUND_FRAME_BYTES).await {
                             Ok(true) => {
-                                if is_business {
-                                    if let Some(ref tracker) = progress {
-                                        tracker.business_response_sent.store(true, Ordering::Release);
-                                    }
+                                if let Some(ref tracker) = progress {
+                                    tracker.observe_outbound_sent(&out_env);
                                 }
                             }
                             Ok(false) => {
@@ -497,16 +595,7 @@ where
             match msg_res {
                 Ok(Message::Text(text)) => match serde_json::from_str::<Envelope>(&text) {
                     Ok(env) => {
-                        // A subsequent valid inbound frame after we sent a business response
-                        // proves the peer accepted our prior outbound frame without closing.
-                        if reader_progress
-                            .business_response_sent
-                            .load(Ordering::Acquire)
-                        {
-                            reader_progress
-                                .confirmed_business_progress
-                                .store(true, Ordering::Release);
-                        }
+                        reader_progress.record_inbound_business_request(&env);
                         if in_tx.send(env).await.is_err() {
                             break;
                         }
@@ -516,16 +605,6 @@ where
                     }
                 },
                 Ok(Message::Ping(_)) => {
-                    // Receiving a keepalive ping after sending a business response also confirms
-                    // the peer's read loop stayed healthy after ingesting our outbound frame.
-                    if reader_progress
-                        .business_response_sent
-                        .load(Ordering::Acquire)
-                    {
-                        reader_progress
-                            .confirmed_business_progress
-                            .store(true, Ordering::Release);
-                    }
                     // tungstenite already queued the Pong reply; wake writer_task to flush ws_sink.
                     let _ = flush_tx.try_send(());
                 }
@@ -607,13 +686,13 @@ where
     let close_code = (raw_code != 0).then_some(raw_code);
     let oversize_error = progress.oversize_error.load(Ordering::Acquire)
         || close_code == Some(WS_CLOSE_MESSAGE_TOO_BIG);
-    let confirmed_business_progress =
-        !oversize_error && progress.confirmed_business_progress.load(Ordering::Acquire);
+    let had_business_progress =
+        !oversize_error && progress.had_business_progress.load(Ordering::Acquire);
 
     WsBridgeOutcome {
         close_code,
         oversize_error,
-        confirmed_business_progress,
+        had_business_progress,
     }
 }
 
@@ -717,6 +796,27 @@ pub async fn connect_outbound_ws(
     engine: AcpdEngine,
     heartbeat_interval: Duration,
     max_backoff: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    connect_outbound_ws_with_stable_window(
+        hub_ws_url,
+        bearer_token,
+        engine,
+        heartbeat_interval,
+        max_backoff,
+        DEFAULT_BACKOFF_RESET_STABLE_WINDOW,
+        shutdown_rx,
+    )
+    .await
+}
+
+async fn connect_outbound_ws_with_stable_window(
+    hub_ws_url: String,
+    bearer_token: Option<String>,
+    engine: AcpdEngine,
+    heartbeat_interval: Duration,
+    max_backoff: Duration,
+    stable_window: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let initial_backoff = Duration::from_millis(500);
@@ -762,6 +862,7 @@ pub async fn connect_outbound_ws(
         match connect_outcome {
             Ok((ws_stream, _resp)) => {
                 info!(url = %hub_ws_url, "Connected outbound worker to Hub WebSocket");
+                let connected_at = tokio::time::Instant::now();
 
                 let outcome = run_ws_hub_bridge(
                     ws_stream,
@@ -776,24 +877,32 @@ pub async fn connect_outbound_ws(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                let stable_for = connected_at.elapsed();
                 // Long-lived outbound worker reconnects remain unbounded so headless nodes
-                // recover after Hub restarts, but backoff only refills after confirmed
-                // business progress on a non-1009 connection (never on WS open or register).
-                if outcome.confirmed_business_progress && !outcome.oversize_error {
+                // recover after Hub restarts, but backoff only refills when real non-auto-
+                // resubscribe business progress occurred AND the connection stayed stably
+                // open >= 60s AND did not close with an oversize/1009 error.
+                if outcome.had_business_progress
+                    && !outcome.oversize_error
+                    && stable_for >= stable_window
+                {
                     backoff = initial_backoff;
                     warn!(
                         url = %hub_ws_url,
                         close_code = ?outcome.close_code,
+                        stable_ms = stable_for.as_millis() as u64,
                         backoff_ms = backoff.as_millis() as u64,
-                        "Outbound Hub connection closed after confirmed business progress; reconnecting"
+                        "Outbound Hub connection closed after stable business progress; reconnecting"
                     );
                 } else {
                     warn!(
                         url = %hub_ws_url,
                         close_code = ?outcome.close_code,
                         oversize_error = outcome.oversize_error,
+                        had_business_progress = outcome.had_business_progress,
+                        stable_ms = stable_for.as_millis() as u64,
                         backoff_ms = backoff.as_millis() as u64,
-                        "Outbound Hub connection closed without confirmed business progress; backing off"
+                        "Outbound Hub connection closed without stable business progress; backing off"
                     );
                 }
             }
@@ -1721,13 +1830,165 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_worker_backoff_grows_on_proxy_masked_drop_after_unconfirmed_response_and_refills_on_confirmed_progress(
+    async fn outbound_worker_refills_only_after_stable_business_progress_and_ignores_auto_resubscribe_and_unknown_types(
     ) {
         let yaml = include_str!("../../../spec/providers/antigravity.yaml");
         let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
         let engine = AcpdEngine::new(EngineConfig {
             node_id: "worker-progress-refill".to_string(),
             node_name: "Progress Worker".to_string(),
+            manifests: vec![manifest],
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let worker_handle = tokio::spawn(connect_outbound_ws_with_stable_window(
+            format!("ws://{addr}/v1/ws"),
+            None,
+            engine,
+            Duration::from_secs(30),
+            Duration::from_secs(4),
+            Duration::from_millis(120),
+            shutdown_rx,
+        ));
+
+        let mut accept_instants = Vec::new();
+        let mut created_session_id = String::new();
+        for turn in 0..5 {
+            let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            accept_instants.push(tokio::time::Instant::now());
+            let mut ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("accept ws");
+            // Drain register + inventory.
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+
+            match turn {
+                0 => {
+                    // Turn 0: real session.create + ack, but drop immediately (< 120ms stability window) -> 500ms.
+                    let create = Envelope::new(
+                        "create-0",
+                        "session.create",
+                        now_rfc3339(),
+                        json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "Seed" }),
+                    );
+                    ws.send(Message::Text(serde_json::to_string(&create).unwrap()))
+                        .await
+                        .expect("send create");
+                    let ack_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                        .await
+                        .expect("ack timeout")
+                        .expect("ack frame")
+                        .expect("ack ok");
+                    let ack: Envelope = serde_json::from_str(ack_msg.to_text().unwrap()).unwrap();
+                    created_session_id = ack.payload["session"]["id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                }
+                1 => {
+                    // Turn 1: auto-resubscribe (session.subscribe -> session.snapshot) + unknown type,
+                    // held past stability window (>= 120ms) -> MUST NOT refill (backoff grows to 1000ms).
+                    let sub = Envelope::new(
+                        "autosub-1",
+                        "session.subscribe",
+                        now_rfc3339(),
+                        json!({ "nodeId": "worker-progress-refill", "sessionId": created_session_id }),
+                    );
+                    ws.send(Message::Text(serde_json::to_string(&sub).unwrap()))
+                        .await
+                        .expect("send subscribe");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+                    let unknown =
+                        Envelope::new("unk-1", "custom.unknown.probe", now_rfc3339(), json!({}));
+                    ws.send(Message::Text(serde_json::to_string(&unknown).unwrap()))
+                        .await
+                        .expect("send unknown");
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                }
+                2 => {
+                    // Turn 2: real session.create + ack AND held past stability window (>= 120ms)
+                    // with clean non-1009 close -> REFILLS back to 500ms!
+                    let create = Envelope::new(
+                        "create-2",
+                        "session.create",
+                        now_rfc3339(),
+                        json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "Stable" }),
+                    );
+                    ws.send(Message::Text(serde_json::to_string(&create).unwrap()))
+                        .await
+                        .expect("send create");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                }
+                3 => {
+                    // Turn 3: real session.create + ack + held past stability window,
+                    // BUT closed with WS 1009 -> MUST NOT refill!
+                    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+                    let create = Envelope::new(
+                        "create-3",
+                        "session.create",
+                        now_rfc3339(),
+                        json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "TooBig" }),
+                    );
+                    ws.send(Message::Text(serde_json::to_string(&create).unwrap()))
+                        .await
+                        .expect("send create");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let _ = ws
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: std::borrow::Cow::Borrowed("message too big"),
+                        })))
+                        .await;
+                    let _ = ws.close(None).await;
+                }
+                _ => {}
+            }
+            drop(ws);
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
+
+        // Gap after turn 1 (auto-resubscribe + unknown even after 160ms): ~1000ms (plus 160ms dwell).
+        let wait_after_turn1 = accept_instants[2].duration_since(accept_instants[1]);
+        // Gap after turn 2 (real business progress + 160ms dwell): ~500ms (plus 160ms dwell).
+        let wait_after_turn2 = accept_instants[3].duration_since(accept_instants[2]);
+        // Gap after turn 3 (1009 after 160ms dwell): ~1000ms (plus 160ms dwell, did not refill!).
+        let wait_after_turn3 = accept_instants[4].duration_since(accept_instants[3]);
+
+        assert!(
+            wait_after_turn1 >= Duration::from_millis(1000),
+            "auto-resubscribe + unknown type must NOT refill backoff: wait1={wait_after_turn1:?}"
+        );
+        assert!(
+            wait_after_turn2 < Duration::from_millis(950),
+            "stable business progress should refill backoff to ~500ms: wait2={wait_after_turn2:?}"
+        );
+        assert!(
+            wait_after_turn3 >= Duration::from_millis(1000),
+            "WS 1009 must NOT refill backoff even after stable business progress: wait3={wait_after_turn3:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_worker_backoff_grows_on_auto_resubscribe_or_short_lived_business_turns() {
+        let yaml = include_str!("../../../spec/providers/antigravity.yaml");
+        let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "worker-short-stability".to_string(),
+            node_name: "Short Stability Worker".to_string(),
             manifests: vec![manifest],
             ..Default::default()
         })
@@ -1747,8 +2008,10 @@ mod tests {
             shutdown_rx,
         ));
 
+        // 3 turns: each turn opens, receives session.create + ack AND a Ping (less than 60s),
+        // then disconnects immediately. Backoff MUST grow (500ms -> 1000ms) instead of refilling.
         let mut accept_instants = Vec::new();
-        for turn in 0..4 {
+        for turn in 0..3 {
             let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
                 .await
                 .expect("accept timeout")
@@ -1757,65 +2020,48 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(tcp)
                 .await
                 .expect("accept ws");
-            // Drain register + inventory.
-            let _ = ws.next().await;
-            let _ = ws.next().await;
+            let _ = ws.next().await; // register
+            let _ = ws.next().await; // inventory
 
-            // Send session.create and read ack.
             let create = Envelope::new(
-                format!("create-{turn}"),
+                format!("short-create-{turn}"),
                 "session.create",
                 now_rfc3339(),
-                json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "Check" }),
+                json!({ "workspacePath": "/tmp/demo", "agentId": "agy", "title": "Short" }),
             );
             ws.send(Message::Text(serde_json::to_string(&create).unwrap()))
                 .await
                 .expect("send create");
-            let ack_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
                 .await
-                .expect("ack timeout")
-                .expect("ack frame")
-                .expect("ack ok");
-            let ack: Envelope = serde_json::from_str(ack_msg.to_text().unwrap()).unwrap();
-            assert_eq!(ack.message_type, "ack");
+                .expect("ack timeout");
 
-            if turn == 2 {
-                // On turn 2, send a keepalive Ping AFTER receiving ack (and read Pong),
-                // proving the peer accepted our response frame before a clean disconnect.
-                let ping = b"confirm-progress".to_vec();
-                ws.send(Message::Ping(ping.clone()))
-                    .await
-                    .expect("send ping");
-                let pong = tokio::time::timeout(Duration::from_secs(2), async {
-                    loop {
-                        let frame = ws.next().await.expect("ws frame").expect("ws ok");
-                        if matches!(frame, Message::Pong(_)) {
-                            return frame;
-                        }
-                    }
-                })
+            // Even with a Ping right after ack, connection stayed open < 60s -> MUST NOT refill!
+            let ping = b"short-ping".to_vec();
+            ws.send(Message::Ping(ping.clone()))
                 .await
-                .expect("pong timeout");
-                assert_eq!(pong, Message::Pong(ping));
-            }
-            // Abruptly drop socket (simulating proxy-masked 1006 on turns 0 & 1, clean drop on turn 2).
+                .expect("send ping");
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = ws.next().await.expect("ws frame").expect("ws ok");
+                    if matches!(frame, Message::Pong(_)) {
+                        return;
+                    }
+                }
+            })
+            .await;
+
             drop(ws);
         }
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
 
-        let gap_after_turn0 = accept_instants[1].duration_since(accept_instants[0]); // ~500ms
-        let gap_after_turn1 = accept_instants[2].duration_since(accept_instants[1]); // ~1000ms (no confirmation!)
-        let gap_after_turn2 = accept_instants[3].duration_since(accept_instants[2]); // ~500ms (refilled after confirmed progress!)
-
+        let gap1 = accept_instants[1].duration_since(accept_instants[0]);
+        let gap2 = accept_instants[2].duration_since(accept_instants[1]);
         assert!(
-            gap_after_turn1 >= Duration::from_millis(850),
-            "unconfirmed response followed by abrupt drop must NOT refill backoff: g0={gap_after_turn0:?}, g1={gap_after_turn1:?}"
-        );
-        assert!(
-            gap_after_turn2 < Duration::from_millis(850),
-            "confirmed business progress followed by non-1009 drop should refill backoff to 500ms: g1={gap_after_turn1:?}, g2={gap_after_turn2:?}"
+            gap2 >= Duration::from_millis(850),
+            "short-lived (< 60s) business turn must NOT refill backoff: gap1={gap1:?}, gap2={gap2:?}"
         );
     }
 }
