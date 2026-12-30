@@ -1856,7 +1856,107 @@ pub(super) fn build_handoff_summary_for_branch(
     Some(sections.join("\n"))
 }
 
+/// Bounded slice of session transcript entries cloned for a single `session.entries.page`
+/// response without cloning the full session history (`ADR 0007`).
+#[derive(Debug, Clone)]
+pub struct SessionEntriesWindow {
+    /// Total number of transcript entries currently stored in the session.
+    pub total_entry_count: u64,
+    /// Zero-based global sequence index of `entries[0]`.
+    pub base_seq: u64,
+    /// Cloned entries covering `[base_seq .. base_seq + entries.len())`.
+    pub entries: Vec<TranscriptEntry>,
+}
+
 impl AcpdEngine {
+    /// Returns `true` if `session_id` currently exists in memory without cloning any entries.
+    pub async fn session_exists(&self, session_id: &str) -> bool {
+        let map = self.inner.sessions.lock().await;
+        map.contains_key(session_id)
+    }
+
+    /// Registers a subscriber and updates activity timestamp for `session_id` when the transport
+    /// boundary serves a same-connection `session.subscribe(fromSeq)` reply directly.
+    pub async fn register_session_subscriber(&self, session_id: &str) -> bool {
+        let mut map = self.inner.sessions.lock().await;
+        let Some(sess) = map.get_mut(session_id) else {
+            return false;
+        };
+        sess.subscribers = sess.subscribers.saturating_add(1);
+        sess.touch_activity();
+        true
+    }
+
+    /// Clones only the bounded window of transcript entries required to satisfy a single
+    /// `session.entries.page` request (at most `max_entries` entries, or 1 entry when resuming
+    /// a multi-page prose slice), avoiding full-session cloning (`ADR 0007`).
+    pub async fn session_entries_page_window(
+        &self,
+        session_id: &str,
+        before_cursor: Option<&crate::hub::CatalogPageCursor>,
+        max_entries: u32,
+    ) -> Option<Result<SessionEntriesWindow, crate::hub::CatalogErrorCode>> {
+        let map = self.inner.sessions.lock().await;
+        let sess = map.get(session_id)?;
+        let entries = &sess.state.entries;
+        let total = entries.len() as u64;
+        let limit = max_entries.clamp(1, crate::catalog_pager::HARD_CATALOG_PAGE_MAX_ENTRIES);
+
+        if let Some(cur) = before_cursor {
+            match cur.text_end_byte {
+                None => {
+                    if cur.entry_seq > total {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    }
+                    let end = cur.entry_seq as usize;
+                    let start = end.saturating_sub(limit as usize);
+                    return Some(Ok(SessionEntriesWindow {
+                        total_entry_count: total,
+                        base_seq: start as u64,
+                        entries: entries[start..end].to_vec(),
+                    }));
+                }
+                Some(end_byte) => {
+                    let Ok(idx) = usize::try_from(cur.entry_seq) else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    let Some(entry) = entries.get(idx) else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    let prose = match entry {
+                        TranscriptEntry::UserPrompt { text, .. }
+                        | TranscriptEntry::AssistantMessage { text, .. } => Some(text.as_str()),
+                        TranscriptEntry::Compaction { summary, .. }
+                        | TranscriptEntry::ChildCompletion { summary, .. } => summary.as_deref(),
+                        _ => None,
+                    };
+                    let Some(prose) = prose else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    let Ok(end) = usize::try_from(end_byte) else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    if end == 0 || end > prose.len() || !prose.is_char_boundary(end) {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    }
+                    return Some(Ok(SessionEntriesWindow {
+                        total_entry_count: total,
+                        base_seq: idx as u64,
+                        entries: vec![entry.clone()],
+                    }));
+                }
+            }
+        }
+
+        let end = entries.len();
+        let start = end.saturating_sub(limit as usize);
+        Some(Ok(SessionEntriesWindow {
+            total_entry_count: total,
+            base_seq: start as u64,
+            entries: entries[start..end].to_vec(),
+        }))
+    }
+
     /// Returns a cloned snapshot of all transcript entries and the session workspace path
     /// for wire pagination and on-demand detail/asset reads (`ADR 0007`).
     pub async fn session_entries_snapshot(

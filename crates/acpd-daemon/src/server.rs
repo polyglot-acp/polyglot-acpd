@@ -1,7 +1,7 @@
 //! Cross-platform UDS (`AF_UNIX` on Unix and Windows 10/11) and loopback WebSocket server
 //! exposing [`AcpdEngine`] over Polyglot Node/Hub Protocol v1.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -178,6 +178,110 @@ pub async fn serve_hub_peer(
     .await;
 }
 
+/// Outbound data-plane frame carrying per-session ordering metadata so a queued
+/// `session.snapshot` for session `S` is always written before any subsequent `session.delta`
+/// for session `S`, without blocking Ping/Pong, urgent control/approval frames, or other sessions.
+#[derive(Debug, Clone)]
+pub(crate) enum OutboundDataFrame {
+    SessionSnapshot { session_id: String, payload: String },
+    SessionDelta { session_id: String, payload: String },
+    Page { payload: String },
+}
+
+#[derive(Debug)]
+enum QueuedPage {
+    Snapshot {
+        session_id: String,
+        payload: String,
+        trailing_deltas: VecDeque<String>,
+    },
+    Other {
+        payload: String,
+    },
+}
+
+/// Hard upper bound on frames buffered inside [`OutboundFrameScheduler`] so draining `data_rx`
+/// never bypasses the `mpsc::channel(256)` backpressure ceiling under slow-consumer conditions.
+const MAX_SCHEDULER_BUFFERED_FRAMES: usize = 256;
+
+/// Deterministic per-session outbound frame scheduler (`ADR 0007 §4.4`):
+/// - Same-session deltas arriving after a queued `session.snapshot` attach to that snapshot's
+///   barrier and are released strictly after the snapshot is popped (and before any later
+///   snapshot for the same session).
+/// - Deltas for other sessions with no queued snapshot proceed immediately without head-of-line
+///   blocking.
+#[derive(Debug, Default)]
+pub(crate) struct OutboundFrameScheduler {
+    ready_deltas: VecDeque<String>,
+    pages: VecDeque<QueuedPage>,
+    total_buffered: usize,
+}
+
+impl OutboundFrameScheduler {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_buffered == 0
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.total_buffered
+    }
+
+    pub(crate) fn push(&mut self, frame: OutboundDataFrame) {
+        self.total_buffered = self.total_buffered.saturating_add(1);
+        match frame {
+            OutboundDataFrame::SessionSnapshot {
+                session_id,
+                payload,
+            } => {
+                self.pages.push_back(QueuedPage::Snapshot {
+                    session_id,
+                    payload,
+                    trailing_deltas: VecDeque::new(),
+                });
+            }
+            OutboundDataFrame::Page { payload } => {
+                self.pages.push_back(QueuedPage::Other { payload });
+            }
+            OutboundDataFrame::SessionDelta {
+                session_id,
+                payload,
+            } => {
+                if let Some(QueuedPage::Snapshot {
+                    trailing_deltas, ..
+                }) = self.pages.iter_mut().rev().find(|p| {
+                    matches!(p, QueuedPage::Snapshot { session_id: sid, .. } if sid == &session_id)
+                }) {
+                    trailing_deltas.push_back(payload);
+                } else {
+                    self.ready_deltas.push_back(payload);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn pop_next(&mut self) -> Option<String> {
+        if let Some(delta) = self.ready_deltas.pop_front() {
+            self.total_buffered = self.total_buffered.saturating_sub(1);
+            return Some(delta);
+        }
+        match self.pages.pop_front()? {
+            QueuedPage::Snapshot {
+                payload,
+                trailing_deltas,
+                ..
+            } => {
+                self.total_buffered = self.total_buffered.saturating_sub(1);
+                self.ready_deltas.extend(trailing_deltas);
+                Some(payload)
+            }
+            QueuedPage::Other { payload } => {
+                self.total_buffered = self.total_buffered.saturating_sub(1);
+                Some(payload)
+            }
+        }
+    }
+}
+
 /// Runs the Hub Protocol v1 session bridge for one connected peer, optionally overriding the
 /// announced `nodeId` on outbound envelopes (used by managed runtimes such as AWS Bedrock
 /// AgentCore Runtime where each session binds dynamically via request headers).
@@ -194,11 +298,35 @@ pub async fn serve_hub_peer_with_node_id(
         .unwrap_or_else(|| engine.node_id())
         .to_string();
     let http_target = resolve_hub_http_upload_target(None, None, effective_node_id);
+    let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataFrame>(256);
+    let forward_tx = outbound_tx.clone();
+    let forward_task = tokio::spawn(async move {
+        let mut scheduler = OutboundFrameScheduler::default();
+        loop {
+            if scheduler.is_empty() {
+                match data_rx.recv().await {
+                    Some(frame) => scheduler.push(frame),
+                    None => break,
+                }
+            }
+            while scheduler.len() < MAX_SCHEDULER_BUFFERED_FRAMES {
+                match data_rx.try_recv() {
+                    Ok(frame) => scheduler.push(frame),
+                    Err(_) => break,
+                }
+            }
+            if let Some(payload) = scheduler.pop_next() {
+                if forward_tx.send(payload).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
     serve_hub_peer_internal(
         engine,
         inbound_rx,
-        outbound_tx.clone(),
         outbound_tx,
+        data_tx,
         heartbeat_interval,
         shutdown_rx,
         node_id_override,
@@ -206,6 +334,7 @@ pub async fn serve_hub_peer_with_node_id(
         http_target,
     )
     .await;
+    let _ = forward_task.await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -213,7 +342,7 @@ async fn serve_hub_peer_internal(
     engine: AcpdEngine,
     mut inbound_rx: mpsc::Receiver<Envelope>,
     control_tx: mpsc::Sender<String>,
-    page_tx: mpsc::Sender<String>,
+    data_tx: mpsc::Sender<OutboundDataFrame>,
     heartbeat_interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
     node_id_override: Option<String>,
@@ -256,15 +385,18 @@ async fn serve_hub_peer_internal(
                     std::future::pending::<()>().await;
                 }
             } => {
-                let flushed = catalog_bridge.flush_due_throttled(tokio::time::Instant::now());
+                let flushed = catalog_bridge
+                    .flush_due_throttled(&engine, tokio::time::Instant::now())
+                    .await;
                 if emit_routed_frames(
                     RoutedFrames {
-                        control_frames: flushed,
+                        control_frames: Vec::new(),
+                        delta_frames: flushed,
                         page_frames: Vec::new(),
                     },
                     override_ref,
                     &control_tx,
-                    &page_tx,
+                    &data_tx,
                     progress.as_ref(),
                 )
                 .await
@@ -290,7 +422,7 @@ async fn serve_hub_peer_internal(
                                     routed,
                                     override_ref,
                                     &control_tx,
-                                    &page_tx,
+                                    &data_tx,
                                     progress.as_ref(),
                                 )
                                 .await
@@ -337,7 +469,7 @@ async fn serve_hub_peer_internal(
                             routed,
                             override_ref,
                             &control_tx,
-                            &page_tx,
+                            &data_tx,
                             progress.as_ref(),
                         )
                         .await
@@ -381,7 +513,7 @@ async fn emit_routed_frames(
     routed: RoutedFrames,
     override_ref: Option<&str>,
     control_tx: &mpsc::Sender<String>,
-    page_tx: &mpsc::Sender<String>,
+    data_tx: &mpsc::Sender<OutboundDataFrame>,
     progress: Option<&Arc<WsBridgeProgress>>,
 ) -> Result<(), ()> {
     for env in routed.control_frames {
@@ -400,7 +532,20 @@ async fn emit_routed_frames(
     for env in routed.page_frames {
         let out_env = apply_node_id_override(&env, override_ref);
         let limit = outbound_frame_limit_bytes(&out_env.message_type);
-        match send_envelope_bounded(page_tx, &out_env, limit).await {
+        match send_data_envelope_bounded(control_tx, data_tx, &out_env, limit, false).await {
+            Ok(true) => {
+                if let Some(tracker) = progress {
+                    tracker.observe_outbound_sent(&out_env);
+                }
+            }
+            Ok(false) => {}
+            Err(()) => return Err(()),
+        }
+    }
+    for env in routed.delta_frames {
+        let out_env = apply_node_id_override(&env, override_ref);
+        let limit = outbound_frame_limit_bytes(&out_env.message_type);
+        match send_data_envelope_bounded(control_tx, data_tx, &out_env, limit, true).await {
             Ok(true) => {
                 if let Some(tracker) = progress {
                     tracker.observe_outbound_sent(&out_env);
@@ -411,6 +556,89 @@ async fn emit_routed_frames(
         }
     }
     Ok(())
+}
+
+async fn send_data_envelope_bounded(
+    error_tx: &mpsc::Sender<String>,
+    data_tx: &mpsc::Sender<OutboundDataFrame>,
+    env: &Envelope,
+    max_frame_bytes: usize,
+    is_delta: bool,
+) -> Result<bool, ()> {
+    let encoded = serde_json::to_string(env).map_err(|_| ())?;
+    if encoded.len() > max_frame_bytes {
+        let session_id = extract_envelope_session_id(env);
+        warn!(
+            message_type = %env.message_type,
+            session_id = ?session_id,
+            bytes = encoded.len(),
+            max_bytes = max_frame_bytes,
+            "Blocked oversized outbound Hub envelope"
+        );
+        if env.correlation_id.is_some()
+            || matches!(
+                env.message_type.as_str(),
+                "session.snapshot" | "session.entries.page.result" | "session.entry.detail.result"
+            )
+        {
+            let mut err_env = Envelope::new(
+                format!("err-{}", env.id),
+                "error",
+                now_rfc3339(),
+                serde_json::json!({
+                    "code": "payload_too_large",
+                    "message": format!(
+                        "Outbound {} frame ({} UTF-8 bytes) exceeds maximum allowed size ({} bytes)",
+                        env.message_type,
+                        encoded.len(),
+                        max_frame_bytes
+                    ),
+                    "sessionId": session_id,
+                    "bytes": encoded.len(),
+                    "maxBytes": max_frame_bytes,
+                }),
+            );
+            err_env.correlation_id = env.correlation_id.clone();
+            err_env.node_id = env.node_id.clone();
+            if let Ok(err_encoded) = serde_json::to_string(&err_env) {
+                if err_encoded.len() <= max_frame_bytes {
+                    error_tx.send(err_encoded).await.map_err(|_| ())?;
+                }
+            }
+        }
+        return Ok(false);
+    }
+    let item = if is_delta {
+        OutboundDataFrame::SessionDelta {
+            session_id: extract_envelope_session_id(env)
+                .unwrap_or_default()
+                .to_string(),
+            payload: encoded,
+        }
+    } else if env.message_type == "session.snapshot" {
+        OutboundDataFrame::SessionSnapshot {
+            session_id: extract_envelope_session_id(env)
+                .unwrap_or_default()
+                .to_string(),
+            payload: encoded,
+        }
+    } else {
+        OutboundDataFrame::Page { payload: encoded }
+    };
+    data_tx.send(item).await.map_err(|_| ())?;
+    Ok(true)
+}
+
+fn extract_envelope_session_id(env: &Envelope) -> Option<&str> {
+    env.payload
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            env.payload
+                .get("header")
+                .and_then(|h| h.get("id"))
+                .and_then(|v| v.as_str())
+        })
 }
 
 fn normalize_inbound_for_node_id_override(
@@ -722,7 +950,7 @@ where
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let (in_tx, in_rx) = mpsc::channel::<Envelope>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<String>(256);
-    let (page_tx, mut page_rx) = mpsc::channel::<String>(64);
+    let (data_tx, mut data_rx) = mpsc::channel::<OutboundDataFrame>(256);
     let (flush_tx, mut flush_rx) = mpsc::channel::<()>(32);
     let progress = Arc::new(WsBridgeProgress::default());
     let reader_progress = Arc::clone(&progress);
@@ -772,50 +1000,115 @@ where
         }
     });
 
-    // Strict 3-lane biased writer (`ADR 0007 §2.4`):
-    // RFC 6455 Pong flush > control/heartbeat/approval/delta > single-lane 256 KiB pages.
+    // Strict 3-lane biased writer (`ADR 0007 §2.4, §4.4`):
+    // 1. RFC 6455 Pong flush (highest)
+    // 2. Urgent control frames (heartbeat, register, ack, error, approval.*)
+    // 3. Per-session ordered data scheduler (snapshot strictly precedes subsequent same-session
+    //    deltas while unblocked deltas from other sessions proceed without head-of-line blocking)
     let writer_task = tokio::spawn(async move {
+        let mut scheduler = OutboundFrameScheduler::default();
+        let mut control_closed = false;
+        let mut data_closed = false;
+
         loop {
-            tokio::select! {
-                biased;
-                maybe_flush = flush_rx.recv() => {
-                    match maybe_flush {
-                        Some(()) => {
-                            if let Err(err) = ws_sink.flush().await {
-                                if matches!(err, WsError::Capacity(_)) {
-                                    writer_progress.oversize_error.store(true, Ordering::Release);
+            if scheduler.is_empty() {
+                tokio::select! {
+                    biased;
+                    maybe_flush = flush_rx.recv() => {
+                        match maybe_flush {
+                            Some(()) => {
+                                if let Err(err) = ws_sink.flush().await {
+                                    if matches!(err, WsError::Capacity(_)) {
+                                        writer_progress.oversize_error.store(true, Ordering::Release);
+                                    }
+                                    break;
                                 }
-                                break;
                             }
+                            None => break,
                         }
-                        None => break,
+                    }
+                    maybe_ctrl = control_rx.recv(), if !control_closed => {
+                        match maybe_ctrl {
+                            Some(payload) => {
+                                if let Err(err) = ws_sink.send(Message::Text(payload)).await {
+                                    if matches!(err, WsError::Capacity(_)) {
+                                        writer_progress.oversize_error.store(true, Ordering::Release);
+                                    }
+                                    break;
+                                }
+                            }
+                            None => control_closed = true,
+                        }
+                    }
+                    maybe_data = data_rx.recv(), if !data_closed => {
+                        match maybe_data {
+                            Some(frame) => scheduler.push(frame),
+                            None => data_closed = true,
+                        }
+                    }
+                    else => break,
+                }
+                if scheduler.is_empty() {
+                    if control_closed && data_closed {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Always give Pong flushes and urgent control frames immediate priority between writes.
+            if let Ok(()) = flush_rx.try_recv() {
+                if let Err(err) = ws_sink.flush().await {
+                    if matches!(err, WsError::Capacity(_)) {
+                        writer_progress
+                            .oversize_error
+                            .store(true, Ordering::Release);
+                    }
+                    break;
+                }
+                continue;
+            }
+            if !control_closed {
+                match control_rx.try_recv() {
+                    Ok(payload) => {
+                        if let Err(err) = ws_sink.send(Message::Text(payload)).await {
+                            if matches!(err, WsError::Capacity(_)) {
+                                writer_progress
+                                    .oversize_error
+                                    .store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => control_closed = true,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+            }
+
+            // Drain queued data frames up to the bounded scheduler cap so per-session snapshot
+            // barriers see pending items while preserving mpsc::channel backpressure.
+            if !data_closed {
+                while scheduler.len() < MAX_SCHEDULER_BUFFERED_FRAMES {
+                    match data_rx.try_recv() {
+                        Ok(frame) => scheduler.push(frame),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            data_closed = true;
+                            break;
+                        }
                     }
                 }
-                maybe_ctrl = control_rx.recv() => {
-                    match maybe_ctrl {
-                        Some(payload) => {
-                            if let Err(err) = ws_sink.send(Message::Text(payload)).await {
-                                if matches!(err, WsError::Capacity(_)) {
-                                    writer_progress.oversize_error.store(true, Ordering::Release);
-                                }
-                                break;
-                            }
-                        }
-                        None => break,
+            }
+
+            if let Some(payload) = scheduler.pop_next() {
+                if let Err(err) = ws_sink.send(Message::Text(payload)).await {
+                    if matches!(err, WsError::Capacity(_)) {
+                        writer_progress
+                            .oversize_error
+                            .store(true, Ordering::Release);
                     }
-                }
-                maybe_page = page_rx.recv() => {
-                    match maybe_page {
-                        Some(payload) => {
-                            if let Err(err) = ws_sink.send(Message::Text(payload)).await {
-                                if matches!(err, WsError::Capacity(_)) {
-                                    writer_progress.oversize_error.store(true, Ordering::Release);
-                                }
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
+                    break;
                 }
             }
         }
@@ -826,7 +1119,7 @@ where
         engine,
         in_rx,
         control_tx,
-        page_tx,
+        data_tx,
         heartbeat_interval,
         shutdown_rx,
         node_id_override,
@@ -2547,5 +2840,192 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
+    }
+
+    #[test]
+    fn outbound_scheduler_orders_same_session_snapshot_before_delta_without_blocking_other_sessions(
+    ) {
+        let mut sched = OutboundFrameScheduler::default();
+
+        // Session A queues snapshot(10), then delta(11), while Session B concurrently emits delta(1),
+        // then Session A queues a second snapshot(12) followed by delta(13).
+        sched.push(OutboundDataFrame::SessionSnapshot {
+            session_id: "sess-a".to_string(),
+            payload: "snap-a-10".to_string(),
+        });
+        sched.push(OutboundDataFrame::SessionDelta {
+            session_id: "sess-a".to_string(),
+            payload: "delta-a-11".to_string(),
+        });
+        sched.push(OutboundDataFrame::SessionDelta {
+            session_id: "sess-b".to_string(),
+            payload: "delta-b-1".to_string(),
+        });
+        sched.push(OutboundDataFrame::SessionSnapshot {
+            session_id: "sess-a".to_string(),
+            payload: "snap-a-12".to_string(),
+        });
+        sched.push(OutboundDataFrame::SessionDelta {
+            session_id: "sess-a".to_string(),
+            payload: "delta-a-13".to_string(),
+        });
+
+        let mut emitted = Vec::new();
+        while let Some(p) = sched.pop_next() {
+            emitted.push(p);
+        }
+
+        // Session B's delta must not be blocked by Session A's snapshot.
+        assert_eq!(emitted[0], "delta-b-1");
+        // For Session A, snapshot 10 precedes delta 11, which precedes snapshot 12, which precedes delta 13.
+        let sess_a_only: Vec<&str> = emitted
+            .iter()
+            .filter(|s| s.contains("-a-"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            sess_a_only,
+            vec!["snap-a-10", "delta-a-11", "snap-a-12", "delta-a-13"]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_concurrent_snapshot_and_delta_preserve_strict_last_plus_one_order_with_zero_resyncs(
+    ) {
+        let engine = AcpdEngine::new(EngineConfig {
+            node_id: "node-order-e2e".to_string(),
+            node_name: "Order E2E".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("engine");
+
+        let sid = "sess-order-e2e";
+        engine
+            .handle_envelope(Envelope::new(
+                "h-ord",
+                "session.hydrate",
+                now_rfc3339(),
+                json!({
+                    "sessionId": sid,
+                    "agentId": "agy",
+                    "workspacePath": "/tmp/synth-ws",
+                    "title": "Order Session",
+                    "initialSeq": 10,
+                    "entries": [
+                        {
+                            "type": "user_prompt",
+                            "id": "u-0",
+                            "timestamp": "2026-12-30T10:00:00Z",
+                            "text": "hello"
+                        }
+                    ]
+                }),
+            ))
+            .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv_engine = engine.clone();
+        let srv_handle = tokio::spawn(async move {
+            let _ = serve_ws(listener, srv_engine, Duration::from_secs(60), shutdown_rx).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws"))
+            .await
+            .unwrap();
+
+        // Drain initial node.register and node.inventory.
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+
+        // Send session.subscribe, then immediately update session title to emit a concurrent delta.
+        let sub_env = Envelope::new(
+            "sub-ord-1",
+            "session.subscribe",
+            now_rfc3339(),
+            json!({ "sessionId": sid }),
+        );
+        let upd_env = Envelope::new(
+            "upd-ord-1",
+            "session.update",
+            now_rfc3339(),
+            json!({ "sessionId": sid, "title": "Updated Title After Subscribe" }),
+        );
+        ws.send(Message::Text(serde_json::to_string(&sub_env).unwrap()))
+            .await
+            .unwrap();
+        ws.send(Message::Text(serde_json::to_string(&upd_env).unwrap()))
+            .await
+            .unwrap();
+
+        // Strict last+1 receiver over real WebSocket frames.
+        let mut saw_snapshot = false;
+        let mut saw_delta = false;
+        let mut last_seq = 0u64;
+        let mut resyncs = 0usize;
+        let mut final_title = String::new();
+
+        for _ in 0..8 {
+            let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            else {
+                break;
+            };
+            let Ok(text) = msg.to_text() else {
+                continue;
+            };
+            let env: Envelope = serde_json::from_str(text).unwrap();
+            match env.message_type.as_str() {
+                "session.snapshot" => {
+                    saw_snapshot = true;
+                    last_seq = env.payload["seq"].as_u64().unwrap();
+                    if let Some(t) = env.payload["header"]["title"].as_str() {
+                        final_title = t.to_string();
+                    }
+                }
+                "session.delta" => {
+                    saw_delta = true;
+                    assert!(
+                        saw_snapshot,
+                        "same-session delta must NEVER arrive before queued session.snapshot"
+                    );
+                    let seq = env.payload["seq"].as_u64().unwrap();
+                    if seq != last_seq + 1 {
+                        resyncs += 1;
+                    } else {
+                        last_seq = seq;
+                    }
+                    if let Some(ops) = env.payload["ops"].as_array() {
+                        for op in ops {
+                            if op["op"] == "session_meta_update" {
+                                if let Some(t) = op["title"].as_str() {
+                                    final_title = t.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if saw_snapshot && (saw_delta || final_title == "Updated Title After Subscribe") {
+                break;
+            }
+        }
+
+        assert!(saw_snapshot, "must receive baseline session.snapshot");
+        assert_eq!(resyncs, 0, "strict last+1 receiver must have 0 resyncs");
+        assert_eq!(
+            final_title, "Updated Title After Subscribe",
+            "final client title must match authoritative node state"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle).await;
     }
 }

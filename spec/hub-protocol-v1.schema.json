@@ -7198,6 +7198,18 @@
         "isNumeric": {
           "type": "boolean",
           "default": false
+        },
+        "noteFieldId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "otherSentinelValue": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -9228,11 +9240,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": {
-              "type": "string",
-              "enum": [
-                "tool_input",
-                "tool_output"
-              ]
+              "const": "tool_input"
             },
             "partIndex": {
               "type": "integer",
@@ -9244,6 +9252,57 @@
             "replaced": {
               "type": "boolean",
               "description": "True when cursor.partGeneration did not match the current part generation and the Node restarted this part from byteOffset 0."
+            },
+            "encoding": {
+              "type": "string",
+              "enum": [
+                "json",
+                "text"
+              ]
+            },
+            "data": {
+              "type": "string"
+            },
+            "slice": {
+              "$ref": "#/$defs/TextByteSlice"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "partIndex",
+            "partGeneration",
+            "replaced",
+            "origin",
+            "encoding",
+            "data",
+            "slice"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "tool_output"
+            },
+            "partIndex": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "partGeneration": {
+              "$ref": "#/$defs/OpaquePartGeneration"
+            },
+            "replaced": {
+              "type": "boolean",
+              "description": "True when cursor.partGeneration did not match the current part generation and the Node restarted this part from byteOffset 0."
+            },
+            "origin": {
+              "type": "string",
+              "enum": [
+                "raw_output",
+                "content_text"
+              ],
+              "description": "Source field of this tool_output part so consumers and cloud archival preserve content[] text blocks versus rawOutput losslessly."
             },
             "encoding": {
               "type": "string",

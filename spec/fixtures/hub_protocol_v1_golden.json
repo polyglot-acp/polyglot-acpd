@@ -1682,6 +1682,7 @@
             "partIndex": 0,
             "partGeneration": "live:boot-golden-1:p2",
             "replaced": true,
+            "origin": "content_text",
             "encoding": "text",
             "data": "replaced full summary output",
             "slice": {
@@ -1781,6 +1782,7 @@
             "partIndex": 1,
             "partGeneration": "sha256:b1c2d3e4f5061728",
             "replaced": false,
+            "origin": "raw_output",
             "encoding": "json",
             "data": "{\"image\":{\"$polyglotAssetRef\":\"img-0\"}}",
             "slice": {
@@ -1981,6 +1983,8 @@
               ],
               "isMultiSelect": false,
               "allowOther": true,
+              "noteFieldId": "target_env__other",
+              "otherSentinelValue": "None of the above",
               "isSecret": false,
               "isBoolean": false,
               "isNumeric": false

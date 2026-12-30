@@ -10,7 +10,7 @@ use crate::acp::{
 use crate::hub::{
     AgentActivityState, ApprovalDecideRequest, ApprovalKind, ApprovalOutcome,
     ApprovalRequestedEvent, ApprovalResolvedEvent, Envelope, PendingPermissionPayload,
-    PendingQuestionPayload, SessionStatus, TranscriptDeltaOp,
+    SessionStatus, TranscriptDeltaOp,
 };
 use crate::now_rfc3339;
 use crate::providers::grok::{
@@ -37,10 +37,8 @@ impl AcpdEngine {
             .map(|a| a.event.clone())
     }
 
-    pub(super) async fn pending_approvals_for(
-        &self,
-        session_id: &str,
-    ) -> Vec<ApprovalRequestedEvent> {
+    /// Returns all active pending approvals for `session_id` (used for snapshot / subscribe replay).
+    pub async fn pending_approvals_for(&self, session_id: &str) -> Vec<ApprovalRequestedEvent> {
         self.inner
             .approvals
             .lock()
@@ -370,7 +368,6 @@ impl AcpdEngine {
                         return;
                     }
                 };
-                let question = PendingQuestionPayload::from_elicitation(&parsed, &approval_id);
                 let event = ApprovalRequestedEvent {
                     approval_id: approval_id.clone(),
                     node_id: Some(self.inner.config.node_id.clone()),
@@ -380,7 +377,7 @@ impl AcpdEngine {
                     received_at: now,
                     expires_at: None,
                     permission: None,
-                    question: Some(question),
+                    question: serde_json::to_value(parsed).ok(),
                 };
                 self.register_and_emit_approval(
                     session_id,
@@ -412,7 +409,6 @@ impl AcpdEngine {
                     }
                 };
                 let (elicit, question_keys) = normalize_grok_ask_user_question(&parsed);
-                let question = PendingQuestionPayload::from_elicitation(&elicit, &approval_id);
                 let event = ApprovalRequestedEvent {
                     approval_id: approval_id.clone(),
                     node_id: Some(self.inner.config.node_id.clone()),
@@ -422,7 +418,7 @@ impl AcpdEngine {
                     received_at: now,
                     expires_at: None,
                     permission: None,
-                    question: Some(question),
+                    question: serde_json::to_value(elicit).ok(),
                 };
                 self.register_and_emit_approval(
                     session_id,

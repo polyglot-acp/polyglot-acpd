@@ -20,11 +20,10 @@ use crate::hub::{
     PendingPermissionPayload, QueuedPromptRecord, SessionDelta, SessionEntriesPageResult,
     SessionEntryDetailResult, SessionPortalAction, SessionPortalBranchRef, SessionPortalMeta,
     SessionPortalOutcome, SessionSnapshotEvent, TextByteSlice, ToolCallKind, ToolFileChangeSummary,
-    TranscriptDeltaOp, TranscriptEntry, MAX_WIRE_PAGE_BYTES, SNAPSHOT_MIN_ENTRIES_BUDGET_BYTES,
+    ToolOutputOrigin, TranscriptDeltaOp, TranscriptEntry, MAX_WIRE_PAGE_BYTES,
+    SNAPSHOT_MIN_ENTRIES_BUDGET_BYTES,
 };
-use crate::transfer::{
-    base64_decoded_byte_size, sha256_base64_hex_and_size, sha256_bytes_hex, Sha256,
-};
+use crate::transfer::{base64_decoded_byte_size, sha256_base64_hex_and_size, Sha256};
 
 /// Maximum number of running/settled entries tracked in [`CatalogProjectionState`] memory.
 const MAX_TRACKED_ENTRIES: usize = 4_096;
@@ -757,19 +756,22 @@ impl CatalogProjectionState {
             return Ok(out);
         }
 
-        let (entries, has_more_before, next_before_cursor) = self.pack_catalog_entries_reverse(
-            session_id,
-            &snapshot.entries,
-            None,
-            DEFAULT_CATALOG_PAGE_MAX_ENTRIES,
-            |cand_entries, cand_has_more, cand_cursor| {
-                let mut probe = out.clone();
-                probe.entries = cand_entries;
-                probe.has_more_before = cand_has_more;
-                probe.next_before_cursor = cand_cursor;
-                shell.encoded_len(&probe)
-            },
-        )?;
+        let (entries, has_more_before, next_before_cursor) = self
+            .pack_catalog_entries_reverse_window(
+                session_id,
+                total,
+                0,
+                &snapshot.entries,
+                None,
+                DEFAULT_CATALOG_PAGE_MAX_ENTRIES,
+                |cand_entries, cand_has_more, cand_cursor| {
+                    let mut probe = out.clone();
+                    probe.entries = cand_entries;
+                    probe.has_more_before = cand_has_more;
+                    probe.next_before_cursor = cand_cursor;
+                    shell.encoded_len(&probe)
+                },
+            )?;
 
         out.entries = entries;
         out.has_more_before = has_more_before;
@@ -778,7 +780,7 @@ impl CatalogProjectionState {
     }
 
     /// Builds a strict `<= 256 KiB` outer-envelope [`SessionEntriesPageResult`] paginating
-    /// backward from `before_cursor` (`ADR 0007 §4.3`).
+    /// backward from `before_cursor` over a full entry slice (`ADR 0007 §4.3`).
     pub fn build_catalog_entries_page(
         &mut self,
         session_id: &str,
@@ -787,23 +789,50 @@ impl CatalogProjectionState {
         max_entries: Option<u32>,
         shell: &EnvelopeShell,
     ) -> Result<SessionEntriesPageResult, crate::hub::CatalogErrorCode> {
+        self.build_catalog_entries_page_from_window(
+            session_id,
+            all_entries.len() as u64,
+            0,
+            all_entries,
+            before_cursor,
+            max_entries,
+            shell,
+        )
+    }
+
+    /// Builds a strict `<= 256 KiB` outer-envelope [`SessionEntriesPageResult`] from a bounded
+    /// entry window `[window_base_seq .. window_base_seq + window_entries.len())` without cloning
+    /// the entire session history (`ADR 0007 §4.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_catalog_entries_page_from_window(
+        &mut self,
+        session_id: &str,
+        total_entry_count: u64,
+        window_base_seq: u64,
+        window_entries: &[TranscriptEntry],
+        before_cursor: Option<&CatalogPageCursor>,
+        max_entries: Option<u32>,
+        shell: &EnvelopeShell,
+    ) -> Result<SessionEntriesPageResult, crate::hub::CatalogErrorCode> {
         let limit = max_entries
             .unwrap_or(DEFAULT_CATALOG_PAGE_MAX_ENTRIES)
             .clamp(1, HARD_CATALOG_PAGE_MAX_ENTRIES);
-        let total = all_entries.len() as u64;
 
-        // Validate cursor invariants up front.
+        // Validate cursor invariants up front against the supplied window.
         if let Some(cur) = before_cursor {
             match cur.text_end_byte {
                 None => {
-                    if cur.entry_seq > total {
+                    if cur.entry_seq > total_entry_count {
                         return Err(crate::hub::CatalogErrorCode::InvalidCursor);
                     }
                 }
                 Some(end_byte) => {
-                    let idx = usize::try_from(cur.entry_seq)
+                    let Some(local_u64) = cur.entry_seq.checked_sub(window_base_seq) else {
+                        return Err(crate::hub::CatalogErrorCode::InvalidCursor);
+                    };
+                    let idx = usize::try_from(local_u64)
                         .map_err(|_| crate::hub::CatalogErrorCode::InvalidCursor)?;
-                    let entry = all_entries
+                    let entry = window_entries
                         .get(idx)
                         .ok_or(crate::hub::CatalogErrorCode::InvalidCursor)?;
                     let Some(prose) = entry_sliceable_prose(entry) else {
@@ -818,38 +847,44 @@ impl CatalogProjectionState {
             }
         }
 
-        let (entries, has_more_before, next_before_cursor) = self.pack_catalog_entries_reverse(
-            session_id,
-            all_entries,
-            before_cursor,
-            limit,
-            |cand_entries, cand_has_more, cand_cursor| {
-                let probe = SessionEntriesPageResult {
-                    session_id: session_id.to_string(),
-                    entries: cand_entries,
-                    total_entry_count: total,
-                    has_more_before: cand_has_more,
-                    next_before_cursor: cand_cursor,
-                };
-                shell.encoded_len(&probe)
-            },
-        )?;
+        let (entries, has_more_before, next_before_cursor) = self
+            .pack_catalog_entries_reverse_window(
+                session_id,
+                total_entry_count,
+                window_base_seq,
+                window_entries,
+                before_cursor,
+                limit,
+                |cand_entries, cand_has_more, cand_cursor| {
+                    let probe = SessionEntriesPageResult {
+                        session_id: session_id.to_string(),
+                        entries: cand_entries,
+                        total_entry_count,
+                        has_more_before: cand_has_more,
+                        next_before_cursor: cand_cursor,
+                    };
+                    shell.encoded_len(&probe)
+                },
+            )?;
 
         Ok(SessionEntriesPageResult {
             session_id: session_id.to_string(),
             entries,
-            total_entry_count: total,
+            total_entry_count,
             has_more_before,
             next_before_cursor,
         })
     }
 
     /// Core reverse catalog packer shared identically by `session.snapshot` and
-    /// `session.entries.page.result`.
-    fn pack_catalog_entries_reverse<F>(
+    /// `session.entries.page.result`, operating on a bounded window `[window_base_seq ..)`.
+    #[allow(clippy::too_many_arguments)]
+    fn pack_catalog_entries_reverse_window<F>(
         &mut self,
         session_id: &str,
-        all_entries: &[TranscriptEntry],
+        total_entry_count: u64,
+        window_base_seq: u64,
+        window_entries: &[TranscriptEntry],
         before_cursor: Option<&CatalogPageCursor>,
         max_entries: u32,
         measure: F,
@@ -857,18 +892,23 @@ impl CatalogProjectionState {
     where
         F: Fn(Vec<CatalogEntry>, bool, Option<CatalogPageCursor>) -> usize,
     {
-        let total = all_entries.len();
-        if total == 0 {
+        if total_entry_count == 0 || window_entries.is_empty() {
             return Ok((Vec::new(), false, None));
         }
 
         // Handle continuation inside a multi-page sliced prose entry first.
         if let Some(cur) = before_cursor {
             if let Some(end_byte_u64) = cur.text_end_byte {
-                let idx = cur.entry_seq as usize;
+                let local_idx = cur
+                    .entry_seq
+                    .checked_sub(window_base_seq)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(crate::hub::CatalogErrorCode::InvalidCursor)?;
+                let entry = window_entries
+                    .get(local_idx)
+                    .ok_or(crate::hub::CatalogErrorCode::InvalidCursor)?;
                 let end_byte = end_byte_u64 as usize;
-                let entry = &all_entries[idx];
-                let full_proj = self.project_entry(session_id, entry, idx as u64);
+                let full_proj = self.project_entry(session_id, entry, cur.entry_seq);
                 let (sliced, next_cursor) =
                     slice_catalog_entry_backward(&full_proj, end_byte, |cand, next_cur| {
                         let has_more = next_cur.is_some();
@@ -879,26 +919,37 @@ impl CatalogProjectionState {
             }
         }
 
-        let start_exclusive = before_cursor
-            .map(|c| (c.entry_seq as usize).min(total))
-            .unwrap_or(total);
-        if start_exclusive == 0 {
+        let start_exclusive_global = before_cursor
+            .map(|c| c.entry_seq.min(total_entry_count))
+            .unwrap_or(total_entry_count);
+        if start_exclusive_global == 0 {
             return Ok((Vec::new(), false, None));
         }
 
-        let mut packed_rev: Vec<CatalogEntry> = Vec::new();
-        let mut idx = start_exclusive;
+        let mut local_idx = start_exclusive_global
+            .saturating_sub(window_base_seq)
+            .min(window_entries.len() as u64) as usize;
+        if local_idx == 0 {
+            let next_cur = (window_base_seq > 0).then_some(CatalogPageCursor {
+                entry_seq: window_base_seq,
+                text_end_byte: None,
+            });
+            return Ok((Vec::new(), next_cur.is_some(), next_cur));
+        }
 
-        while idx > 0 && (packed_rev.len() as u32) < max_entries {
-            idx -= 1;
-            let candidate = self.project_entry(session_id, &all_entries[idx], idx as u64);
+        let mut packed_rev: Vec<CatalogEntry> = Vec::new();
+
+        while local_idx > 0 && (packed_rev.len() as u32) < max_entries {
+            local_idx -= 1;
+            let global_seq = window_base_seq + local_idx as u64;
+            let candidate = self.project_entry(session_id, &window_entries[local_idx], global_seq);
             let mut trial = Vec::with_capacity(packed_rev.len() + 1);
             trial.push(candidate.clone());
             for existing in packed_rev.iter().rev() {
                 trial.push(existing.clone());
             }
-            let next_cur_if_stop = (idx > 0).then_some(CatalogPageCursor {
-                entry_seq: idx as u64,
+            let next_cur_if_stop = (global_seq > 0).then_some(CatalogPageCursor {
+                entry_seq: global_seq,
                 text_end_byte: None,
             });
             let bytes = measure(trial, next_cur_if_stop.is_some(), next_cur_if_stop);
@@ -908,10 +959,10 @@ impl CatalogProjectionState {
             }
 
             if !packed_rev.is_empty() {
-                // Page already has entries; stop before `idx` so `idx` starts the next page.
+                // Page already has entries; stop before `global_seq` so `global_seq` starts the next page.
                 packed_rev.reverse();
                 let next_cursor = Some(CatalogPageCursor {
-                    entry_seq: (idx + 1) as u64,
+                    entry_seq: global_seq + 1,
                     text_end_byte: None,
                 });
                 return Ok((packed_rev, true, next_cursor));
@@ -930,8 +981,9 @@ impl CatalogProjectionState {
         }
 
         packed_rev.reverse();
-        let next_cursor = (idx > 0).then_some(CatalogPageCursor {
-            entry_seq: idx as u64,
+        let remaining_global = window_base_seq + local_idx as u64;
+        let next_cursor = (remaining_global > 0).then_some(CatalogPageCursor {
+            entry_seq: remaining_global,
             text_end_byte: None,
         });
         Ok((packed_rev, next_cursor.is_some(), next_cursor))
@@ -1120,6 +1172,36 @@ impl CatalogProjectionState {
     ) -> Result<PaginatedApprovalRequestedEvent, crate::hub::CatalogErrorCode> {
         match event.kind {
             ApprovalKind::Question => {
+                // Convert raw in-process ACP `ElicitationRequest` JSON into the canonical wire
+                // `PendingQuestionPayload` strictly at the network relay boundary (`ADR 0007 §2.2, §4.7`).
+                let question = match event.question.as_ref() {
+                    Some(raw) => {
+                        let Some(obj) = raw.as_object() else {
+                            return Err(crate::hub::CatalogErrorCode::InvalidPayload);
+                        };
+                        let has_elicitation_key = [
+                            "requestedSchema",
+                            "url",
+                            "message",
+                            "mode",
+                            "elicitationId",
+                            "toolCallId",
+                        ]
+                        .iter()
+                        .any(|k| obj.contains_key(*k));
+                        if !has_elicitation_key {
+                            return Err(crate::hub::CatalogErrorCode::InvalidPayload);
+                        }
+                        let elicit =
+                            serde_json::from_value::<crate::acp::ElicitationRequest>(raw.clone())
+                                .map_err(|_| crate::hub::CatalogErrorCode::InvalidPayload)?;
+                        Some(crate::hub::PendingQuestionPayload::from_elicitation(
+                            &elicit,
+                            &event.approval_id,
+                        ))
+                    }
+                    None => None,
+                };
                 let out = PaginatedApprovalRequestedEvent {
                     approval_id: event.approval_id.clone(),
                     node_id: event.node_id.clone(),
@@ -1129,7 +1211,7 @@ impl CatalogProjectionState {
                     received_at: event.received_at.clone(),
                     expires_at: event.expires_at.clone(),
                     permission: None,
-                    question: event.question.clone(),
+                    question,
                     cross_session_dispatch: None,
                 };
                 if shell.encoded_len(&out) > MAX_WIRE_PAGE_BYTES {
@@ -1231,6 +1313,76 @@ impl CatalogProjectionState {
             mainline_delta: catalog_mainline,
             sibling_summaries,
             peer_entries: catalog_peer,
+        }
+    }
+
+    /// Projects a single live [`TranscriptEntry`] into its catalog patch delta op
+    /// (`tool_call_patch`, `thought_patch`, or `local_shell_patch`) when flushing a deferred
+    /// running-entry throttle marker (`ADR 0007 §4.4`).
+    pub fn project_single_running_patch(
+        &mut self,
+        session_id: &str,
+        entry: &TranscriptEntry,
+        seq: u64,
+    ) -> Option<CatalogDeltaOp> {
+        match self.project_entry(session_id, entry, seq) {
+            CatalogEntry::ToolCall {
+                id,
+                tool_call_id,
+                title,
+                kind,
+                status,
+                duration_ms,
+                changed_files,
+                details,
+                detail_tag,
+                tool_name,
+                portal,
+                ..
+            } => Some(CatalogDeltaOp::ToolCallPatch {
+                entry_id: id,
+                tool_call_id,
+                title: Some(title),
+                kind: Some(kind),
+                status: Some(status),
+                duration_ms,
+                changed_files: Some(changed_files),
+                details: Some(details),
+                detail_tag,
+                tool_name,
+                portal,
+            }),
+            CatalogEntry::Thought {
+                id,
+                completed_at,
+                duration_ms,
+                details,
+                detail_tag,
+                ..
+            } => Some(CatalogDeltaOp::ThoughtPatch {
+                entry_id: id,
+                completed_at,
+                duration_ms,
+                details,
+                detail_tag,
+            }),
+            CatalogEntry::LocalShell {
+                id,
+                exit_code,
+                is_running,
+                duration_ms,
+                details,
+                detail_tag,
+                ..
+            } => Some(CatalogDeltaOp::LocalShellPatch {
+                entry_id: id,
+                exit_code,
+                is_running: Some(is_running),
+                duration_ms,
+                details,
+                detail_tag,
+            }),
+            _ => None,
         }
     }
 
@@ -1692,6 +1844,7 @@ enum RawDetailPart {
         new_text: String,
     },
     ToolOutput {
+        origin: ToolOutputOrigin,
         encoding: DetailTextEncoding,
         data: String,
     },
@@ -1947,12 +2100,17 @@ impl RawDetailPart {
                     },
                 }
             }
-            Self::ToolOutput { encoding, data } => {
+            Self::ToolOutput {
+                origin,
+                encoding,
+                data,
+            } => {
                 let slice_str = &data[offset..];
                 DetailPageItem::ToolOutput {
                     part_index,
                     part_generation: part_generation.to_string(),
                     replaced,
+                    origin: *origin,
                     encoding: *encoding,
                     data: slice_str.to_string(),
                     slice: TextByteSlice {
@@ -2152,18 +2310,21 @@ impl RawDetailPart {
                     slice,
                 })
             }
-            Self::ToolOutput { encoding, data } => {
-                slice_text_part_forward(data, offset, &fits, |s, slice| {
-                    DetailPageItem::ToolOutput {
-                        part_index,
-                        part_generation: part_generation.to_string(),
-                        replaced,
-                        encoding: *encoding,
-                        data: s.to_string(),
-                        slice,
-                    }
-                })
-            }
+            Self::ToolOutput {
+                origin,
+                encoding,
+                data,
+            } => slice_text_part_forward(data, offset, &fits, |s, slice| {
+                DetailPageItem::ToolOutput {
+                    part_index,
+                    part_generation: part_generation.to_string(),
+                    replaced,
+                    origin: *origin,
+                    encoding: *encoding,
+                    data: s.to_string(),
+                    slice,
+                }
+            }),
             Self::Terminal {
                 terminal_id,
                 command,
@@ -2425,6 +2586,7 @@ fn extract_tool_call_parts(
                 ContentBlock::Text { text } => {
                     if !text.is_empty() {
                         content_text_outputs.push(RawDetailPart::ToolOutput {
+                            origin: ToolOutputOrigin::ContentText,
                             encoding: DetailTextEncoding::Text,
                             data: text.clone(),
                         });
@@ -2434,6 +2596,7 @@ fn extract_tool_call_parts(
                     if let Some(ref text) = resource.text {
                         if !text.is_empty() {
                             content_text_outputs.push(RawDetailPart::ToolOutput {
+                                origin: ToolOutputOrigin::ContentText,
                                 encoding: DetailTextEncoding::Text,
                                 data: text.clone(),
                             });
@@ -2443,6 +2606,7 @@ fn extract_tool_call_parts(
                 ContentBlock::ResourceLink { uri, name, .. } => {
                     let summary = format!("{name} ({uri})");
                     content_text_outputs.push(RawDetailPart::ToolOutput {
+                        origin: ToolOutputOrigin::ContentText,
                         encoding: DetailTextEncoding::Text,
                         data: summary,
                     });
@@ -2465,7 +2629,11 @@ fn extract_tool_call_parts(
         };
         let (encoding, data) = encode_detail_value(&deduped);
         if !data.is_empty() {
-            parts.push(RawDetailPart::ToolOutput { encoding, data });
+            parts.push(RawDetailPart::ToolOutput {
+                origin: ToolOutputOrigin::RawOutput,
+                encoding,
+                data,
+            });
         }
     }
     // 5. `image`
@@ -3411,87 +3579,4 @@ fn align_char_boundary_up(s: &str, mut idx: usize, ceil: usize) -> usize {
         idx += 1;
     }
     idx
-}
-
-/// Returns whether a catalog delta op modifies only running-entry detail metadata (eligible for
-/// the `250 ms` running-entry throttle) rather than lifecycle/semantic fields that MUST flush at `0 ms`.
-pub fn is_throttleable_running_patch(
-    op: &CatalogDeltaOp,
-    prev_state: Option<&RunningPatchSnapshot>,
-) -> Option<(String, RunningPatchSnapshot)> {
-    running_patch_snapshot_of(op).filter(|(_, snap)| prev_state == Some(snap))
-}
-
-/// Snapshot of semantic/lifecycle fields on a running entry used to distinguish pure detail-size
-/// growth (throttled to `250 ms`) from immediate `0 ms` transitions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningPatchSnapshot {
-    /// Serialized status tag (`Pending`, `InProgress`, `running`, etc.).
-    pub status_tag: Option<String>,
-    /// Digest of `changedFiles` so file-change updates flush immediately.
-    pub changed_files_hash: Option<String>,
-    /// Digest of `portal` so session-portal updates flush immediately.
-    pub portal_hash: Option<String>,
-}
-
-/// Extracts the semantic [`RunningPatchSnapshot`] for a catalog patch op to record after flush.
-pub fn running_patch_snapshot_of(op: &CatalogDeltaOp) -> Option<(String, RunningPatchSnapshot)> {
-    match op {
-        CatalogDeltaOp::ToolCallPatch {
-            entry_id,
-            status,
-            changed_files,
-            portal,
-            ..
-        } => {
-            let is_running = matches!(
-                status,
-                None | Some(ToolCallStatus::Pending | ToolCallStatus::InProgress)
-            );
-            is_running.then(|| {
-                (
-                    entry_id.clone(),
-                    RunningPatchSnapshot {
-                        status_tag: status.map(|s| format!("{s:?}")),
-                        changed_files_hash: changed_files.as_ref().map(|cf| {
-                            sha256_bytes_hex(&serde_json::to_vec(cf).unwrap_or_default())
-                        }),
-                        portal_hash: portal
-                            .as_ref()
-                            .map(|p| sha256_bytes_hex(&serde_json::to_vec(p).unwrap_or_default())),
-                    },
-                )
-            })
-        }
-        CatalogDeltaOp::ThoughtPatch {
-            entry_id,
-            completed_at,
-            ..
-        } => completed_at.is_none().then(|| {
-            (
-                entry_id.clone(),
-                RunningPatchSnapshot {
-                    status_tag: Some("running".to_string()),
-                    changed_files_hash: None,
-                    portal_hash: None,
-                },
-            )
-        }),
-        CatalogDeltaOp::LocalShellPatch {
-            entry_id,
-            is_running,
-            exit_code,
-            ..
-        } => (*is_running == Some(true) && exit_code.is_none()).then(|| {
-            (
-                entry_id.clone(),
-                RunningPatchSnapshot {
-                    status_tag: Some("running".to_string()),
-                    changed_files_hash: None,
-                    portal_hash: None,
-                },
-            )
-        }),
-        _ => None,
-    }
 }

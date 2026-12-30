@@ -479,6 +479,16 @@ pub enum DetailTextEncoding {
     Text,
 }
 
+/// Source field discriminator for `DetailPageItem::ToolOutput` (`ADR 0007 §4.5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputOrigin {
+    /// Extracted from `ToolCallEntry.rawOutput`.
+    RawOutput,
+    /// Extracted from a text/resource block inside `ToolCallEntry.content[]`.
+    ContentText,
+}
+
 /// Paginated detail item returned inside `session.entry.detail.result` or `approval.requested` (`DetailPageItem`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -510,6 +520,8 @@ pub enum DetailPageItem {
         part_generation: String,
         /// `true` when `cursor.partGeneration` mismatched and the node restarted from byte 0.
         replaced: bool,
+        /// Source field of this output (`raw_output` or `content_text`).
+        origin: ToolOutputOrigin,
         /// Encoding format of `data` (`json` or `text`).
         encoding: DetailTextEncoding,
         /// UTF-8 slice of the serialized tool output (exact-match images replaced with `{"$polyglotAssetRef":"<assetId>"}`).
@@ -1864,6 +1876,13 @@ pub struct UserQuestionItem {
     /// Marks integer/number input fields.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_numeric: bool,
+    /// Optional companion schema property key holding free-text notes (`_meta.codex.role == "user_note"`
+    /// or `__other` / `_other` / `_note` companion properties) echoed back in `ElicitationAccept.content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_field_id: Option<String>,
+    /// Optional synthetic option sentinel (e.g. `"None of the above"`) folded into the inline "Other" input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_sentinel_value: Option<String>,
 }
 
 /// Canonical interactive question payload aligned across ACP `elicitation/create`,
@@ -1919,18 +1938,62 @@ impl PendingQuestionPayload {
             .and_then(|s| s.get("properties"))
             .and_then(Value::as_object)
         {
+            // Pass 1: Identify companion free-text note/other properties so they fold into their
+            // parent question without losing key ownership in `ElicitationAccept.content`:
+            // - Codex: `_meta.codex.role == "user_note"` with `_meta.codex.questionId`
+            // - Suffix convention: `<parentId>__other`, `<parentId>_other`, `<parentId>_note`
+            let mut note_field_by_parent: BTreeMap<String, String> = BTreeMap::new();
+            let mut note_field_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
             for (key, prop_val) in props {
                 let Some(prop) = prop_val.as_object() else {
                     continue;
                 };
-                let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
-                let is_multi_select = prop_type == "array";
-                let is_boolean = prop_type == "boolean";
-                let is_numeric = matches!(prop_type, "integer" | "number");
-                let is_secret = prop
-                    .get("format")
+                if let Some(codex) = prop
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("codex"))
+                    .and_then(Value::as_object)
+                {
+                    if codex.get("role").and_then(Value::as_str) == Some("user_note") {
+                        if let Some(parent_id) = codex
+                            .get("questionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && props.contains_key(*s))
+                        {
+                            note_field_by_parent.insert(parent_id.to_string(), key.clone());
+                            note_field_ids.insert(key.clone());
+                            continue;
+                        }
+                    }
+                }
+                for suffix in ["__other", "_other", "_note"] {
+                    if let Some(parent_id) = key.strip_suffix(suffix) {
+                        if !parent_id.is_empty() && props.contains_key(parent_id) {
+                            note_field_by_parent.insert(parent_id.to_string(), key.clone());
+                            note_field_ids.insert(key.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: Project primary question items with preserved companion bindings.
+            for (key, prop_val) in props {
+                if note_field_ids.contains(key) {
+                    continue;
+                }
+                let Some(prop) = prop_val.as_object() else {
+                    continue;
+                };
+                let prop_type = prop
+                    .get("type")
                     .and_then(Value::as_str)
-                    .is_some_and(|f| f.eq_ignore_ascii_case("password"));
+                    .map(str::trim)
+                    .unwrap_or("string")
+                    .to_ascii_lowercase();
                 let title = prop
                     .get("title")
                     .and_then(Value::as_str)
@@ -1944,14 +2007,70 @@ impl PendingQuestionPayload {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let codex_meta = prop
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("codex"))
+                    .and_then(Value::as_object);
+                let is_secret = prop
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| f.eq_ignore_ascii_case("password"))
+                    || codex_meta
+                        .and_then(|c| c.get("isSecret"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let note_field_id = note_field_by_parent.get(key).cloned();
+                let is_codex_other = note_field_id.is_some()
+                    || codex_meta
+                        .and_then(|c| c.get("isOther"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
 
+                if prop_type == "boolean" {
+                    questions.push(UserQuestionItem {
+                        id: key.clone(),
+                        question: title,
+                        header,
+                        options: vec![
+                            UserQuestionOption {
+                                value: "true".to_string(),
+                                label: "Yes".to_string(),
+                                description: None,
+                                is_recommended: false,
+                            },
+                            UserQuestionOption {
+                                value: "false".to_string(),
+                                label: "No".to_string(),
+                                description: None,
+                                is_recommended: false,
+                            },
+                        ],
+                        is_multi_select: false,
+                        allow_other: false,
+                        custom_placeholder: None,
+                        is_secret,
+                        is_boolean: true,
+                        is_numeric: false,
+                        note_field_id,
+                        other_sentinel_value: None,
+                    });
+                    continue;
+                }
+
+                let is_multi_select = prop_type == "array";
+                let is_numeric = matches!(prop_type.as_str(), "integer" | "number");
                 let option_source = if is_multi_select {
                     prop.get("items").and_then(Value::as_object).unwrap_or(prop)
                 } else {
                     prop
                 };
                 let mut options = Vec::new();
-                if let Some(one_of) = option_source.get("oneOf").and_then(Value::as_array) {
+                if let Some(one_of) = option_source
+                    .get("oneOf")
+                    .or_else(|| option_source.get("anyOf"))
+                    .and_then(Value::as_array)
+                {
                     for item in one_of {
                         if let Some(obj) = item.as_object() {
                             let val = obj
@@ -2009,6 +2128,20 @@ impl PendingQuestionPayload {
                     }
                 }
 
+                // Fold Codex synthetic "None of the above" sentinel into the unified inline "Other" input.
+                let mut other_sentinel_value = None;
+                if is_codex_other && !options.is_empty() {
+                    let mut filtered = Vec::with_capacity(options.len());
+                    for opt in options {
+                        if opt.value.eq_ignore_ascii_case("none of the above") {
+                            other_sentinel_value = Some(opt.value);
+                        } else {
+                            filtered.push(opt);
+                        }
+                    }
+                    options = filtered;
+                }
+
                 questions.push(UserQuestionItem {
                     id: key.clone(),
                     question: title,
@@ -2018,27 +2151,32 @@ impl PendingQuestionPayload {
                     allow_other: true,
                     custom_placeholder: None,
                     is_secret,
-                    is_boolean,
+                    is_boolean: false,
                     is_numeric,
+                    note_field_id,
+                    other_sentinel_value,
                 });
             }
         }
 
         if questions.is_empty() && mode != PendingQuestionMode::ElicitationUrl {
-            if let Some(ref msg) = message {
-                questions.push(UserQuestionItem {
-                    id: "response".to_string(),
-                    question: msg.clone(),
-                    header: None,
-                    options: Vec::new(),
-                    is_multi_select: false,
-                    allow_other: true,
-                    custom_placeholder: None,
-                    is_secret: false,
-                    is_boolean: false,
-                    is_numeric: false,
-                });
-            }
+            let prompt_text = message
+                .clone()
+                .unwrap_or_else(|| "Enter your response".to_string());
+            questions.push(UserQuestionItem {
+                id: "answer".to_string(),
+                question: prompt_text,
+                header: None,
+                options: Vec::new(),
+                is_multi_select: false,
+                allow_other: true,
+                custom_placeholder: None,
+                is_secret: false,
+                is_boolean: false,
+                is_numeric: false,
+                note_field_id: None,
+                other_sentinel_value: None,
+            });
         }
 
         Self {

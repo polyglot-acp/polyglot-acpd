@@ -1622,4 +1622,195 @@ fn elicitation_and_grok_questions_align_with_pending_question_schema() {
     .unwrap();
     validate_against_schema(&schema, &schema, &env_grok, "approval.question.grok")
         .expect("aligned Grok PendingQuestionPayload must conform to schema");
+
+    // 3. Codex `_meta.codex.role == "user_note"`, `_other` / `_note` companion properties,
+    // `_meta.codex.isSecret`, and `"None of the above"` sentinel preserve parent ownership
+    // on wire conversion while in-process ApprovalRequestedEvent keeps raw ElicitationRequest JSON.
+    let codex_elicit = ElicitationRequest {
+        mode: "form".to_string(),
+        message: "Select deployment target".to_string(),
+        session_id: Some("acp-codex-1".to_string()),
+        tool_call_id: Some("tc-codex-q1".to_string()),
+        elicitation_id: Some("elicit-codex-1".to_string()),
+        requested_schema: Some(json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "title": "Target cluster",
+                    "_meta": { "codex": { "isOther": true } },
+                    "oneOf": [
+                        { "const": "staging", "title": "Staging" },
+                        { "const": "None of the above", "title": "None of the above" }
+                    ]
+                },
+                "custom_note_key": {
+                    "type": "string",
+                    "title": "Additional notes",
+                    "_meta": { "codex": { "role": "user_note", "questionId": "target" } }
+                },
+                "region": {
+                    "type": "string",
+                    "title": "Region",
+                    "enum": ["us-east", "eu-west"]
+                },
+                "region_other": {
+                    "type": "string",
+                    "title": "Other region"
+                },
+                "api_token": {
+                    "type": "string",
+                    "title": "Token",
+                    "_meta": { "codex": { "isSecret": true } }
+                }
+            }
+        })),
+        url: None,
+        meta: None,
+    };
+
+    // In-process FFI event retains raw ElicitationRequest JSON untouched (`ADR 0007 §2.2`).
+    let in_process_event = acpd_core::hub::ApprovalRequestedEvent {
+        approval_id: "apr-codex-1".to_string(),
+        node_id: Some("node-1".to_string()),
+        session_id: "sess-1".to_string(),
+        branch_id: None,
+        kind: ApprovalKind::Question,
+        received_at: "2026-12-30T10:00:00Z".to_string(),
+        expires_at: None,
+        permission: None,
+        question: serde_json::to_value(&codex_elicit).ok(),
+    };
+    assert!(
+        in_process_event
+            .question
+            .as_ref()
+            .and_then(|v| v.get("requestedSchema"))
+            .is_some(),
+        "in-process ApprovalRequestedEvent.question must preserve raw requestedSchema for FFI hosts"
+    );
+
+    // Wire boundary projects into canonical PendingQuestionPayload with preserved companion bindings.
+    let mut projector = acpd_core::catalog_pager::CatalogProjectionState::with_boot_id("boot-q");
+    let shell = acpd_core::catalog_pager::EnvelopeShell {
+        id: "q-codex-wire-1".to_string(),
+        message_type: "approval.requested".to_string(),
+        timestamp: "2026-12-30T10:00:00Z".to_string(),
+        node_id: Some("node-1".to_string()),
+        correlation_id: None,
+    };
+    let wire_event = projector
+        .build_paginated_approval_requested(&in_process_event, &shell)
+        .expect("project question approval at wire boundary");
+    let wire_q = wire_event.question.as_ref().expect("wire question payload");
+    assert_eq!(
+        wire_q.questions.len(),
+        3,
+        "companion note/other properties must fold into parent questions, not become standalone items"
+    );
+    let target_q = wire_q
+        .questions
+        .iter()
+        .find(|q| q.id == "target")
+        .expect("target question");
+    assert_eq!(target_q.note_field_id.as_deref(), Some("custom_note_key"));
+    assert_eq!(
+        target_q.other_sentinel_value.as_deref(),
+        Some("None of the above")
+    );
+    assert_eq!(
+        target_q.options.len(),
+        1,
+        "synthetic None of the above sentinel must be folded out of selectable options"
+    );
+    let region_q = wire_q
+        .questions
+        .iter()
+        .find(|q| q.id == "region")
+        .expect("region question");
+    assert_eq!(region_q.note_field_id.as_deref(), Some("region_other"));
+    let token_q = wire_q
+        .questions
+        .iter()
+        .find(|q| q.id == "api_token")
+        .expect("api_token question");
+    assert!(token_q.is_secret);
+
+    let env_codex = serde_json::to_value(shell.wrap(&wire_event)).unwrap();
+    validate_against_schema(&schema, &schema, &env_codex, "approval.question.codex")
+        .expect("wire PendingQuestionPayload with companion noteFieldId must conform to schema");
+}
+
+#[test]
+fn detail_page_tool_output_distinguishes_content_text_and_raw_output_origin() {
+    use acpd_core::acp::{ContentBlock, ToolCallContent, ToolCallStatus};
+    use acpd_core::catalog_pager::{DetailSourceRef, EnvelopeShell};
+    use acpd_core::hub::{DetailPageItem, DetailTarget, ToolOutputOrigin, TranscriptEntry};
+
+    let (schema, _) = load_schema_and_golden();
+    let entry = TranscriptEntry::ToolCall {
+        id: "tc-origin-1".to_string(),
+        timestamp: "2026-12-30T10:00:00Z".to_string(),
+        tool_call_id: "call-origin-1".to_string(),
+        title: "Read summary".to_string(),
+        kind: Some("read".to_string()),
+        status: ToolCallStatus::Completed,
+        content: vec![ToolCallContent::Content {
+            content: ContentBlock::Text {
+                text: "content-only summary line".to_string(),
+            },
+        }],
+        locations: Vec::new(),
+        raw_input: None,
+        raw_output: Some(json!({"exit": 0})),
+        agent_id: None,
+        branch_id: None,
+        detached: false,
+        detached_at_epoch: None,
+    };
+
+    let mut projector = acpd_core::catalog_pager::CatalogProjectionState::with_boot_id("boot-o");
+    let target = DetailTarget::Entry {
+        entry_id: "tc-origin-1".to_string(),
+        trace_entry_id: None,
+    };
+    let shell = EnvelopeShell {
+        id: "det-origin-1".to_string(),
+        message_type: "session.entry.detail.result".to_string(),
+        timestamp: "2026-12-30T10:00:01Z".to_string(),
+        node_id: Some("node-1".to_string()),
+        correlation_id: Some("req-origin-1".to_string()),
+    };
+    let res = projector
+        .build_entry_detail_page(
+            "sess-1",
+            &target,
+            DetailSourceRef::Entry {
+                entry: &entry,
+                entry_id: "tc-origin-1",
+                trace_entry_id: None,
+            },
+            None,
+            None,
+            None,
+            &shell,
+        )
+        .expect("build detail page");
+    assert_eq!(res.items.len(), 2);
+    match &res.items[0] {
+        DetailPageItem::ToolOutput { origin, data, .. } => {
+            assert_eq!(*origin, ToolOutputOrigin::ContentText);
+            assert_eq!(data, "content-only summary line");
+        }
+        other => panic!("expected ContentText ToolOutput first, got {other:?}"),
+    }
+    match &res.items[1] {
+        DetailPageItem::ToolOutput { origin, .. } => {
+            assert_eq!(*origin, ToolOutputOrigin::RawOutput);
+        }
+        other => panic!("expected RawOutput ToolOutput second, got {other:?}"),
+    }
+    let env_val = serde_json::to_value(shell.wrap(&res)).unwrap();
+    validate_against_schema(&schema, &schema, &env_val, "detail.tool_output.origin")
+        .expect("tool_output items with origin must validate against schema");
 }
