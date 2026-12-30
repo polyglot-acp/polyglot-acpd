@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://polyglot.dev/schemas/drafts/catalog-detail-protocol.schema.json",
   "title": "Polyglot Hub Protocol — Catalog/Detail Separation Draft (ADR 0007)",
-  "description": "Draft 2020-12 JSON Schema for ADR 0007 catalog/detail wire separation, unified 256 KiB envelope-inclusive pagination, pull-driven on-demand entry and approval details with opaque detailTag/partGeneration tokens, and HTTP entry-asset streaming. Folded into spec/hub-protocol-v1.schema.json during Phase 2 PR A1.",
+  "description": "Draft 2020-12 JSON Schema for ADR 0007 catalog/detail wire separation, unified 256 KiB envelope-inclusive pagination, pull-driven on-demand entry and approval details with opaque detailTag/partGeneration tokens, and HTTP entry-asset streaming. Folded into spec/hub-protocol-v1.schema.json during Phase 2 PR A.",
   "type": "object",
   "required": ["version", "id", "type", "timestamp", "payload"],
   "additionalProperties": false,
@@ -1148,7 +1148,7 @@
         "permission": { "$ref": "#/$defs/PaginatedPendingPermissionPayload" },
         "question": {
           "type": "object",
-          "description": "PendingQuestionPayload (references hub-protocol-v1.schema.json; aligned with acpd ElicitationRequest in Phase 2 PR A1)."
+          "description": "PendingQuestionPayload (references hub-protocol-v1.schema.json; aligned with acpd ElicitationRequest in Phase 2 PR A)."
         },
         "crossSessionDispatch": { "$ref": "#/$defs/PaginatedPendingCrossSessionDispatch" }
       },
