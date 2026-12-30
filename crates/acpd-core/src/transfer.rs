@@ -865,6 +865,127 @@ pub fn base64_decode(input: &str) -> std::result::Result<Vec<u8>, &'static str> 
     Ok(out)
 }
 
+/// Computes the exact decoded binary byte size of an RFC 4648 base64 string without allocating.
+pub fn base64_decoded_byte_size(input: &str) -> std::result::Result<u64, &'static str> {
+    let mut non_ws: u64 = 0;
+    let mut pad: u64 = 0;
+    let mut saw_pad = false;
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        non_ws += 1;
+        if b == b'=' {
+            saw_pad = true;
+            pad += 1;
+            if pad > 2 {
+                return Err("invalid base64 padding");
+            }
+        } else {
+            if saw_pad {
+                return Err("invalid base64 padding");
+            }
+            if b64_val(b).is_none() {
+                return Err("invalid base64 character");
+            }
+        }
+    }
+    if non_ws == 0 {
+        return Ok(0);
+    }
+    if non_ws % 4 != 0 {
+        return Err("base64 length must be a multiple of 4");
+    }
+    Ok((non_ws / 4) * 3 - pad)
+}
+
+/// Incrementally decodes an RFC 4648 base64 string into fixed-size binary chunks (`O(chunk_size)`
+/// peak memory) and invokes `on_chunk` for each non-empty decoded slice. Returns total decoded bytes.
+pub fn base64_decode_streaming<F, E>(
+    input: &str,
+    chunk_size: usize,
+    mut on_chunk: F,
+) -> std::result::Result<u64, E>
+where
+    F: FnMut(&[u8]) -> std::result::Result<(), E>,
+    E: From<&'static str>,
+{
+    let cap = chunk_size.max(3);
+    let mut out = Vec::with_capacity(cap);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut total: u64 = 0;
+    let mut finished = false;
+
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        if finished {
+            return Err(E::from("invalid base64 padding"));
+        }
+        quad[qlen] = b;
+        qlen += 1;
+        if qlen < 4 {
+            continue;
+        }
+        qlen = 0;
+        let a = b64_val(quad[0]).ok_or_else(|| E::from("invalid base64 character"))?;
+        let b_val = b64_val(quad[1]).ok_or_else(|| E::from("invalid base64 character"))?;
+        let c_pad = quad[2] == b'=';
+        let d_pad = quad[3] == b'=';
+        if c_pad && !d_pad {
+            return Err(E::from("invalid base64 padding"));
+        }
+        let c = if c_pad {
+            0
+        } else {
+            b64_val(quad[2]).ok_or_else(|| E::from("invalid base64 character"))?
+        };
+        let d = if d_pad {
+            0
+        } else {
+            b64_val(quad[3]).ok_or_else(|| E::from("invalid base64 character"))?
+        };
+        if c_pad || d_pad {
+            finished = true;
+        }
+        let n = ((a as u32) << 18) | ((b_val as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        if out.len() + 3 > cap && !out.is_empty() {
+            on_chunk(&out)?;
+            out.clear();
+        }
+        out.push(((n >> 16) & 0xff) as u8);
+        total += 1;
+        if !c_pad {
+            out.push(((n >> 8) & 0xff) as u8);
+            total += 1;
+        }
+        if !d_pad {
+            out.push((n & 0xff) as u8);
+            total += 1;
+        }
+    }
+
+    if qlen != 0 {
+        return Err(E::from("base64 length must be a multiple of 4"));
+    }
+    if !out.is_empty() {
+        on_chunk(&out)?;
+    }
+    Ok(total)
+}
+
+/// Computes `(sha256_hex, decoded_byte_size)` for a base64 payload using constant `64 KiB` RAM.
+pub fn sha256_base64_hex_and_size(input: &str) -> std::result::Result<(String, u64), &'static str> {
+    let mut hasher = Sha256::new();
+    let total = base64_decode_streaming::<_, &'static str>(input, 64 * 1024, |chunk| {
+        hasher.update(chunk);
+        Ok(())
+    })?;
+    Ok((hasher.finalize_hex(), total))
+}
+
 fn b64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),

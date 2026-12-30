@@ -1856,6 +1856,79 @@ pub(super) fn build_handoff_summary_for_branch(
     Some(sections.join("\n"))
 }
 
+impl AcpdEngine {
+    /// Returns a cloned snapshot of all transcript entries and the session workspace path
+    /// for wire pagination and on-demand detail/asset reads (`ADR 0007`).
+    pub async fn session_entries_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Option<(Vec<TranscriptEntry>, String)> {
+        let map = self.inner.sessions.lock().await;
+        let sess = map.get(session_id)?;
+        Some((
+            sess.state.entries.clone(),
+            sess.state.header.workspace_path.clone(),
+        ))
+    }
+
+    /// Looks up a single transcript entry (or nested `landedTrace` entry) along with its
+    /// zero-based sequence index for catalog delta projection and on-demand detail pulls.
+    pub async fn session_entry_by_id(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        trace_entry_id: Option<&str>,
+    ) -> Option<(TranscriptEntry, u64)> {
+        let map = self.inner.sessions.lock().await;
+        let sess = map.get(session_id)?;
+        for (idx, entry) in sess.state.entries.iter().enumerate() {
+            if entry_id_of(entry) != entry_id {
+                continue;
+            }
+            if let Some(tid) = trace_entry_id {
+                if let TranscriptEntry::AssistantMessage { landed_trace, .. } = entry {
+                    for (t_idx, trace_item) in landed_trace.iter().enumerate() {
+                        if entry_id_of(trace_item) == tid {
+                            return Some((trace_item.clone(), t_idx as u64));
+                        }
+                    }
+                }
+                return None;
+            }
+            return Some((entry.clone(), idx as u64));
+        }
+        None
+    }
+
+    /// Returns all known workspace root directories (registered projects + session workspaces)
+    /// used as the filesystem boundary for `node.file.stream.pull(kind="path")`.
+    pub async fn allowed_workspace_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        {
+            let projects = self.inner.projects.lock().await;
+            for p in projects.iter() {
+                if !p.root_path.trim().is_empty() {
+                    roots.push(std::path::PathBuf::from(&p.root_path));
+                }
+                for ws in &p.workspaces {
+                    if !ws.path.trim().is_empty() {
+                        roots.push(std::path::PathBuf::from(&ws.path));
+                    }
+                }
+            }
+        }
+        {
+            let sessions = self.inner.sessions.lock().await;
+            for s in sessions.values() {
+                if !s.state.header.workspace_path.trim().is_empty() {
+                    roots.push(std::path::PathBuf::from(&s.state.header.workspace_path));
+                }
+            }
+        }
+        roots
+    }
+}
+
 pub(super) fn sanitize_cold_restored_branches(state: &mut SessionState, now: &str) {
     let mut orphaned_running_branch_ids = Vec::new();
     for branch in &mut state.side_branches {

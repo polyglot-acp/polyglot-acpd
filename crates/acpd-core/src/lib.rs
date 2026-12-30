@@ -1,6 +1,7 @@
 //! Core protocol types, provider manifests, ACP transport, deterministic reducer,
 //! in-memory sync primitives, and stateless-disk Node/Hub Protocol v1 engine for `polyglot-acpd`.
 
+pub mod catalog_pager;
 pub mod coalescer;
 pub mod config;
 pub mod error;

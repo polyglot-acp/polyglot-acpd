@@ -26,12 +26,18 @@ dependencies = [
  "acpd-core",
  "clap",
  "futures-util",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uds_windows",
+ "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -677,6 +683,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
