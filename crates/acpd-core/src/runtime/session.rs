@@ -818,7 +818,7 @@ impl AcpdEngine {
             .as_ref()
             .map(|m| m.config_slots.clone())
             .unwrap_or_default();
-        let (header, old_live, snapshot_to_emit, superseded_child) = {
+        let (header, old_live, superseded_child) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -959,7 +959,6 @@ impl AcpdEngine {
                 _ => None,
             };
 
-            let mut snapshot_to_emit = None;
             if let Some((pending_id, orig_from)) = pending_origin {
                 if orig_from == req.target_agent_id {
                     // Reverting back to origin provider before any turn was sent: drop pending banner.
@@ -988,7 +987,16 @@ impl AcpdEngine {
                     sess.state.refresh_branch_header_fields();
                     sess.state.seq = sess.state.seq.saturating_add(1);
                     let snap = build_session_snapshot(sess, Vec::new());
-                    snapshot_to_emit = Some(snap);
+                    let mut env = Envelope::new(
+                        new_msg_id(),
+                        "session.snapshot",
+                        now_rfc3339(),
+                        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+                    );
+                    env.node_id = Some(self.inner.config.node_id.clone());
+                    // Emit inside the `sessions` lock so no subsequent `session.delta(seq+1)` can
+                    // overtake this `session.snapshot(seq)` on the broadcast channel.
+                    self.emit(env);
                 } else {
                     // Switching A -> B -> C before sending a turn: update pending handoff in place.
                     if !sess
@@ -1078,27 +1086,11 @@ impl AcpdEngine {
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }
-            (
-                sess.state.header.clone(),
-                old_live,
-                snapshot_to_emit,
-                superseded_child,
-            )
+            (sess.state.header.clone(), old_live, superseded_child)
         };
 
         if let Some(child_ev) = superseded_child {
             self.emit_and_deliver_child_completed(child_ev).await;
-        }
-
-        if let Some(snap) = snapshot_to_emit {
-            let mut env = Envelope::new(
-                new_msg_id(),
-                "session.snapshot",
-                now_rfc3339(),
-                serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
-            );
-            env.node_id = Some(self.inner.config.node_id.clone());
-            self.emit(env);
         }
 
         if let Some(mut live) = old_live {
@@ -1345,7 +1337,7 @@ impl AcpdEngine {
                 deltas: Vec<crate::hub::SessionDelta>,
                 pending: Vec<ApprovalRequestedEvent>,
             },
-            Snapshot(Box<SessionSnapshotEvent>),
+            SnapshotEmitted,
         }
 
         let reply = {
@@ -1360,6 +1352,23 @@ impl AcpdEngine {
             };
             sess.subscribers = sess.subscribers.saturating_add(1);
             sess.touch_activity();
+
+            let emit_snapshot_locked =
+                |sess: &ManagedSession, pending: Vec<ApprovalRequestedEvent>| {
+                    let snapshot = build_session_snapshot(sess, pending);
+                    let mut env = Envelope::new(
+                        new_msg_id(),
+                        "session.snapshot",
+                        now_rfc3339(),
+                        serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
+                    );
+                    env.node_id = Some(self.inner.config.node_id.clone());
+                    env.correlation_id = Some(corr_id.clone());
+                    // Emit while holding the `sessions` lock so no concurrent `session.delta(seq+1)`
+                    // can enqueue ahead of this `session.snapshot(seq)` on the broadcast channel.
+                    self.emit(env);
+                    SubReply::SnapshotEmitted
+                };
 
             if let Some(from_seq) = req.from_seq {
                 match sess.delta_ring.replay_since(from_seq) {
@@ -1379,12 +1388,12 @@ impl AcpdEngine {
                     }
                     ReplayDecision::UpToDate | ReplayDecision::NeedSnapshot => {
                         let pending = self.pending_approvals_for(&req.session_id).await;
-                        SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
+                        emit_snapshot_locked(sess, pending)
                     }
                 }
             } else {
                 let pending = self.pending_approvals_for(&req.session_id).await;
-                SubReply::Snapshot(Box::new(build_session_snapshot(sess, pending)))
+                emit_snapshot_locked(sess, pending)
             }
         };
 
@@ -1410,17 +1419,7 @@ impl AcpdEngine {
                     self.emit_approval_requested(&event);
                 }
             }
-            SubReply::Snapshot(snapshot) => {
-                let mut env = Envelope::new(
-                    new_msg_id(),
-                    "session.snapshot",
-                    now_rfc3339(),
-                    serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})),
-                );
-                env.node_id = Some(self.inner.config.node_id.clone());
-                env.correlation_id = Some(corr_id);
-                self.emit(env);
-            }
+            SubReply::SnapshotEmitted => {}
         }
     }
 
@@ -1854,6 +1853,179 @@ pub(super) fn build_handoff_summary_for_branch(
     }
     sections.push(policy.handoff_close_tag());
     Some(sections.join("\n"))
+}
+
+/// Bounded slice of session transcript entries cloned for a single `session.entries.page`
+/// response without cloning the full session history (`ADR 0007`).
+#[derive(Debug, Clone)]
+pub struct SessionEntriesWindow {
+    /// Total number of transcript entries currently stored in the session.
+    pub total_entry_count: u64,
+    /// Zero-based global sequence index of `entries[0]`.
+    pub base_seq: u64,
+    /// Cloned entries covering `[base_seq .. base_seq + entries.len())`.
+    pub entries: Vec<TranscriptEntry>,
+}
+
+impl AcpdEngine {
+    /// Returns `true` if `session_id` currently exists in memory without cloning any entries.
+    pub async fn session_exists(&self, session_id: &str) -> bool {
+        let map = self.inner.sessions.lock().await;
+        map.contains_key(session_id)
+    }
+
+    /// Registers a subscriber and updates activity timestamp for `session_id` when the transport
+    /// boundary serves a same-connection `session.subscribe(fromSeq)` reply directly.
+    pub async fn register_session_subscriber(&self, session_id: &str) -> bool {
+        let mut map = self.inner.sessions.lock().await;
+        let Some(sess) = map.get_mut(session_id) else {
+            return false;
+        };
+        sess.subscribers = sess.subscribers.saturating_add(1);
+        sess.touch_activity();
+        true
+    }
+
+    /// Clones only the bounded window of transcript entries required to satisfy a single
+    /// `session.entries.page` request (at most `max_entries` entries, or 1 entry when resuming
+    /// a multi-page prose slice), avoiding full-session cloning (`ADR 0007`).
+    pub async fn session_entries_page_window(
+        &self,
+        session_id: &str,
+        before_cursor: Option<&crate::hub::CatalogPageCursor>,
+        max_entries: u32,
+    ) -> Option<Result<SessionEntriesWindow, crate::hub::CatalogErrorCode>> {
+        let map = self.inner.sessions.lock().await;
+        let sess = map.get(session_id)?;
+        let entries = &sess.state.entries;
+        let total = entries.len() as u64;
+        let limit = max_entries.clamp(1, crate::catalog_pager::HARD_CATALOG_PAGE_MAX_ENTRIES);
+
+        if let Some(cur) = before_cursor {
+            match cur.text_end_byte {
+                None => {
+                    if cur.entry_seq > total {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    }
+                    let end = cur.entry_seq as usize;
+                    let start = end.saturating_sub(limit as usize);
+                    return Some(Ok(SessionEntriesWindow {
+                        total_entry_count: total,
+                        base_seq: start as u64,
+                        entries: entries[start..end].to_vec(),
+                    }));
+                }
+                Some(end_byte) => {
+                    let Ok(idx) = usize::try_from(cur.entry_seq) else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    let Some(entry) = entries.get(idx) else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    let prose = match entry {
+                        TranscriptEntry::UserPrompt { text, .. }
+                        | TranscriptEntry::AssistantMessage { text, .. } => Some(text.as_str()),
+                        TranscriptEntry::Compaction { summary, .. }
+                        | TranscriptEntry::ChildCompletion { summary, .. } => summary.as_deref(),
+                        _ => None,
+                    };
+                    let Some(prose) = prose else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    let Ok(end) = usize::try_from(end_byte) else {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    };
+                    if end == 0 || end > prose.len() || !prose.is_char_boundary(end) {
+                        return Some(Err(crate::hub::CatalogErrorCode::InvalidCursor));
+                    }
+                    return Some(Ok(SessionEntriesWindow {
+                        total_entry_count: total,
+                        base_seq: idx as u64,
+                        entries: vec![entry.clone()],
+                    }));
+                }
+            }
+        }
+
+        let end = entries.len();
+        let start = end.saturating_sub(limit as usize);
+        Some(Ok(SessionEntriesWindow {
+            total_entry_count: total,
+            base_seq: start as u64,
+            entries: entries[start..end].to_vec(),
+        }))
+    }
+
+    /// Returns a cloned snapshot of all transcript entries and the session workspace path
+    /// for wire pagination and on-demand detail/asset reads (`ADR 0007`).
+    pub async fn session_entries_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Option<(Vec<TranscriptEntry>, String)> {
+        let map = self.inner.sessions.lock().await;
+        let sess = map.get(session_id)?;
+        Some((
+            sess.state.entries.clone(),
+            sess.state.header.workspace_path.clone(),
+        ))
+    }
+
+    /// Looks up a single transcript entry (or nested `landedTrace` entry) along with its
+    /// zero-based sequence index for catalog delta projection and on-demand detail pulls.
+    pub async fn session_entry_by_id(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        trace_entry_id: Option<&str>,
+    ) -> Option<(TranscriptEntry, u64)> {
+        let map = self.inner.sessions.lock().await;
+        let sess = map.get(session_id)?;
+        for (idx, entry) in sess.state.entries.iter().enumerate() {
+            if entry_id_of(entry) != entry_id {
+                continue;
+            }
+            if let Some(tid) = trace_entry_id {
+                if let TranscriptEntry::AssistantMessage { landed_trace, .. } = entry {
+                    for (t_idx, trace_item) in landed_trace.iter().enumerate() {
+                        if entry_id_of(trace_item) == tid {
+                            return Some((trace_item.clone(), t_idx as u64));
+                        }
+                    }
+                }
+                return None;
+            }
+            return Some((entry.clone(), idx as u64));
+        }
+        None
+    }
+
+    /// Returns all known workspace root directories (registered projects + session workspaces)
+    /// used as the filesystem boundary for `node.file.stream.pull(kind="path")`.
+    pub async fn allowed_workspace_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = Vec::new();
+        {
+            let projects = self.inner.projects.lock().await;
+            for p in projects.iter() {
+                if !p.root_path.trim().is_empty() {
+                    roots.push(std::path::PathBuf::from(&p.root_path));
+                }
+                for ws in &p.workspaces {
+                    if !ws.path.trim().is_empty() {
+                        roots.push(std::path::PathBuf::from(&ws.path));
+                    }
+                }
+            }
+        }
+        {
+            let sessions = self.inner.sessions.lock().await;
+            for s in sessions.values() {
+                if !s.state.header.workspace_path.trim().is_empty() {
+                    roots.push(std::path::PathBuf::from(&s.state.header.workspace_path));
+                }
+            }
+        }
+        roots
+    }
 }
 
 pub(super) fn sanitize_cold_restored_branches(state: &mut SessionState, now: &str) {

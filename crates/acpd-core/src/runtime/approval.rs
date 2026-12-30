@@ -23,10 +23,22 @@ use super::hook::PermissionHookOutcome;
 use super::{new_msg_id, AcpdEngine, ApprovalResponderKind, PendingApprovalEntry};
 
 impl AcpdEngine {
-    pub(super) async fn pending_approvals_for(
+    /// Returns a cloned active pending approval by `(session_id, approval_id)` for on-demand
+    /// approval detail pagination (`ADR 0007 §4.7`).
+    pub async fn pending_approval_by_id(
         &self,
         session_id: &str,
-    ) -> Vec<ApprovalRequestedEvent> {
+        approval_id: &str,
+    ) -> Option<ApprovalRequestedEvent> {
+        let approvals = self.inner.approvals.lock().await;
+        approvals
+            .get(approval_id)
+            .filter(|a| a.event.session_id == session_id)
+            .map(|a| a.event.clone())
+    }
+
+    /// Returns all active pending approvals for `session_id` (used for snapshot / subscribe replay).
+    pub async fn pending_approvals_for(&self, session_id: &str) -> Vec<ApprovalRequestedEvent> {
         self.inner
             .approvals
             .lock()

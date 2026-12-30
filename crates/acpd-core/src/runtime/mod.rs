@@ -26,6 +26,7 @@ mod transfer;
 pub use reaper::{
     EngineResourceTelemetry, ReaperAction, ReaperInterventionRecord, ReaperSweepReport,
 };
+pub use session::SessionEntriesWindow;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;

@@ -1,5 +1,7 @@
 //! Headless UDS/WS daemon entrypoint for `polyglot-acpd`.
 
+mod catalog_bridge;
+mod file_stream;
 mod server;
 
 use std::net::SocketAddr;

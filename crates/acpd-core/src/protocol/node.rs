@@ -602,7 +602,9 @@ pub struct ApprovalRequestedEvent {
     /// Engine populates normalized permission details when `kind` is `Permission`; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PendingPermissionPayload>,
-    /// Engine populates the interactive question payload when `kind` is `Question`; clients treat it as read-only.
+    /// Engine populates the raw ACP `ElicitationRequest` JSON when `kind` is `Question`
+    /// for in-process FFI hosts (`ADR 0007 §2.2`); `acpd-daemon` converts it to
+    /// `PendingQuestionPayload` strictly at the network relay wire boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Value>,
 }

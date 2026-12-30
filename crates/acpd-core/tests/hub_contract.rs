@@ -115,18 +115,44 @@ fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
     // Try outbound event/result types first; otherwise decode as InboundCommand.
     match msg_type {
         "session.snapshot" => {
-            let typed: SessionSnapshotEvent =
-                serde_json::from_value(payload).expect("decode SessionSnapshotEvent");
-            serde_json::to_value(&typed).expect("encode SessionSnapshotEvent")
+            let typed: CatalogSessionSnapshot =
+                serde_json::from_value(payload).expect("decode CatalogSessionSnapshot");
+            serde_json::to_value(&typed).expect("encode CatalogSessionSnapshot")
         }
         "session.delta" => {
-            let typed: SessionDelta = serde_json::from_value(payload).expect("decode SessionDelta");
-            serde_json::to_value(&typed).expect("encode SessionDelta")
+            let typed: CatalogSessionDelta =
+                serde_json::from_value(payload).expect("decode CatalogSessionDelta");
+            serde_json::to_value(&typed).expect("encode CatalogSessionDelta")
+        }
+        "session.entries.page" => {
+            let typed: SessionEntriesPageRequest =
+                serde_json::from_value(payload).expect("decode SessionEntriesPageRequest");
+            serde_json::to_value(&typed).expect("encode SessionEntriesPageRequest")
+        }
+        "session.entries.page.result" => {
+            let typed: SessionEntriesPageResult =
+                serde_json::from_value(payload).expect("decode SessionEntriesPageResult");
+            serde_json::to_value(&typed).expect("encode SessionEntriesPageResult")
+        }
+        "session.entry.detail.get" => {
+            let typed: SessionEntryDetailGetRequest =
+                serde_json::from_value(payload).expect("decode SessionEntryDetailGetRequest");
+            serde_json::to_value(&typed).expect("encode SessionEntryDetailGetRequest")
+        }
+        "session.entry.detail.result" => {
+            let typed: SessionEntryDetailResult =
+                serde_json::from_value(payload).expect("decode SessionEntryDetailResult");
+            serde_json::to_value(&typed).expect("encode SessionEntryDetailResult")
+        }
+        "node.file.stream.pull" => {
+            let typed: NodeFileStreamPullRequest =
+                serde_json::from_value(payload).expect("decode NodeFileStreamPullRequest");
+            serde_json::to_value(&typed).expect("encode NodeFileStreamPullRequest")
         }
         "approval.requested" => {
-            let typed: ApprovalRequestedEvent =
-                serde_json::from_value(payload).expect("decode ApprovalRequestedEvent");
-            serde_json::to_value(&typed).expect("encode ApprovalRequestedEvent")
+            let typed: PaginatedApprovalRequestedEvent =
+                serde_json::from_value(payload).expect("decode PaginatedApprovalRequestedEvent");
+            serde_json::to_value(&typed).expect("encode PaginatedApprovalRequestedEvent")
         }
         "node.inventory" => {
             let typed: NodeInventory =
@@ -174,9 +200,9 @@ fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
             serde_json::to_value(&typed).expect("encode SessionBranchLandBatchResult")
         }
         "session.branch.peek.result" => {
-            let typed: SessionBranchPeekResult =
-                serde_json::from_value(payload).expect("decode SessionBranchPeekResult");
-            serde_json::to_value(&typed).expect("encode SessionBranchPeekResult")
+            let typed: CatalogSessionBranchPeekResult =
+                serde_json::from_value(payload).expect("decode CatalogSessionBranchPeekResult");
+            serde_json::to_value(&typed).expect("encode CatalogSessionBranchPeekResult")
         }
         "session.evicted" => {
             let typed: SessionEvictedEvent =
@@ -261,12 +287,12 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
         let reencoded_payload = roundtrip_typed_payload(&env.message_type, env.payload);
 
         if name == "session_snapshot_active" {
-            let snap: acpd_core::hub::SessionSnapshotEvent =
+            let snap: acpd_core::hub::CatalogSessionSnapshot =
                 serde_json::from_value(reencoded_payload.clone()).expect("redecode snapshot");
             saw_assistant_message = snap
                 .entries
                 .iter()
-                .any(|e| matches!(e, acpd_core::hub::TranscriptEntry::AssistantMessage { .. }));
+                .any(|e| matches!(e, acpd_core::hub::CatalogEntry::AssistantMessage { .. }));
         }
         if env.message_type == "host.hook.invoke" {
             saw_host_hook_invoke = true;
@@ -275,13 +301,13 @@ fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
             saw_child_completed = true;
         }
         if env.message_type == "session.delta" {
-            let delta: acpd_core::hub::SessionDelta =
+            let delta: acpd_core::hub::CatalogSessionDelta =
                 serde_json::from_value(reencoded_payload.clone()).expect("redecode delta");
             if delta.ops.iter().any(|op| {
                 matches!(
                     op,
-                    acpd_core::hub::TranscriptDeltaOp::EntryAppend {
-                        entry: acpd_core::hub::TranscriptEntry::ChildCompletion { .. }
+                    acpd_core::hub::CatalogDeltaOp::EntryAppend {
+                        entry: acpd_core::hub::CatalogEntry::ChildCompletion { .. }
                     }
                 )
             }) {
@@ -1357,4 +1383,434 @@ fn node_inventory_agents_roundtrips_omitted_empty_and_populated_against_schema()
     .unwrap();
     validate_against_schema(&schema, &schema, &env_populated, "node.inventory.populated")
         .expect("populated agents inventory conforms to schema");
+}
+
+#[test]
+fn catalog_schema_strictly_rejects_legacy_heavy_and_incomplete_frames() {
+    let (schema, cases) = load_schema_and_golden();
+
+    // 1. Legacy heavy fields on ToolCallCatalogEntry (`rawInput`, `rawOutput`, `content`) MUST be rejected.
+    for forbidden in ["rawInput", "rawOutput", "content", "locations"] {
+        let mut snap = cases["session_snapshot_active"].clone();
+        snap["payload"]["entries"][2]
+            .as_object_mut()
+            .unwrap()
+            .insert(forbidden.to_string(), json!("forbidden"));
+        assert!(
+            validate_against_schema(&schema, &schema, &snap, forbidden).is_err(),
+            "ToolCallCatalogEntry must reject legacy heavy field `{forbidden}`"
+        );
+    }
+
+    // 2. Legacy `text` on ThoughtCatalogEntry MUST be rejected.
+    let mut thought_with_text = cases["session_snapshot_active"].clone();
+    thought_with_text["payload"]["entries"][1]["text"] = json!("leaked thought");
+    assert!(
+        validate_against_schema(&schema, &schema, &thought_with_text, "thought.text").is_err(),
+        "ThoughtCatalogEntry must reject raw `text`"
+    );
+
+    // 3. Missing required catalog fields (`detailTag`, `hasMoreBefore`, `pendingApprovalIds`) MUST be rejected.
+    let mut missing_detail_tag = cases["session_snapshot_active"].clone();
+    missing_detail_tag["payload"]["entries"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("detailTag");
+    assert!(
+        validate_against_schema(&schema, &schema, &missing_detail_tag, "missing.detailTag")
+            .is_err(),
+        "ToolCallCatalogEntry missing detailTag must be rejected"
+    );
+
+    let mut missing_snap_cursor = cases["session_snapshot_active"].clone();
+    missing_snap_cursor["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hasMoreBefore");
+    assert!(
+        validate_against_schema(
+            &schema,
+            &schema,
+            &missing_snap_cursor,
+            "missing.hasMoreBefore"
+        )
+        .is_err(),
+        "CatalogSessionSnapshot missing hasMoreBefore must be rejected"
+    );
+
+    // 4. Legacy `consolidatedDiffs` or inline `pendingApproval` on SessionSnapshot MUST be rejected.
+    for forbidden in ["consolidatedDiffs", "pendingApproval"] {
+        let mut bad_snap = cases["session_snapshot_active"].clone();
+        bad_snap["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert(forbidden.to_string(), json!([]));
+        assert!(
+            validate_against_schema(&schema, &schema, &bad_snap, forbidden).is_err(),
+            "CatalogSessionSnapshot must reject `{forbidden}`"
+        );
+    }
+
+    // 5. `text_append` with `field: "stdout"` or `"stderr"` MUST be rejected on catalog wire.
+    for forbidden_field in ["stdout", "stderr"] {
+        let bad_delta = json!({
+            "version": 1,
+            "id": "neg-delta-1",
+            "type": "session.delta",
+            "timestamp": "2026-12-30T10:00:00Z",
+            "nodeId": "node-desktop-1",
+            "payload": {
+                "sessionId": "sess-golden-1",
+                "seq": 99,
+                "ops": [{
+                    "op": "text_append",
+                    "entryId": "ent-sh-1",
+                    "field": forbidden_field,
+                    "delta": "chunk"
+                }]
+            }
+        });
+        assert!(
+            validate_against_schema(&schema, &schema, &bad_delta, forbidden_field).is_err(),
+            "CatalogDeltaOp.text_append must reject field `{forbidden_field}`"
+        );
+    }
+
+    // 6. Legacy `tool_call_patch` carrying `rawOutput` MUST be rejected.
+    let mut bad_patch = cases["session_delta_settlement"].clone();
+    bad_patch["payload"]["ops"][1]["rawOutput"] = json!("leaked");
+    assert!(
+        validate_against_schema(&schema, &schema, &bad_patch, "patch.rawOutput").is_err(),
+        "CatalogDeltaOp.tool_call_patch must reject rawOutput"
+    );
+
+    // 7. Wire `queuedPrompts` attachment carrying `bytesBase64` MUST be rejected.
+    let mut bad_queue = cases["session_delta_queue_replace"].clone();
+    bad_queue["payload"]["ops"][0]["queuedPrompts"][0]["attachments"] = json!([{
+        "kind": "image",
+        "displayName": "pic.png",
+        "bytesBase64": "AAAA"
+    }]);
+    assert!(
+        validate_against_schema(&schema, &schema, &bad_queue, "queue.bytesBase64").is_err(),
+        "CatalogQueuedPromptItem attachment must reject bytesBase64"
+    );
+
+    // 8. Unpaginated legacy `approval.requested` carrying raw `toolCall` MUST be rejected.
+    let bad_approval = json!({
+        "version": 1,
+        "id": "neg-apr-1",
+        "type": "approval.requested",
+        "timestamp": "2026-12-30T10:00:00Z",
+        "nodeId": "node-desktop-1",
+        "payload": {
+            "approvalId": "apr-legacy",
+            "sessionId": "sess-golden-1",
+            "kind": "permission",
+            "receivedAt": "2026-12-30T10:00:00Z",
+            "permission": {
+                "toolCall": { "title": "legacy" },
+                "options": []
+            }
+        }
+    });
+    assert!(
+        validate_against_schema(&schema, &schema, &bad_approval, "approval.legacy").is_err(),
+        "approval.requested must reject unpaginated legacy permission payload"
+    );
+}
+
+#[test]
+fn elicitation_and_grok_questions_align_with_pending_question_schema() {
+    use acpd_core::acp::ElicitationRequest;
+    use acpd_core::hub::{ApprovalKind, PaginatedApprovalRequestedEvent, PendingQuestionPayload};
+    use acpd_core::providers::grok::{normalize_grok_ask_user_question, GrokAskUserQuestionParams};
+
+    let (schema, _) = load_schema_and_golden();
+
+    // 1. Standard ACP elicitation/create (form mode).
+    let elicit = ElicitationRequest {
+        mode: "form".to_string(),
+        message: "Configure release channel".to_string(),
+        session_id: Some("acp-1".to_string()),
+        tool_call_id: Some("tc-q1".to_string()),
+        elicitation_id: Some("elicit-form-1".to_string()),
+        requested_schema: Some(json!({
+            "type": "object",
+            "properties": {
+                "channel": {
+                    "type": "string",
+                    "title": "Release channel",
+                    "description": "Channel",
+                    "oneOf": [
+                        { "const": "canary", "title": "Canary" },
+                        { "const": "stable", "title": "Stable" }
+                    ]
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "title": "Dry run only?"
+                }
+            }
+        })),
+        url: None,
+        meta: None,
+    };
+    let q_form = PendingQuestionPayload::from_elicitation(&elicit, "apr-fallback");
+    assert_eq!(q_form.id, "elicit-form-1");
+    assert_eq!(q_form.questions.len(), 2);
+
+    let env_form = serde_json::to_value(Envelope::new(
+        "q-form-1",
+        "approval.requested",
+        "2026-12-30T10:00:00Z",
+        PaginatedApprovalRequestedEvent {
+            approval_id: "apr-q-form".to_string(),
+            node_id: Some("node-1".to_string()),
+            session_id: "sess-1".to_string(),
+            branch_id: None,
+            kind: ApprovalKind::Question,
+            received_at: "2026-12-30T10:00:00Z".to_string(),
+            expires_at: None,
+            permission: None,
+            question: Some(q_form),
+            cross_session_dispatch: None,
+        },
+    ))
+    .unwrap();
+    validate_against_schema(&schema, &schema, &env_form, "approval.question.form")
+        .expect("aligned form PendingQuestionPayload must conform to schema");
+
+    // 2. Grok _x.ai/ask_user_question preserves exact question text as item.id for answer round-trip.
+    let grok_params = GrokAskUserQuestionParams {
+        session_id: Some("acp-grok-1".to_string()),
+        tool_call_id: Some("tc-grok-q1".to_string()),
+        questions: vec![json!({
+            "question": "Which runtime should be benchmarked?",
+            "header": "Runtime",
+            "multiSelect": true,
+            "options": [
+                { "label": "Rust", "description": "Native daemon" },
+                { "label": "Go", "description": "Relay hub" }
+            ]
+        })],
+    };
+    let (grok_elicit, keys) = normalize_grok_ask_user_question(&grok_params);
+    let q_grok = PendingQuestionPayload::from_elicitation(&grok_elicit, "apr-grok-q");
+    assert_eq!(q_grok.questions.len(), 1);
+    assert_eq!(q_grok.questions[0].id, keys[0]);
+    assert!(q_grok.questions[0].is_multi_select);
+    assert_eq!(q_grok.questions[0].options.len(), 2);
+
+    let env_grok = serde_json::to_value(Envelope::new(
+        "q-grok-1",
+        "approval.requested",
+        "2026-12-30T10:00:00Z",
+        PaginatedApprovalRequestedEvent {
+            approval_id: "apr-grok-q".to_string(),
+            node_id: Some("node-1".to_string()),
+            session_id: "sess-1".to_string(),
+            branch_id: None,
+            kind: ApprovalKind::Question,
+            received_at: "2026-12-30T10:00:00Z".to_string(),
+            expires_at: None,
+            permission: None,
+            question: Some(q_grok),
+            cross_session_dispatch: None,
+        },
+    ))
+    .unwrap();
+    validate_against_schema(&schema, &schema, &env_grok, "approval.question.grok")
+        .expect("aligned Grok PendingQuestionPayload must conform to schema");
+
+    // 3. Codex `_meta.codex.role == "user_note"`, `_other` / `_note` companion properties,
+    // `_meta.codex.isSecret`, and `"None of the above"` sentinel preserve parent ownership
+    // on wire conversion while in-process ApprovalRequestedEvent keeps raw ElicitationRequest JSON.
+    let codex_elicit = ElicitationRequest {
+        mode: "form".to_string(),
+        message: "Select deployment target".to_string(),
+        session_id: Some("acp-codex-1".to_string()),
+        tool_call_id: Some("tc-codex-q1".to_string()),
+        elicitation_id: Some("elicit-codex-1".to_string()),
+        requested_schema: Some(json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "title": "Target cluster",
+                    "_meta": { "codex": { "isOther": true } },
+                    "oneOf": [
+                        { "const": "staging", "title": "Staging" },
+                        { "const": "None of the above", "title": "None of the above" }
+                    ]
+                },
+                "custom_note_key": {
+                    "type": "string",
+                    "title": "Additional notes",
+                    "_meta": { "codex": { "role": "user_note", "questionId": "target" } }
+                },
+                "region": {
+                    "type": "string",
+                    "title": "Region",
+                    "enum": ["us-east", "eu-west"]
+                },
+                "region_other": {
+                    "type": "string",
+                    "title": "Other region"
+                },
+                "api_token": {
+                    "type": "string",
+                    "title": "Token",
+                    "_meta": { "codex": { "isSecret": true } }
+                }
+            }
+        })),
+        url: None,
+        meta: None,
+    };
+
+    // In-process FFI event retains raw ElicitationRequest JSON untouched (`ADR 0007 §2.2`).
+    let in_process_event = acpd_core::hub::ApprovalRequestedEvent {
+        approval_id: "apr-codex-1".to_string(),
+        node_id: Some("node-1".to_string()),
+        session_id: "sess-1".to_string(),
+        branch_id: None,
+        kind: ApprovalKind::Question,
+        received_at: "2026-12-30T10:00:00Z".to_string(),
+        expires_at: None,
+        permission: None,
+        question: serde_json::to_value(&codex_elicit).ok(),
+    };
+    assert!(
+        in_process_event
+            .question
+            .as_ref()
+            .and_then(|v| v.get("requestedSchema"))
+            .is_some(),
+        "in-process ApprovalRequestedEvent.question must preserve raw requestedSchema for FFI hosts"
+    );
+
+    // Wire boundary projects into canonical PendingQuestionPayload with preserved companion bindings.
+    let mut projector = acpd_core::catalog_pager::CatalogProjectionState::with_boot_id("boot-q");
+    let shell = acpd_core::catalog_pager::EnvelopeShell {
+        id: "q-codex-wire-1".to_string(),
+        message_type: "approval.requested".to_string(),
+        timestamp: "2026-12-30T10:00:00Z".to_string(),
+        node_id: Some("node-1".to_string()),
+        correlation_id: None,
+    };
+    let wire_event = projector
+        .build_paginated_approval_requested(&in_process_event, &shell)
+        .expect("project question approval at wire boundary");
+    let wire_q = wire_event.question.as_ref().expect("wire question payload");
+    assert_eq!(
+        wire_q.questions.len(),
+        3,
+        "companion note/other properties must fold into parent questions, not become standalone items"
+    );
+    let target_q = wire_q
+        .questions
+        .iter()
+        .find(|q| q.id == "target")
+        .expect("target question");
+    assert_eq!(target_q.note_field_id.as_deref(), Some("custom_note_key"));
+    assert_eq!(
+        target_q.other_sentinel_value.as_deref(),
+        Some("None of the above")
+    );
+    assert_eq!(
+        target_q.options.len(),
+        1,
+        "synthetic None of the above sentinel must be folded out of selectable options"
+    );
+    let region_q = wire_q
+        .questions
+        .iter()
+        .find(|q| q.id == "region")
+        .expect("region question");
+    assert_eq!(region_q.note_field_id.as_deref(), Some("region_other"));
+    let token_q = wire_q
+        .questions
+        .iter()
+        .find(|q| q.id == "api_token")
+        .expect("api_token question");
+    assert!(token_q.is_secret);
+
+    let env_codex = serde_json::to_value(shell.wrap(&wire_event)).unwrap();
+    validate_against_schema(&schema, &schema, &env_codex, "approval.question.codex")
+        .expect("wire PendingQuestionPayload with companion noteFieldId must conform to schema");
+}
+
+#[test]
+fn detail_page_tool_output_distinguishes_content_text_and_raw_output_origin() {
+    use acpd_core::acp::{ContentBlock, ToolCallContent, ToolCallStatus};
+    use acpd_core::catalog_pager::{DetailSourceRef, EnvelopeShell};
+    use acpd_core::hub::{DetailPageItem, DetailTarget, ToolOutputOrigin, TranscriptEntry};
+
+    let (schema, _) = load_schema_and_golden();
+    let entry = TranscriptEntry::ToolCall {
+        id: "tc-origin-1".to_string(),
+        timestamp: "2026-12-30T10:00:00Z".to_string(),
+        tool_call_id: "call-origin-1".to_string(),
+        title: "Read summary".to_string(),
+        kind: Some("read".to_string()),
+        status: ToolCallStatus::Completed,
+        content: vec![ToolCallContent::Content {
+            content: ContentBlock::Text {
+                text: "content-only summary line".to_string(),
+            },
+        }],
+        locations: Vec::new(),
+        raw_input: None,
+        raw_output: Some(json!({"exit": 0})),
+        agent_id: None,
+        branch_id: None,
+        detached: false,
+        detached_at_epoch: None,
+    };
+
+    let mut projector = acpd_core::catalog_pager::CatalogProjectionState::with_boot_id("boot-o");
+    let target = DetailTarget::Entry {
+        entry_id: "tc-origin-1".to_string(),
+        trace_entry_id: None,
+    };
+    let shell = EnvelopeShell {
+        id: "det-origin-1".to_string(),
+        message_type: "session.entry.detail.result".to_string(),
+        timestamp: "2026-12-30T10:00:01Z".to_string(),
+        node_id: Some("node-1".to_string()),
+        correlation_id: Some("req-origin-1".to_string()),
+    };
+    let res = projector
+        .build_entry_detail_page(
+            "sess-1",
+            &target,
+            DetailSourceRef::Entry {
+                entry: &entry,
+                entry_id: "tc-origin-1",
+                trace_entry_id: None,
+            },
+            None,
+            None,
+            None,
+            &shell,
+        )
+        .expect("build detail page");
+    assert_eq!(res.items.len(), 2);
+    match &res.items[0] {
+        DetailPageItem::ToolOutput { origin, data, .. } => {
+            assert_eq!(*origin, ToolOutputOrigin::ContentText);
+            assert_eq!(data, "content-only summary line");
+        }
+        other => panic!("expected ContentText ToolOutput first, got {other:?}"),
+    }
+    match &res.items[1] {
+        DetailPageItem::ToolOutput { origin, .. } => {
+            assert_eq!(*origin, ToolOutputOrigin::RawOutput);
+        }
+        other => panic!("expected RawOutput ToolOutput second, got {other:?}"),
+    }
+    let env_val = serde_json::to_value(shell.wrap(&res)).unwrap();
+    validate_against_schema(&schema, &schema, &env_val, "detail.tool_output.origin")
+        .expect("tool_output items with origin must validate against schema");
 }
