@@ -115,6 +115,8 @@ impl SessionState {
     }
 
     /// Applies one parsed ACP update using provider-declared config slot matchers.
+    // Legacy complexity (41/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub fn apply_update_with_slots(
         &mut self,
         update: &ParsedSessionUpdate,

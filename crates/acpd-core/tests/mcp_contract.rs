@@ -346,6 +346,8 @@ fn invariant_documentation_completeness_for_instructions_tools_and_parameters() 
 // -----------------------------------------------------------------------------
 
 #[test]
+// Legacy contract test complexity (26/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn invariant_session_creation_parameter_symmetry_and_permission_inheritance() {
     let cfg = McpProtocolConfig::default();
     let tools = build_core_tool_definitions(&cfg);

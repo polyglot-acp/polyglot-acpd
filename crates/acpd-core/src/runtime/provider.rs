@@ -107,6 +107,8 @@ impl AcpdEngine {
         self.emit(self.build_incremental_inventory_envelope().await);
     }
 
+    // Legacy complexity (26/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_provider_probe(&self, corr_id: String, req: ProviderProbeRequest) {
         let Some(manifest) = self.find_manifest(&req.provider_id).await else {
             self.emit_error(

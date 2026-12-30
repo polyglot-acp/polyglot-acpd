@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+// Legacy test helper complexity (29/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 pub fn validate_against_schema(
     root: &Value,
     schema: &Value,

@@ -1907,6 +1907,8 @@ pub struct PendingQuestionPayload {
 impl PendingQuestionPayload {
     /// Converts a raw ACP [`crate::acp::ElicitationRequest`] (including normalized Grok
     /// `_x.ai/ask_user_question` requests) into the canonical [`PendingQuestionPayload`].
+    // Legacy complexity (26/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub fn from_elicitation(req: &crate::acp::ElicitationRequest, fallback_id: &str) -> Self {
         let id = req
             .elicitation_id

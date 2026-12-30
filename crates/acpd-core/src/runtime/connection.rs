@@ -47,6 +47,8 @@ impl AcpdEngine {
     /// 1. `session/resume`
     /// 2. `session/load` (with replay dedup)
     /// 3. `session/new` (with handoff context fallback)
+    // Legacy complexity (69/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn ensure_connected(
         &self,
         session_id: &str,

@@ -208,6 +208,8 @@ impl AcpdEngine {
         self.emit(self.build_incremental_inventory_envelope().await);
     }
 
+    // Legacy complexity (26/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_session_hydrate(&self, corr_id: String, req: SessionHydrateRequest) {
         let now = now_rfc3339();
         let title = if !req.title.trim().is_empty() {
@@ -383,6 +385,8 @@ impl AcpdEngine {
         self.emit_ack(corr_id, Some("session_hydrated".to_string()), Some(header));
     }
 
+    // Legacy complexity (30/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_session_update(&self, corr_id: String, req: SessionUpdateRequest) {
         let mut disconnect_live: Option<LiveAgentHandle> = None;
         let header = {
@@ -555,6 +559,8 @@ impl AcpdEngine {
         self.emit(self.build_incremental_inventory_envelope().await);
     }
 
+    // Legacy complexity (33/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_session_disconnect(
         &self,
         corr_id: String,
@@ -800,6 +806,8 @@ impl AcpdEngine {
         self.emit(self.build_incremental_inventory_envelope().await);
     }
 
+    // Legacy complexity (40/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_session_switch_provider(
         &self,
         corr_id: String,
@@ -1423,6 +1431,8 @@ impl AcpdEngine {
         }
     }
 
+    // Legacy complexity (36/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_session_config_set(
         &self,
         corr_id: String,

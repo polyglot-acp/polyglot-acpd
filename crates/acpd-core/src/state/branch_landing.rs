@@ -444,7 +444,8 @@ impl SessionState {
     ///
     /// Returns [`Err(BranchLandError::EmptyBranch)`] when the branch has no non-empty assistant
     /// output and no explicit `summary_text` was supplied.
-    #[allow(clippy::too_many_arguments)]
+    // Legacy complexity (27/25); split during follow-up refactor.
+    #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
     pub fn try_land_side_branch(
         &mut self,
         branch_id: &str,
@@ -765,7 +766,8 @@ impl SessionState {
     /// siblings at any touched anchor that are NOT part of `branch_ids` and increments
     /// `mainline_epoch` once. Whenever 2+ sibling branches share an `anchor_entry_id`, mints or
     /// reuses ONE shared `merge_group_id` across all landed siblings and their mainline entries.
-    #[allow(clippy::too_many_arguments)]
+    // Legacy complexity (36/25); split during follow-up refactor.
+    #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
     pub fn try_land_side_branches_batch(
         &mut self,
         branch_ids: &[String],

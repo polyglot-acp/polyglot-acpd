@@ -42,6 +42,8 @@ pub(super) enum CompactionExit {
 }
 
 impl AcpdEngine {
+    // Legacy complexity (101/25); split during P2 prompt refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn handle_prompt_send(&self, corr_id: String, req: PromptSendRequest) {
         let cmid = req.client_message_id.clone();
         let mut disconnect_live: Option<LiveAgentHandle> = None;
@@ -945,6 +947,8 @@ impl AcpdEngine {
     /// When `include_detached_waiter == true` (explicit `session.background_task.cancel` of a
     /// local child session), an active `detached_bg_wait_gen` waiter is also cancelled so the
     /// child stops cleanly and emits `orchestration.child_completed(cancelled)`.
+    // Legacy complexity (35/25); split during P2 prompt refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn cancel_session_turn_inner(
         &self,
         session_id: &str,
@@ -3009,7 +3013,8 @@ impl AcpdEngine {
     ///   `SessionState::apply_turn_result_with_background`, `TurnTelemetryTracker::on_turn_settle`,
     ///   `SemanticEventAggregator::on_turn_settled`, `AcpdEngine::execute_session_compaction`,
     ///   `AcpdEngine::pop_next_after_compaction`.
-    #[allow(clippy::too_many_arguments)]
+    // Legacy complexity (58/25); split during P2 prompt refactor.
+    #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
     async fn settle_turn_result(
         &self,
         session_id: &str,
@@ -3725,6 +3730,8 @@ impl AcpdEngine {
     /// the silent continuation turn under the settlement lock while preserving the interrupted
     /// turn's `active_turn_parent_target`, or emits the terminal `orchestration.child_completed`
     /// (`cancelled` / `failed`) if continuation is aborted or cannot start.
+    // Legacy complexity (63/25); split during P2 prompt refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn execute_session_compaction(
         &self,
         session_id: &str,
@@ -4244,7 +4251,8 @@ impl AcpdEngine {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // Legacy complexity (67/25); split during P2 prompt refactor.
+    #[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
     async fn finish_compaction_settlement(
         &self,
         session_id: &str,
@@ -4662,6 +4670,8 @@ impl AcpdEngine {
     /// or Step 2.5 (`config_overrides`), atomically draining pending approvals, consuming any
     /// scheduled `pending_compaction` (so it can never strand on `Idle`), executing scheduled
     /// compaction when `ForceSteer` triggered it, and returning the next reserved prompt (if any).
+    // Legacy complexity (27/25); split during P2 prompt refactor.
+    #[allow(clippy::cognitive_complexity)]
     async fn settle_early_turn_interrupt(
         &self,
         session_id: &str,
@@ -5008,6 +5018,8 @@ impl AcpdEngine {
 
 /// Converts Hub Protocol v1 `ComposerAttachment` payloads on `prompt.send` into ACP
 /// [`ContentBlock`] items when the sender (such as `polyglot-web`) does not pre-build `blocks`.
+// Legacy complexity (27/25); split during P2 prompt refactor.
+#[allow(clippy::cognitive_complexity)]
 pub(super) fn build_blocks_from_attachments(
     prompt: &str,
     attachments: &[PromptAttachmentInput],

@@ -163,6 +163,8 @@ impl AcpdEngine {
         result
     }
 
+    // Legacy complexity (34/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     async fn summarize_via_ephemeral_session(
         &self,
         agent_profile_id: &str,

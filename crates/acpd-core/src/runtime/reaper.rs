@@ -170,6 +170,8 @@ impl AcpdEngine {
     /// - Evicts eligible disconnected, unsubscribed sessions older than
     ///   `idle_reaper.idle_evict_ttl`.
     /// - Closes detached handles and kills OS process trees outside all engine locks.
+    // Legacy complexity (27/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub async fn reap_idle_once(&self) -> ReaperSweepReport {
         let cfg = &self.inner.config.runtime.idle_reaper;
         let disconnect_ttl = cfg.idle_disconnect_ttl;

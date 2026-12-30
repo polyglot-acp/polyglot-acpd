@@ -29,3 +29,6 @@ webpki-roots = "0.26"
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.1"
+
+[lints]
+workspace = true

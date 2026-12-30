@@ -1255,6 +1255,8 @@ async fn m3_deep_branch_followups_reland_switch_adopted_peer_peek_curation_and_r
 }
 
 #[test]
+// Legacy test complexity (29/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist() {
     use crate::engine::branch::{
         append_branch_scope_to_url, build_branch_context_directive, decide_side_branch_permission,
@@ -1463,6 +1465,8 @@ fn p0_02_p0_07_side_branch_mcp_sanitization_url_rewrite_and_permission_allowlist
 }
 
 #[test]
+// Legacy test complexity (31/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and_truncation() {
     use crate::acp::{
         ParsedSessionUpdate, SessionPromptResult, StopReason, TokenUsage, ToolCallStatus,
@@ -3128,6 +3132,8 @@ async fn verifier_fixes_mid_turn_branch_land_handoff_and_whitespace_anchor_dedup
 }
 
 #[test]
+// Legacy test complexity (30/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn v2_01_09_converged_merge_groups_and_two_mode_branch_guidance() {
     use crate::engine::branch::build_branch_context_directive;
     use crate::hub::{BranchLandedBy, BranchReturnPolicy, SideBranchStatus, TranscriptDeltaOp};

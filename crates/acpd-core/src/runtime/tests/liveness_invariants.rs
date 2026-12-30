@@ -775,6 +775,8 @@ async fn wait_until_session_settled(
 /// Core boundary-only liveness oracle: verifies bounded recovery, zero lingering active entries
 /// or locks via `session.snapshot`, and full follow-up health (`config.set`, `session.update`,
 /// `prompt.send` -> reply, and `session.compact`).
+// Legacy test helper complexity (30/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 async fn assert_session_recovers_and_accepts_followup(
     engine: &AcpdEngine,
     rx: &mut broadcast::Receiver<Envelope>,

@@ -20,6 +20,8 @@ fn fixtures_dir() -> PathBuf {
 }
 
 #[test]
+// Legacy golden fixture test complexity (53/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn golden_conformance_agy_session_fixture() {
     let ndjson = std::fs::read_to_string(fixtures_dir().join("agy_session.ndjson"))
         .expect("read agy_session.ndjson");
@@ -211,6 +213,8 @@ fn golden_conformance_agy_session_fixture() {
 }
 
 #[test]
+// Legacy golden fixture test complexity (57/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn golden_conformance_extensions_stream_fixture() {
     let ndjson = std::fs::read_to_string(fixtures_dir().join("extensions_stream.ndjson"))
         .expect("read extensions_stream.ndjson");
@@ -1107,6 +1111,8 @@ fn finalize_open_entries_settles_lingering_in_progress_compaction() {
 }
 
 #[test]
+// Legacy test complexity (34/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_undo() {
     use crate::acp::{ParsedSessionUpdate, SessionPromptResult, StopReason, TokenUsage};
     use crate::hub::ChildCompletionStatus;

@@ -37,6 +37,8 @@ fn extract_moc_citations(summary: &str) -> Vec<&str> {
 }
 
 #[test]
+// Legacy golden contract test complexity (59/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn knowledge_v1_golden_envelopes_cover_all_message_types_and_conform_to_schema() {
     let schema: Value =
         serde_json::from_str(KNOWLEDGE_SCHEMA_RAW).expect("parse knowledge-v1.schema.json");

@@ -101,6 +101,8 @@ fn synthetic_image_bytes(seed: u8, size: usize) -> Vec<u8> {
 }
 
 #[test]
+// Legacy test complexity (28/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn three_5mib_image_session_stays_under_256kib_per_frame_with_exact_raw_output_dedup() {
     let schema = load_schema();
     let mut projector = CatalogProjectionState::with_boot_id("boot-synth-img");
@@ -442,6 +444,8 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
 }
 
 #[test]
+// Legacy test complexity (33/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn running_entry_prefix_append_vs_full_replacement_vs_restructure_and_not_modified() {
     let schema = load_schema();
     let mut projector = CatalogProjectionState::with_boot_id("boot-synth-run");

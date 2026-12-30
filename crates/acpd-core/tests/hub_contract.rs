@@ -255,6 +255,8 @@ fn roundtrip_typed_payload(msg_type: &str, payload: Value) -> Value {
 }
 
 #[test]
+// Legacy golden contract test complexity (33/25); split during follow-up refactor.
+#[allow(clippy::cognitive_complexity)]
 fn golden_hub_fixtures_validate_and_roundtrip_bidirectionally() {
     let (schema, cases) = load_schema_and_golden();
     assert!(

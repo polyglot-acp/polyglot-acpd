@@ -881,6 +881,8 @@ impl AcpdEngine {
 
     /// Handles an incoming Polyglot Node/Hub Protocol v1 [`Envelope`] and emits any correlated
     /// replies, snapshots, deltas, or inventory broadcasts to subscribers.
+    // Legacy complexity (49/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub async fn handle_envelope(&self, env: Envelope) {
         let corr_id = env
             .correlation_id

@@ -473,6 +473,8 @@ impl AcpdEngine {
         self.emit(self.build_incremental_inventory_envelope().await);
     }
 
+    // Legacy complexity (85/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(super) async fn run_side_branch_turn(&self, params: SideBranchRunParams) {
         let SideBranchRunParams {
             session_id,

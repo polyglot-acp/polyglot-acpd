@@ -1,0 +1,4 @@
+# Workspace-wide Clippy thresholds enforced natively via `[workspace.lints.clippy]`
+# and `-D warnings` in CI (no external filename allowlists).
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7

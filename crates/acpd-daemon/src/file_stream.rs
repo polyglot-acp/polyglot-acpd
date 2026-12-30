@@ -296,7 +296,8 @@ async fn handle_entry_asset_pull(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// Legacy complexity (32/25); split during follow-up refactor.
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 async fn handle_path_pull(
     engine: &AcpdEngine,
     target: &HubHttpUploadTarget,

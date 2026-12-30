@@ -238,6 +238,8 @@ impl AcpdEngine {
 
     /// Atomically lands multiple side branches onto `main` in exact caller-specified order
     /// (`session.branch.land_batch`, ADR 0007).
+    // Legacy complexity (28/25); split during follow-up refactor.
+    #[allow(clippy::cognitive_complexity)]
     pub(in crate::runtime) async fn handle_session_branch_land_batch(
         &self,
         corr_id: String,

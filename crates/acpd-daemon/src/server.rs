@@ -337,7 +337,8 @@ pub async fn serve_hub_peer_with_node_id(
     let _ = forward_task.await;
 }
 
-#[allow(clippy::too_many_arguments)]
+// Legacy complexity (31/25); split during follow-up refactor.
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
 async fn serve_hub_peer_internal(
     engine: AcpdEngine,
     mut inbound_rx: mpsc::Receiver<Envelope>,
