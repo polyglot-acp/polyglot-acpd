@@ -2,14 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://polyglot.dev/schemas/drafts/catalog-detail-protocol.schema.json",
   "title": "Polyglot Hub Protocol — Catalog/Detail Separation Draft (ADR 0007)",
-  "description": "Draft 2020-12 JSON Schema for ADR 0007 catalog/detail wire separation, unified 256 KiB envelope-inclusive pagination, on-demand entry detail pull & live streaming, and HTTP entry-asset streaming. Folded into spec/hub-protocol-v1.schema.json during Phase 2 implementation.",
+  "description": "Draft 2020-12 JSON Schema for ADR 0007 catalog/detail wire separation, unified 256 KiB envelope-inclusive pagination, pull-driven on-demand entry and approval details with opaque detailTag/partGeneration tokens, and HTTP entry-asset streaming. Folded into spec/hub-protocol-v1.schema.json during Phase 2 PR A1.",
   "type": "object",
   "required": ["version", "id", "type", "timestamp", "payload"],
   "additionalProperties": false,
   "properties": {
     "version": {
       "const": 1,
-      "description": "Wire protocol version (subject to Open Decision #5 in ADR 0007 on keeping 1 vs bumping to 2)."
+      "description": "Wire protocol version (remains 1 for zero-downtime Option B staged rollout)."
     },
     "id": {
       "type": "string",
@@ -60,16 +60,8 @@
       "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailResult" } } }
     },
     {
-      "if": { "properties": { "type": { "const": "session.entry.detail.subscribe" } } },
-      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailSubscribeRequest" } } }
-    },
-    {
-      "if": { "properties": { "type": { "const": "session.entry.detail.unsubscribe" } } },
-      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailUnsubscribeRequest" } } }
-    },
-    {
-      "if": { "properties": { "type": { "const": "session.entry.detail.delta" } } },
-      "then": { "properties": { "payload": { "$ref": "#/$defs/SessionEntryDetailDeltaEvent" } } }
+      "if": { "properties": { "type": { "const": "approval.requested" } } },
+      "then": { "properties": { "payload": { "$ref": "#/$defs/PaginatedApprovalRequestedEvent" } } }
     },
     {
       "if": { "properties": { "type": { "const": "node.file.stream.pull" } } },
@@ -90,9 +82,7 @@
         "session.entries.page.result",
         "session.entry.detail.get",
         "session.entry.detail.result",
-        "session.entry.detail.subscribe",
-        "session.entry.detail.unsubscribe",
-        "session.entry.detail.delta",
+        "approval.requested",
         "node.file.stream.pull",
         "error"
       ]
@@ -104,10 +94,8 @@
         "entry_not_found",
         "detail_not_available",
         "invalid_cursor",
-        "detail_revision_changed",
         "asset_not_found",
         "asset_too_large",
-        "detail_subscription_limit",
         "payload_too_large",
         "session_not_found",
         "node_offline",
@@ -126,6 +114,16 @@
         "retryable": { "type": "boolean" },
         "details": { "type": "object", "additionalProperties": true }
       }
+    },
+    "OpaqueDetailTag": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Opaque restart-safe entry detail version tag. Settled entries use a deterministic content digest (e.g. 'sha256:<hex>' or 'empty'); running entries use 'live:<bootId>:<monotonicSeq>'."
+    },
+    "OpaquePartGeneration": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Opaque restart-safe per-part prefix-stability token. Stays unchanged on prefix-preserving appends and changes whenever upstream replaces the part non-prefix-preservingly."
     },
     "ToolCallStatus": {
       "type": "string",
@@ -160,7 +158,7 @@
       ]
     },
     "DetailPartSummary": {
-      "description": "Strongly-typed descriptor of an on-demand detail category available for a catalog entry.",
+      "description": "Strongly-typed descriptor of an on-demand detail category available for a catalog entry or approval.",
       "type": "object",
       "required": ["kind", "byteSize", "count"],
       "additionalProperties": false,
@@ -174,7 +172,7 @@
         "count": {
           "type": "integer",
           "minimum": 1,
-          "description": "Number of discrete parts of this kind (e.g., number of diffs or images)."
+          "description": "Number of discrete parts of this kind (e.g. number of diffs or images)."
         }
       }
     },
@@ -281,14 +279,42 @@
       }
     },
     "DetailPageCursor": {
-      "description": "Composite forward-pagination cursor for session.entry.detail.get.",
+      "description": "Composite forward-pagination cursor for session.entry.detail.get, carrying per-part generation to distinguish prefix appends from full part replacements in 1 RTT.",
       "type": "object",
-      "required": ["partIndex", "byteOffset"],
+      "required": ["partIndex", "partGeneration", "byteOffset"],
       "additionalProperties": false,
       "properties": {
         "partIndex": { "type": "integer", "minimum": 0 },
+        "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
         "byteOffset": { "type": "integer", "minimum": 0 }
       }
+    },
+    "DetailTarget": {
+      "description": "Addresses either a transcript entry (top-level or nested inside landedTrace) or a pending approval whose detail exceeds the 256 KiB inline page 1 budget.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "entryId", "traceEntryId"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "entry" },
+            "entryId": { "type": "string", "minLength": 1 },
+            "traceEntryId": {
+              "type": ["string", "null"],
+              "description": "Set when fetching detail of a ThoughtCatalogEntry or ToolCallCatalogEntry nested inside AssistantMessageCatalogEntry.landedTrace."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "approvalId"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "approval" },
+            "approvalId": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
     },
     "EntryAssetSource": {
       "description": "Identifies a binary asset (such as a tool-generated image) stored inside a transcript entry on the owning Node, streamed via the HTTP byte channel without DB migration or WS base64.",
@@ -314,13 +340,24 @@
       }
     },
     "ImageAssetRef": {
-      "description": "Metadata pointer to an image returned inside session.entry.detail.result or detail.delta. Raw bytes MUST be fetched over HTTP GET /v1/nodes/{nodeId}/files/raw.",
+      "description": "Metadata pointer to an image returned inside session.entry.detail.result or approval inlineDetail. Raw bytes MUST be fetched over HTTP GET /v1/nodes/{nodeId}/files/raw.",
       "type": "object",
-      "required": ["kind", "partIndex", "assetId", "mimeType", "byteSize", "source"],
+      "required": [
+        "kind",
+        "partIndex",
+        "partGeneration",
+        "replaced",
+        "assetId",
+        "mimeType",
+        "byteSize",
+        "source"
+      ],
       "additionalProperties": false,
       "properties": {
         "kind": { "const": "image" },
         "partIndex": { "type": "integer", "minimum": 0 },
+        "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
+        "replaced": { "type": "boolean" },
         "assetId": { "type": "string", "minLength": 1 },
         "mimeType": { "type": "string", "minLength": 1 },
         "byteSize": { "type": "integer", "minimum": 0 },
@@ -396,7 +433,7 @@
         "mergeGroupId": { "type": ["string", "null"] },
         "landedTrace": {
           "type": "array",
-          "description": "Catalog-only frozen trace from a landed side branch. Detail for any item is fetched on demand via (entryId, traceEntryId).",
+          "description": "Catalog-only frozen trace from a landed side branch. Detail for any item is fetched on demand via DetailTarget(entryId, traceEntryId).",
           "items": {
             "oneOf": [
               { "$ref": "#/$defs/ThoughtCatalogEntry" },
@@ -420,7 +457,7 @@
         "durationMs",
         "changedFiles",
         "details",
-        "detailRevision"
+        "detailTag"
       ],
       "additionalProperties": false,
       "properties": {
@@ -441,7 +478,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/DetailPartSummary" }
         },
-        "detailRevision": { "type": "integer", "minimum": 0 },
+        "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" },
         "agentId": { "type": ["string", "null"] },
         "toolName": { "type": ["string", "null"] },
         "portal": {
@@ -463,7 +500,7 @@
         "completedAt",
         "durationMs",
         "details",
-        "detailRevision"
+        "detailTag"
       ],
       "additionalProperties": false,
       "properties": {
@@ -478,7 +515,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/DetailPartSummary" }
         },
-        "detailRevision": { "type": "integer", "minimum": 0 },
+        "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" },
         "agentId": { "type": ["string", "null"] },
         "modelId": { "type": ["string", "null"] },
         "modelLabel": { "type": ["string", "null"] },
@@ -502,7 +539,7 @@
         "sharedWithAgent",
         "contextDelivered",
         "details",
-        "detailRevision"
+        "detailTag"
       ],
       "additionalProperties": false,
       "properties": {
@@ -521,7 +558,7 @@
           "type": "array",
           "items": { "$ref": "#/$defs/DetailPartSummary" }
         },
-        "detailRevision": { "type": "integer", "minimum": 0 },
+        "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" },
         "branchId": { "type": ["string", "null"] },
         "detached": { "type": "boolean", "default": false },
         "detachedAtEpoch": { "type": ["integer", "null"], "minimum": 1 }
@@ -593,7 +630,7 @@
       }
     },
     "CatalogSessionSnapshot": {
-      "description": "Catalog-only session snapshot. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB). Strictly excludes consolidatedDiffs and inline attachment base64.",
+      "description": "Catalog-only session snapshot. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB). Strictly excludes consolidatedDiffs, inline attachment base64, and inline approval bodies (active approvals are delivered as separate <= 256 KiB approval.requested frames).",
       "type": "object",
       "required": [
         "header",
@@ -601,7 +638,8 @@
         "entries",
         "totalEntryCount",
         "hasMoreBefore",
-        "nextBeforeCursor"
+        "nextBeforeCursor",
+        "pendingApprovalIds"
       ],
       "additionalProperties": false,
       "properties": {
@@ -621,17 +659,17 @@
         "nextBeforeCursor": {
           "oneOf": [{ "$ref": "#/$defs/CatalogPageCursor" }, { "type": "null" }]
         },
+        "pendingApprovalIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "IDs of active pending approvals for this session. Each pending approval is emitted alongside session.snapshot as its own <= 256 KiB approval.requested frame."
+        },
         "bypassPermissions": { "type": "boolean", "default": false },
         "configOptions": { "type": "array", "items": { "type": "object" } },
         "availableCommands": { "type": "array", "items": { "type": "object" } },
         "plan": { "type": "array", "items": { "type": "object" } },
         "activeGoal": { "type": ["object", "null"] },
         "usage": { "type": "object" },
-        "pendingApprovals": {
-          "type": "array",
-          "items": { "type": "object" },
-          "description": "Full pending ApprovalRequestedEvent payloads (Rule 6 exception; see ADR 0007 Open Decision #3 for >256 KiB handling)."
-        },
         "lastStopReason": { "type": ["string", "null"] },
         "error": { "type": ["object", "null"] },
         "recoveryNotice": { "type": ["string", "null"] },
@@ -684,7 +722,7 @@
       }
     },
     "CatalogSessionDelta": {
-      "description": "16 ms coalesced catalog-only incremental update batch. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
+      "description": "Coalesced catalog-only incremental update batch (16 ms for prose text; 250 ms throttle for running-entry detailTag/size growth with 0 ms flush on lifecycle transitions). Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
       "type": "object",
       "required": ["sessionId", "seq", "ops"],
       "additionalProperties": false,
@@ -752,7 +790,7 @@
         },
         {
           "type": "object",
-          "required": ["op", "entryId", "toolCallId", "detailRevision"],
+          "required": ["op", "entryId", "toolCallId", "detailTag"],
           "additionalProperties": false,
           "properties": {
             "op": { "const": "tool_call_patch" },
@@ -770,7 +808,7 @@
               "type": "array",
               "items": { "$ref": "#/$defs/DetailPartSummary" }
             },
-            "detailRevision": { "type": "integer", "minimum": 0 },
+            "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" },
             "toolName": { "type": ["string", "null"] },
             "portal": {
               "oneOf": [{ "$ref": "#/$defs/SessionPortalMeta" }, { "type": "null" }]
@@ -779,7 +817,7 @@
         },
         {
           "type": "object",
-          "required": ["op", "entryId", "details", "detailRevision"],
+          "required": ["op", "entryId", "details", "detailTag"],
           "additionalProperties": false,
           "properties": {
             "op": { "const": "thought_patch" },
@@ -790,12 +828,12 @@
               "type": "array",
               "items": { "$ref": "#/$defs/DetailPartSummary" }
             },
-            "detailRevision": { "type": "integer", "minimum": 0 }
+            "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" }
           }
         },
         {
           "type": "object",
-          "required": ["op", "entryId", "details", "detailRevision"],
+          "required": ["op", "entryId", "details", "detailTag"],
           "additionalProperties": false,
           "properties": {
             "op": { "const": "local_shell_patch" },
@@ -807,7 +845,7 @@
               "type": "array",
               "items": { "$ref": "#/$defs/DetailPartSummary" }
             },
-            "detailRevision": { "type": "integer", "minimum": 0 }
+            "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" }
           }
         },
         {
@@ -838,17 +876,14 @@
       ]
     },
     "SessionEntryDetailGetRequest": {
+      "description": "Pull-driven on-demand detail fetch for a settled entry, an expanded running entry, a nested landedTrace item, or page 2+ of an oversized pending approval. Governed by the connection-wide single-flight page scheduler.",
       "type": "object",
-      "required": ["nodeId", "sessionId", "entryId", "traceEntryId", "cursor"],
+      "required": ["nodeId", "sessionId", "target", "cursor"],
       "additionalProperties": false,
       "properties": {
         "nodeId": { "type": "string", "minLength": 1 },
         "sessionId": { "type": "string", "minLength": 1 },
-        "entryId": { "type": "string", "minLength": 1 },
-        "traceEntryId": {
-          "type": ["string", "null"],
-          "description": "Set when fetching detail of a ThoughtCatalogEntry or ToolCallCatalogEntry nested inside AssistantMessageCatalogEntry.landedTrace."
-        },
+        "target": { "$ref": "#/$defs/DetailTarget" },
         "kinds": {
           "type": ["array", "null"],
           "minItems": 1,
@@ -857,18 +892,25 @@
         "cursor": {
           "oneOf": [{ "$ref": "#/$defs/DetailPageCursor" }, { "type": "null" }]
         },
-        "ifNoneMatchRevision": { "type": ["integer", "null"], "minimum": 0 }
+        "ifNoneMatchTag": {
+          "oneOf": [{ "$ref": "#/$defs/OpaqueDetailTag" }, { "type": "null" }]
+        }
       }
     },
     "DetailPageItem": {
       "oneOf": [
         {
           "type": "object",
-          "required": ["kind", "partIndex", "encoding", "data", "slice"],
+          "required": ["kind", "partIndex", "partGeneration", "replaced", "encoding", "data", "slice"],
           "additionalProperties": false,
           "properties": {
             "kind": { "type": "string", "enum": ["tool_input", "tool_output"] },
             "partIndex": { "type": "integer", "minimum": 0 },
+            "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
+            "replaced": {
+              "type": "boolean",
+              "description": "True when cursor.partGeneration did not match the current part generation and the Node restarted this part from byteOffset 0."
+            },
             "encoding": { "type": "string", "enum": ["json", "text"] },
             "data": { "type": "string" },
             "slice": { "$ref": "#/$defs/TextByteSlice" }
@@ -879,6 +921,8 @@
           "required": [
             "kind",
             "partIndex",
+            "partGeneration",
+            "replaced",
             "path",
             "isDeleted",
             "addedLines",
@@ -891,6 +935,8 @@
           "properties": {
             "kind": { "const": "diff" },
             "partIndex": { "type": "integer", "minimum": 0 },
+            "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
+            "replaced": { "type": "boolean" },
             "path": { "type": "string", "minLength": 1 },
             "isDeleted": { "type": "boolean" },
             "addedLines": { "type": "integer", "minimum": 0 },
@@ -902,11 +948,23 @@
         },
         {
           "type": "object",
-          "required": ["kind", "partIndex", "terminalId", "command", "exitCode", "output", "slice"],
+          "required": [
+            "kind",
+            "partIndex",
+            "partGeneration",
+            "replaced",
+            "terminalId",
+            "command",
+            "exitCode",
+            "output",
+            "slice"
+          ],
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "terminal" },
             "partIndex": { "type": "integer", "minimum": 0 },
+            "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
+            "replaced": { "type": "boolean" },
             "terminalId": { "type": "string", "minLength": 1 },
             "command": { "type": ["string", "null"] },
             "exitCode": { "type": ["integer", "null"] },
@@ -916,22 +974,26 @@
         },
         {
           "type": "object",
-          "required": ["kind", "partIndex", "text", "slice"],
+          "required": ["kind", "partIndex", "partGeneration", "replaced", "text", "slice"],
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "thought" },
             "partIndex": { "type": "integer", "minimum": 0 },
+            "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
+            "replaced": { "type": "boolean" },
             "text": { "type": "string" },
             "slice": { "$ref": "#/$defs/TextByteSlice" }
           }
         },
         {
           "type": "object",
-          "required": ["kind", "partIndex", "data", "slice"],
+          "required": ["kind", "partIndex", "partGeneration", "replaced", "data", "slice"],
           "additionalProperties": false,
           "properties": {
             "kind": { "type": "string", "enum": ["shell_stdout", "shell_stderr"] },
             "partIndex": { "type": "integer", "minimum": 0 },
+            "partGeneration": { "$ref": "#/$defs/OpaquePartGeneration" },
+            "replaced": { "type": "boolean" },
             "data": { "type": "string" },
             "slice": { "$ref": "#/$defs/TextByteSlice" }
           }
@@ -940,14 +1002,14 @@
       ]
     },
     "SessionEntryDetailResult": {
-      "description": "Paginated detail response for a single catalog entry. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
+      "description": "Paginated detail response for a single catalog entry or oversized pending approval. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
       "type": "object",
       "required": [
         "sessionId",
-        "entryId",
-        "traceEntryId",
-        "detailRevision",
+        "target",
+        "detailTag",
         "notModified",
+        "resetToStart",
         "items",
         "hasMore",
         "nextCursor"
@@ -955,10 +1017,13 @@
       "additionalProperties": false,
       "properties": {
         "sessionId": { "type": "string", "minLength": 1 },
-        "entryId": { "type": "string", "minLength": 1 },
-        "traceEntryId": { "type": ["string", "null"] },
-        "detailRevision": { "type": "integer", "minimum": 0 },
+        "target": { "$ref": "#/$defs/DetailTarget" },
+        "detailTag": { "$ref": "#/$defs/OpaqueDetailTag" },
         "notModified": { "type": "boolean" },
+        "resetToStart": {
+          "type": "boolean",
+          "description": "True when the entry's part list restructured such that the requested partIndex was invalid/changed kind and the Node reset pagination to (partIndex: 0, byteOffset: 0)."
+        },
         "items": {
           "type": "array",
           "items": { "$ref": "#/$defs/DetailPageItem" }
@@ -969,107 +1034,141 @@
         }
       }
     },
-    "SessionEntryDetailSubscribeRequest": {
-      "description": "Explicit user-initiated subscription to live detail updates for a single currently-running entry. MUST NOT be sent automatically on reconnect or scroll.",
+    "PermissionOption": {
       "type": "object",
-      "required": ["nodeId", "sessionId", "entryId", "traceEntryId", "afterRevision"],
+      "required": ["optionId", "name", "kind"],
       "additionalProperties": false,
       "properties": {
-        "nodeId": { "type": "string", "minLength": 1 },
-        "sessionId": { "type": "string", "minLength": 1 },
-        "entryId": { "type": "string", "minLength": 1 },
-        "traceEntryId": { "type": ["string", "null"] },
-        "afterRevision": { "type": "integer", "minimum": 0 }
+        "optionId": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "kind": { "type": "string" }
       }
     },
-    "SessionEntryDetailUnsubscribeRequest": {
+    "PaginatedPendingPermissionPayload": {
+      "description": "Permission approval payload bounded inside the 256 KiB approval.requested frame. Carries complete decision metadata plus page 1 of detail inline; remaining pages are pulled on demand via session.entry.detail.get(target.kind='approval'). Decision buttons stay immediately enabled regardless of hasMoreDetail.",
       "type": "object",
-      "required": ["nodeId", "sessionId", "entryId", "traceEntryId"],
+      "required": [
+        "options",
+        "changedFiles",
+        "details",
+        "inlineDetail",
+        "hasMoreDetail",
+        "nextDetailCursor",
+        "totalDetailBytes"
+      ],
       "additionalProperties": false,
       "properties": {
-        "nodeId": { "type": "string", "minLength": 1 },
-        "sessionId": { "type": "string", "minLength": 1 },
-        "entryId": { "type": "string", "minLength": 1 },
-        "traceEntryId": { "type": ["string", "null"] }
+        "toolCallId": { "type": ["string", "null"] },
+        "toolName": { "type": ["string", "null"] },
+        "title": { "type": ["string", "null"] },
+        "kind": { "type": ["string", "null"] },
+        "commandPreview": { "type": ["string", "null"] },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PermissionOption" }
+        },
+        "changedFiles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolFileChangeSummary" }
+        },
+        "details": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DetailPartSummary" }
+        },
+        "inlineDetail": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DetailPageItem" }
+        },
+        "hasMoreDetail": { "type": "boolean" },
+        "nextDetailCursor": {
+          "oneOf": [{ "$ref": "#/$defs/DetailPageCursor" }, { "type": "null" }]
+        },
+        "totalDetailBytes": { "type": "integer", "minimum": 0 }
       }
     },
-    "DetailDeltaOp": {
-      "oneOf": [
-        {
+    "PaginatedPendingCrossSessionDispatch": {
+      "description": "Cross-session dispatch approval payload bounded inside the 256 KiB approval.requested frame. Carries full delegation metadata plus page 1 of prompt inline; remaining prompt pages are pulled via session.entry.detail.get(target.kind='approval').",
+      "type": "object",
+      "required": [
+        "id",
+        "targetSessionTitle",
+        "prompt",
+        "promptSlice",
+        "delegationChain",
+        "delegationDepth",
+        "maxDelegationDepth",
+        "isSameProject",
+        "willCreateSession",
+        "hasMoreDetail",
+        "nextDetailCursor",
+        "totalDetailBytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "callerSessionId": { "type": ["string", "null"] },
+        "callerSessionTitle": { "type": ["string", "null"] },
+        "targetSessionId": { "type": ["string", "null"] },
+        "targetSessionTitle": { "type": "string" },
+        "targetWorkspacePath": { "type": ["string", "null"] },
+        "targetProjectName": { "type": ["string", "null"] },
+        "prompt": { "type": "string" },
+        "promptSlice": { "$ref": "#/$defs/TextByteSlice" },
+        "delegationChain": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "delegationDepth": { "type": "integer", "minimum": 1 },
+        "maxDelegationDepth": { "type": "integer", "minimum": 1 },
+        "isSameProject": { "type": "boolean" },
+        "willCreateSession": { "type": "boolean" },
+        "hasMoreDetail": { "type": "boolean" },
+        "nextDetailCursor": {
+          "oneOf": [{ "$ref": "#/$defs/DetailPageCursor" }, { "type": "null" }]
+        },
+        "totalDetailBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "PaginatedApprovalRequestedEvent": {
+      "description": "Single-winner approval prompt broadcast to attached clients. Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB). Oversized approvals inline page 1 and expose page 2+ via session.entry.detail.get while keeping Approve/Reject and swipe-left Allow All immediately actionable.",
+      "type": "object",
+      "required": ["approvalId", "sessionId", "kind", "receivedAt"],
+      "additionalProperties": false,
+      "properties": {
+        "approvalId": { "type": "string", "minLength": 1 },
+        "nodeId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "branchId": { "type": ["string", "null"] },
+        "kind": {
+          "type": "string",
+          "enum": ["permission", "question", "cross_session_dispatch"]
+        },
+        "receivedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": ["string", "null"], "format": "date-time" },
+        "permission": { "$ref": "#/$defs/PaginatedPendingPermissionPayload" },
+        "question": {
           "type": "object",
-          "required": ["op", "partIndex", "kind", "offsetBytes", "data"],
-          "additionalProperties": false,
-          "properties": {
-            "op": { "const": "append" },
-            "partIndex": { "type": "integer", "minimum": 0 },
-            "kind": {
-              "type": "string",
-              "enum": ["terminal", "thought", "shell_stdout", "shell_stderr", "tool_output"]
-            },
-            "offsetBytes": { "type": "integer", "minimum": 0 },
-            "data": { "type": "string" }
-          }
+          "description": "PendingQuestionPayload (references hub-protocol-v1.schema.json; aligned with acpd ElicitationRequest in Phase 2 PR A1)."
+        },
+        "crossSessionDispatch": { "$ref": "#/$defs/PaginatedPendingCrossSessionDispatch" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "permission" } } },
+          "then": { "required": ["permission"] }
         },
         {
-          "type": "object",
-          "required": ["op", "item"],
-          "additionalProperties": false,
-          "properties": {
-            "op": { "const": "part_replaced" },
-            "item": { "$ref": "#/$defs/DetailPageItem" }
-          }
+          "if": { "properties": { "kind": { "const": "question" } } },
+          "then": { "required": ["question"] }
         },
         {
-          "type": "object",
-          "required": ["op", "partIndex", "kind", "byteSize"],
-          "additionalProperties": false,
-          "properties": {
-            "op": { "const": "part_invalidated" },
-            "partIndex": { "type": "integer", "minimum": 0 },
-            "kind": { "$ref": "#/$defs/DetailKind" },
-            "byteSize": { "type": "integer", "minimum": 0 }
-          }
-        },
-        {
-          "type": "object",
-          "required": ["op", "asset"],
-          "additionalProperties": false,
-          "properties": {
-            "op": { "const": "asset_added" },
-            "asset": { "$ref": "#/$defs/ImageAssetRef" }
-          }
-        },
-        {
-          "type": "object",
-          "required": ["op", "finalStatus", "detailRevision"],
-          "additionalProperties": false,
-          "properties": {
-            "op": { "const": "entry_settled" },
-            "finalStatus": { "type": "string", "enum": ["completed", "failed"] },
-            "detailRevision": { "type": "integer", "minimum": 0 }
-          }
+          "if": { "properties": { "kind": { "const": "cross_session_dispatch" } } },
+          "then": { "required": ["crossSessionDispatch"] }
         }
       ]
     },
-    "SessionEntryDetailDeltaEvent": {
-      "description": "16 ms coalesced live detail update routed strictly to peers subscribed to (nodeId, sessionId, entryId, traceEntryId). Total UTF-8 encoded outer envelope MUST NOT exceed 262,144 bytes (256 KiB).",
-      "type": "object",
-      "required": ["sessionId", "entryId", "traceEntryId", "detailRevision", "ops"],
-      "additionalProperties": false,
-      "properties": {
-        "sessionId": { "type": "string", "minLength": 1 },
-        "entryId": { "type": "string", "minLength": 1 },
-        "traceEntryId": { "type": ["string", "null"] },
-        "detailRevision": { "type": "integer", "minimum": 0 },
-        "ops": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/DetailDeltaOp" }
-        }
-      }
-    },
     "NodeFileStreamPullRequest": {
-      "description": "Hub-to-Node reverse pull command initiating a raw HTTP binary upload to PUT /v1/nodes/{nodeId}/file-streams/{streamId}. Extended to support entry-bound binary assets alongside workspace disk paths.",
+      "description": "Hub-to-Node reverse pull command initiating a raw HTTP binary upload to PUT /v1/nodes/{nodeId}/file-streams/{streamId}. Extended to support entry-bound binary assets alongside workspace disk paths (streaming I/O up to 64 MiB).",
       "type": "object",
       "required": ["streamId", "source"],
       "additionalProperties": false,

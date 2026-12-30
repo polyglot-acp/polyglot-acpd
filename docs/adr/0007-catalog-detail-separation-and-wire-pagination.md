@@ -1,6 +1,6 @@
 # ADR 0007: Catalog/Detail Wire Separation, Unified 256 KiB Pagination, and On-Demand Entry Details
 
-- **Status:** Draft (Phase 1 — Consumer Audit, Wire Specification & Rollout Plan)
+- **Status:** Draft (Phase 1 — Design, Schema Proposal & Implementation Breakdown)
 - **Date:** 2026-12-30
 - **Repositories:** `polyglot-acpd` (SoT & headless daemon), `polyglot-server` (Hub/Relay), `polyglot-client` (`polyglot_core`, `polyglot_ui_kit`, Desktop Host & Client), `polyglot-mobile` (PDA Host & Client), `polyglot-web` (Web/PWA Client)
 - **Verified Baseline (`origin/main`):**
@@ -16,12 +16,12 @@
 
 ## 1. Context & Verified Root Cause
 
-On 2026-12-30, six Hub WebSocket disconnects were observed during active remote sessions (three on mobile, three on desktop). All three desktop disconnects coincided with uploading large `session.snapshot` frames (~8 MiB each; 12 frames sent after 17:00 local time).
+Remote sessions multiplex transcript snapshots, incremental deltas, RPCs, and RFC 6455 Ping/Pong keepalive over a single WebSocket connection. When a Node uploads a multi-megabyte `session.snapshot` over a constrained link, Pong frames queue behind the large data frame on the same TCP connection and exceed the heartbeat liveness timeout, causing spurious disconnects and reconnect storms.
 
-Codebase inspection across all five repositories confirms the exact failure chain:
+Codebase inspection across all five repositories confirms the exact root causes:
 
-1. **Single-socket heartbeat starvation:** `polyglot-server` enforces a `25s` RFC 6455 Ping interval with a `10s` Pong timeout and `10s` write timeout (`internal/hub/conn.go:25-27, 373-405`). When a Node serializes an ~8 MiB `session.snapshot` onto the same WebSocket TCP connection, Pong frames queue behind the multi-megabyte data frame and exceed the 10-second liveness deadline on constrained links.
-2. **Pack-to-8-MiB Desktop budget & bypass in `_capWireEntry`:** Desktop `RelayHostHandler` sets `maxSnapshotPayloadBytes = 8 MiB` (`polyglot-client/app/lib/services/relay/relay_host_handler.dart:70-79`) and packs entries until the 8 MiB budget fills (`relay_host_serialization.dart:42-97`). `_capWireEntry` (`relay_host_serialization.dart:193-237`) only truncates top-level `String` fields (`output`, `stdout`, `stderr`, `rawOutput` when `String`) and caps `rawInput` to 4 KiB; `List`-typed `content[]` blocks (including base64 `ContentBlock::Image` and full `diff` payloads) and `Map`/`List`-typed `rawOutput` bypass field truncation completely. A single image-generation `tool_call` can embed the same multi-megabyte base64 image in both `content[]` and `rawOutput`.
+1. **Single-socket heartbeat starvation:** `polyglot-server` enforces a `25s` RFC 6455 Ping interval with a `10s` Pong timeout and `10s` write timeout (`internal/hub/conn.go:25-27, 373-405`). A single multi-megabyte snapshot frame easily consumes > 10 seconds on a 1 Mbps link, starving Pong delivery.
+2. **Pack-to-8-MiB Desktop budget & `_capWireEntry` bypass:** Desktop `RelayHostHandler` sets `maxSnapshotPayloadBytes = 8 MiB` (`polyglot-client/app/lib/services/relay/relay_host_handler.dart:70-79`) and packs entries until the 8 MiB budget fills (`relay_host_serialization.dart:42-97`). `_capWireEntry` (`relay_host_serialization.dart:193-237`) only truncates top-level `String` fields (`output`, `stdout`, `stderr`, `rawOutput` when `String`) and caps `rawInput` to 4 KiB; `List`-typed `content[]` blocks (including base64 `ContentBlock::Image` and full `diff` payloads) and `Map`/`List`-typed `rawOutput` bypass truncation completely. An image-producing `tool_call` can embed the same multi-megabyte base64 image in both `content[]` and `rawOutput`.
 3. **Zero byte budget on Mobile-as-host:** `PdaRelayHostBridge._applySnapshotWireBudget` (`polyglot-mobile/lib/state/pda_relay_host_bridge.dart:701-740`) only limits entry count (`defaultSnapshotTailLimit = 80`, max `200`) and truncates top-level `String` fields (`text`, `stdout`, `stderr`, `output`, `content` when `String`); it enforces **no byte budget** and does not cap `rawInput`, `rawOutput`, `List`-typed `content[]`, `diffs`, or `landedTrace`.
 4. **Additional unbounded wire leaks uncovered during audit:**
    - `AssistantMessageEntry.landedTrace` clones full `ThoughtEntry` and `ToolCallEntry` structs verbatim (including unbounded `rawOutput` and `content[]`) directly inside mainline assistant messages (`acpd-core/src/state/branch_landing.rs:258-291`).
@@ -36,54 +36,59 @@ Codebase inspection across all five repositories confirms the exact failure chai
 
 ### 2.1 Type-Driven Catalog vs. Detail Separation
 
-Separate transcript wire payloads strictly **by field type**, never by byte-size heuristic thresholds and never by ad-hoc tool-name or field-name blacklists/whitelists:
+Separate transcript wire payloads strictly **by field type**, never by byte-size heuristic thresholds and never by ad-hoc tool-name or field-name blacklists/whitelists on the wire:
 
 1. **Catalog (`session.snapshot`, `session.delta`, `session.entries.page`):**
-   - Carries user and assistant prose text, tool call summary metadata (title, kind, status, duration, changed files with added/removed line counts, and strongly-typed detail part descriptors with kind and byte size), thought/shell timing & detail descriptors, and control-plane session state (`header`, `plan`, `usage`, `backgroundTasks`, `sideBranches`, `queuedPrompts` without binary blobs, `pendingApprovals`).
+   - Carries user and assistant prose text, tool call summary metadata (title, kind, status, duration, changed files with added/removed line counts, strongly-typed detail part descriptors with kind and byte size, opaque `detailTag`, and producer-projected `portal` / `toolName` metadata from Polyglot's first-party MCP contract), thought/shell timing & detail descriptors, and control-plane session state (`header`, `plan`, `usage`, `backgroundTasks`, `sideBranches`, `queuedPrompts` without binary blobs, `pendingApprovalIds`).
    - All catalog fields are **strongly typed and required** (no untyped `rawInput`, `rawOutput`, `content[]`, `diffs`, `thought.text`, `local_shell.stdout/stderr`, or `consolidatedDiffs` on catalog wire frames).
-2. **Detail (on-demand per entry, paginated):**
-   - Tool input (`tool_input`), tool output (`tool_output`), file diffs (`diff`), terminal output (`terminal`), reasoning/thought prose (`thought`), local shell streams (`shell_stdout`, `shell_stderr`), and image descriptors (`image`).
-   - Fetched **only** when a user explicitly opens an entry (`session.entry.detail.get`), paginated under the exact same 256 KiB budget.
+2. **Detail (on-demand per entry/approval, paginated via pull):**
+   - Tool input (`tool_input`), tool output (`tool_output`), file diffs (`diff`), terminal output (`terminal`), reasoning/thought prose (`thought`), local shell streams (`shell_stdout`, `shell_stderr`), image descriptors (`image`), and oversized pending approval detail payloads.
+   - Fetched **only** when a user explicitly opens an entry or scrolls past page 1 of an oversized approval (`session.entry.detail.get`), paginated under the exact same 256 KiB budget.
+   - Exact base64 strings inside `rawOutput` that byte-match an extracted `content[]` `ContentBlock::Image` are replaced with an `assetId` reference (`{ "$polyglotAssetRef": "<assetId>" }`) — exact byte match only, zero heuristic sniffing.
    - Binary image bytes travel **exclusively over the existing HTTP byte channel** (`GET /v1/nodes/{nodeId}/files/raw` backed by `node.file.stream.pull` -> `PUT /v1/nodes/{nodeId}/file-streams/{streamId}`), never inside WebSocket JSON.
 3. **Unified 256 KiB Envelope-Inclusive Wire Budget:**
-   - Every catalog page (`session.snapshot`, `session.entries.page.result`, `session.delta`) and every detail page (`session.entry.detail.result`, `session.entry.detail.delta`) MUST fit within **`256 KiB` (`262,144` UTF-8 bytes), including the full outer `HubEnvelope`**.
+   - Every catalog page (`session.snapshot`, `session.entries.page.result`, `session.delta`), every detail page (`session.entry.detail.result`), and every `approval.requested` frame MUST fit within **`256 KiB` (`262,144` UTF-8 bytes), including the full outer `HubEnvelope`**.
    - Oversized single prose entries (`user_prompt.text`, `assistant_message.text`, etc.) are sliced cleanly across consecutive pages on UTF-8 scalar boundaries with **zero content loss**.
    - Shared Dart budgeting/pagination library lives in `polyglot-client/packages/polyglot_core` (consumed by both Desktop `RelayHostHandler` and Mobile `PdaRelayHostBridge`), with an algorithmically identical Rust counterpart in `polyglot-acpd/crates/acpd-core` (for headless `acpd-daemon`), cross-verified by shared golden conformance fixtures.
 4. **Zero Automatic Detail Fetching:**
-   - Unopened entries MUST issue **0** detail requests and **0** file/image requests.
-   - Scrolling, reconnecting, or re-subscribing to a session MUST NOT automatically pull entry details or re-subscribe to detail streams.
-   - Previously fetched details and images are served from local client cache (revalidated via `detailRevision` / `ETag` only on explicit user open/refresh).
-5. **Running Tool Live Detail Streaming:**
-   - While a tool (or thought / local shell) is running, `session.delta` updates **catalog status and detail byte sizes/revision only**.
-   - Only when a user explicitly opens that running entry does the client subscribe (`session.entry.detail.subscribe`) to receive live `session.entry.detail.delta` chunks (`<= 256 KiB`). Collapsing the entry, leaving the session, or disconnecting immediately stops the stream (`session.entry.detail.unsubscribe` + Hub ref-count cleanup).
-6. **Exception — Pending Approvals:**
-   - Any approval awaiting user decision (`approval.requested` and `session.snapshot.pendingApprovals`: `permission`, `question`, `cross_session_dispatch`) MUST carry its complete decision payload so the user never approves blindly from a title alone.
+   - Unopened remote entries MUST issue **0** detail requests and **0** file/image requests.
+   - Scrolling, reconnecting, or re-subscribing to a session MUST NOT automatically pull entry details or resume previously opened detail cards.
+   - Previously fetched details and images are served from local client cache (revalidated via opaque `detailTag` / `ETag` only on explicit user open/refresh).
+5. **Running Entries via Pull-Driven Refresh (No Detail Subscriptions):**
+   - While a tool (or thought / local shell) is running, `session.delta` updates **catalog status, `details` byte sizes, and opaque `detailTag` only** (throttled to `250 ms` for pure size/tag updates, flushed immediately on status/lifecycle transitions).
+   - There is **no** separate detail subscription protocol or Hub subscription table. If a user currently has a running entry expanded, observing a new `detailTag` triggers a pull via `session.entry.detail.get` from the card's last `DetailPageCursor` (at most 1 in-flight request per card, coalescing intermediate changes, governed by the connection-wide single-flight page scheduler). Collapsing the card, leaving the session, or disconnecting stops all pulls immediately; reconnecting never auto-resumes.
+6. **Pending Approvals (Full Metadata + Inline Page 1, Always Actionable):**
+   - Every `approval.requested` frame (`<= 256 KiB`) carries complete decision metadata (`options`, `title`, `toolName`, `commandPreview`, `questions` / target summary) plus the **first page** of its detail payload inline (`inlineDetail`, `hasMoreDetail`, `nextDetailCursor`).
+   - If the approval payload exceeds `256 KiB`, remaining pages are fetched on demand using the exact same `session.entry.detail.get` pagination when the user scrolls/expands.
+   - **Approve / Reject actions remain immediately enabled** without requiring remaining pages to load (existing swipe-left Allow All behavior is preserved unchanged), and the UI MUST clearly indicate `"Content partially shown"` whenever `hasMoreDetail == true`.
+7. **Wire Protocol Version Stays `1`:**
+   - `HubEnvelope.version` remains `1` (`internal/protocol/envelope.go` rejects non-0/1 versions, which would break zero-downtime staged server rollout under Option B). Strict enforcement is applied at payload schema level after clients and hosts upgrade.
 
 ### 2.2 Explicit In-Process Persistence vs. Network Relay Wire Boundary
 
 `polyglot-acpd` (`acpd-core`) is stateless-disk: Desktop (`polyglot-client/app`) persists full entries into local SQLite (`transcript_entries.payload_json`) and Mobile (`polyglot-mobile`) persists full entries into `<sessionId>.json` (`LocalSessionStore`) by consuming events from embedded `acpd-ffi`.
 
 Therefore:
-- **In-process FFI host boundary (`acpd-ffi` <-> embedding host persistence):** Continues to deliver complete internal engine events to the embedding host so local SQLite / `LocalSessionStore` keeps full `rawInput`, `rawOutput`, `content`, `thought.text`, and `stdout`/`stderr` without changing any database schema or losing offline history.
+- **In-process FFI host boundary (`acpd-ffi` <-> embedding host persistence):** Continues to deliver complete internal engine events to the embedding host so local SQLite / `LocalSessionStore` keeps full `rawInput`, `rawOutput`, `content`, `thought.text`, and `stdout`/`stderr` without changing any database schema or losing offline history. Local Mobile sessions (which do not traverse the network) retain existing in-process behavior, including automatic thought expansion in Studio mode.
 - **Network Relay Wire boundary (Node <-> Hub <-> Client):** Enforced at `RelayHostHandler` (Desktop), `PdaRelayHostBridge` (Mobile), and `acpd-daemon` WebSocket transport (Cloud/Headless Node). All frames crossing the Hub WebSocket strictly obey the Catalog/Detail contract.
 
 ### 2.3 Explicit Non-Goals
 
-- **No database schema changes** (Desktop SQLite `transcript_entries`, Mobile `LocalSessionRecord` v2 JSON, Server SQLite remain untouched).
+- **No database schema changes** (Desktop SQLite `transcript_entries`, Mobile `LocalSessionRecord` v2 JSON, Server `cloud_entries` SQLite remain untouched).
 - **No historical data migration** (existing stored entries are projected to Catalog and served as Detail / HTTP assets on the fly).
 - **No WebSocket heartbeat parameter changes** (`25s` Ping / `10s` Pong / `10s` write timeout stay untouched).
-- **No legacy wire compatibility** (missing required catalog fields or forbidden legacy detail fields on catalog wire frames are rejected immediately with `invalid_payload`).
+- **No legacy wire compatibility on clients/hosts** (once upgraded, missing required catalog fields or forbidden legacy detail fields on catalog wire frames are rejected immediately with `invalid_payload`).
 
 ### 2.4 Circle & Edge Invariants
 
-- **Edge invariant (sender limit <= receiver limit, full encoded unit):**
-  - Catalog & Detail WS frames: sender enforces `encodedEnvelopeUtf8Bytes <= 262,144` (`256 KiB`) strictly below Hub inbound `16 MiB` (`internal/hub/conn.go:29`) and outbound `12 MiB` (`internal/hub/conn.go:30`, `polyglot_core` `defaultMaxOutboundFrameBytes`, `acpd-daemon/src/server.rs:30`).
-  - HTTP image/asset streams: sender enforces `<= 64 MiB` (`MaxFileStreamBytes`, `polyglot-server/internal/hub/file_stream.go:31`; Mobile's current `8 MiB` host cap should be aligned — see Section 6.3).
+- **Edge invariants (sender limit <= receiver limit, full encoded unit):**
+  - Catalog, Detail, and Approval WS frames: sender enforces `encodedEnvelopeUtf8Bytes <= 262,144` (`256 KiB`) strictly below Hub inbound `16 MiB` (`internal/hub/conn.go:29`) and outbound `12 MiB` (`internal/hub/conn.go:30`, `polyglot_core` `defaultMaxOutboundFrameBytes`, `acpd-daemon/src/server.rs:30`).
+  - HTTP binary file/asset streams: sender and receiver align on `<= 64 MiB` (`MaxFileStreamBytes`, `polyglot-server/internal/hub/file_stream.go:31`), enforced via streaming I/O (never buffering an entire file into RAM on Mobile or Desktop).
 - **Circle invariants (every automatic cycle spends a finite budget; only user action or confirmed business success refills):**
-  - `session.entry.detail.get` and `session.entry.detail.subscribe` have **no automatic trigger** — initiated solely by explicit user expand/scroll-detail actions.
-  - Deterministic errors (`invalid_payload`, `entry_not_found`, `detail_not_available`, `invalid_cursor`, `asset_not_found`, `asset_too_large`, `payload_too_large`) carry `retryable: false` and MUST NOT be auto-retried.
-  - `detail_revision_changed` (when a running tool mutates mid-pagination) allows at most **1** automatic restart from `cursor: null` per user-initiated fetch; a second consecutive mismatch stops and shows a manual "Refresh" action.
-  - On WS reconnect, existing `AutoResubscribeBudget` (budget `1`, `polyglot_core` / `polyglot-web`) governs `session.subscribe` only; `detailSubs` are **cleared on disconnect** and never auto-resubscribed.
+  - **Connection-wide single-flight page scheduler:** Across the entire client WebSocket connection (all multiplexed sessions combined), at most **1** page-sized request (`session.subscribe` expecting snapshot, `session.entries.page`, `session.entry.detail.get`) may be in flight at any moment. Node hosts also serialize outbound page/snapshot writes one-at-a-time so concurrent multi-client requests cannot burst multiple `256 KiB` frames ahead of Ping/Pong.
+  - **Open running-card refresh:** Driven strictly by host-throttled (`250 ms`) catalog `detailTag` changes while the card is actively open; max 1 in-flight request per card, intermediate tag updates coalesce to a single dirty bit; stops unconditionally on entry settlement, card collapse, session leave, or WS disconnect (zero auto-resume on reconnect).
+  - **Deterministic error stop:** `invalid_payload`, `entry_not_found`, `detail_not_available`, `invalid_cursor`, `asset_not_found`, `asset_too_large`, `payload_too_large`, `forbidden`, `unsupported_type` all carry `retryable: false` and MUST NOT auto-retry.
+  - **Cloud worker archival cap:** Bounded by `MAX_ARCHIVE_DETAIL_PAGES_PER_ENTRY = 32`, `MAX_ARCHIVE_TOTAL_PAGES = 256`, and a `30s` teardown deadline (§4.8).
 
 ---
 
@@ -95,32 +100,45 @@ Every consumer across `polyglot-acpd`, `polyglot-client`, `polyglot-mobile`, `po
 
 | # | Feature / Consumer | Repos & Key Locations (`origin/main`) | Fields Currently Read | Destination | Notes & Action |
 |---|---|---|---|---|---|
-| 1 | **Session Portals** (tool-call portals & branch MCP portals) | `client`: `packages/polyglot_ui_kit/.../polyglot_tool_presenter.dart:80-473`, `app/.../tool_call_row.dart:88-98`<br>`mobile`: `lib/ui/widgets/polyglot_session_portal.dart:229-257`, `lib/state/tool_call_normalizer.dart:168-223`<br>`web`: `src/core/c2c/branchHelpers.ts:284-369`<br>`acpd`/`client`/`mobile`/`web`: `ChildCompletionEntry` | `rawInput`, `rawOutput`, `outputText` (for `polyglot_{create,send_to,read,read_session_diffs,branch_fanout,branch_peek,branch_return}`); `ChildCompletionEntry` already structured | **Catalog** (strongly-typed `portal` metadata on `ToolCallCatalogEntry`) | Must remain clickable without expanding tool details (Rule 4). Producer projects `SessionPortalMeta` from first-party `acpd-core::mcp` contract (see §6.2 for design tension). `ChildCompletionEntry` unchanged. |
-| 2 | **Question Cards** (live pending vs. historical) | `acpd`: `runtime/approval.rs:340-416`, `providers/grok/mod.rs:56-190`<br>`client`: `packages/polyglot_core/.../user_question.dart:117-220`, `app/.../question_prompt_card.dart`<br>`mobile`: `lib/ui/widgets/approval_question_body.dart:20-745`<br>`web`: `src/core/ui/RemoteTranscriptView.tsx:97-180` | `ApprovalRequestedEvent.question` (live); `user_question.dart:154-220` reads `rawInput['questions']` for `ask_question` tool; `extractFromGenUiText` reads `assistant_message.text`. No repo renders historical answered-question cards from `ToolCallEntry`. | **Approval Exception (Full)** for live pending questions; **On-Demand Detail** for historical `ask_question` tool rows | Live questions stay full inside `approval.requested` / `pendingApprovals` (Rule 6). Unify `acpd`'s `ElicitationRequest` JSON with `PendingQuestionPayload` schema. |
-| 3 | **Knowledge Base Cards** (`polyglot_kb_*` & KB UI) | `acpd`: `mcp/extensions.rs:405-746` (schemas only)<br>`client`: `app/lib/knowledge/knowledge_mcp_handler.dart`, `ui/knowledge/*`<br>`mobile`: `lib/knowledge/*`, `lib/ui/chat_screen_knowledge.dart:386`, `room_action_whitelist.dart:74-78`<br>`web`: `src/ext/knowledge/*` | KB cards sync exclusively via `knowledge.*` RPCs (`knowledge-v1.schema.json`). Message peel reads `user_prompt.text` / `assistant_message.text`. No repo renders custom in-transcript KB cards from `rawInput`/`rawOutput`. | **On-Demand Detail** for `polyglot_kb_*` tool payloads; **Catalog** already covers prose & `toolName` | Preserving canonical `toolName` on `ToolCallCatalogEntry` lets Mobile `RoomActionWhitelist` keep suppressing `polyglot_kb_*` housekeeping rows without `rawInput`. |
+| 1 | **Session Portals** (tool-call portals & branch MCP portals) | `client`: `packages/polyglot_ui_kit/.../polyglot_tool_presenter.dart:80-473`, `app/.../tool_call_row.dart:88-98`<br>`mobile`: `lib/ui/widgets/polyglot_session_portal.dart:229-257`, `lib/state/tool_call_normalizer.dart:168-223`<br>`web`: `src/core/c2c/branchHelpers.ts:284-369`<br>`acpd`/`client`/`mobile`/`web`: `ChildCompletionEntry` | `rawInput`, `rawOutput`, `outputText` (for `polyglot_{create,send_to,read,read_session_diffs,branch_fanout,branch_peek,branch_return}`); `ChildCompletionEntry` already structured | **Catalog** (strongly-typed `portal: SessionPortalMeta \| null` & `toolName: string \| null`) | Approved: producer projects `portal` and `toolName` from Polyglot's first-party `acpd-core::mcp` contract so collapsed portals render clickable with 0 detail fetches. `ChildCompletionEntry` unchanged. |
+| 2 | **Question Cards** (live pending vs. historical) | `acpd`: `runtime/approval.rs:340-416`, `providers/grok/mod.rs:56-190`<br>`client`: `packages/polyglot_core/.../user_question.dart:117-220`, `app/.../question_prompt_card.dart`<br>`mobile`: `lib/ui/widgets/approval_question_body.dart:20-745`<br>`web`: `src/core/ui/RemoteTranscriptView.tsx:97-180` | `ApprovalRequestedEvent.question` (live); `user_question.dart:154-220` reads `rawInput['questions']` for `ask_question` tool; `extractFromGenUiText` reads `assistant_message.text`. No repo renders historical answered-question cards from `ToolCallEntry`. | **Approval Exception** (`approval.requested` full metadata + page 1 inline) for live pending questions; **On-Demand Detail** for historical `ask_question` tool rows | Align `acpd`'s `ElicitationRequest` JSON with `PendingQuestionPayload` schema and add golden fixture. |
+| 3 | **Knowledge Base Cards** (`polyglot_kb_*` & KB UI) | `acpd`: `mcp/extensions.rs:405-746` (schemas only)<br>`client`: `app/lib/knowledge/knowledge_mcp_handler.dart`, `ui/knowledge/*`<br>`mobile`: `lib/knowledge/*`, `lib/ui/chat_screen_knowledge.dart:386`, `room_action_whitelist.dart:74-78`<br>`web`: `src/ext/knowledge/*` | KB cards sync exclusively via `knowledge.*` RPCs (`knowledge-v1.schema.json`). Message peel reads `user_prompt.text` / `assistant_message.text`. No repo renders custom in-transcript KB cards from `rawInput`/`rawOutput`. | **On-Demand Detail** for `polyglot_kb_*` tool payloads; **Catalog** already covers prose & `toolName` | `toolName` on `ToolCallCatalogEntry` lets Mobile `RoomActionWhitelist` keep suppressing `polyglot_kb_*` housekeeping rows without `rawInput`. |
 | 4 | **Plan** (`PlanEntry` / `update_plan`) | `acpd`: `state/acp_updates.rs:536-542`<br>`client`: `app/lib/ui/features/plan/plan_tab.dart`, `infra/polyglot_plan_mcp_server.dart`<br>`mobile`: `pda_session_mirror_reducer.dart:134,623`, `pda_mcp_server.dart:480-716` (no UI widget)<br>`web`: `src/core/ui/ContextPanel.tsx:302-314` | Dedicated `session.snapshot.plan` & `plan_replace` delta (`PlanEntry[]`). Zero repos scrape `update_plan` or `TodoWrite` tool calls for plan state. | **Catalog** (`session.snapshot.plan` + `plan_replace`); **On-Demand Detail** for `update_plan` tool I/O | Already cleanly decoupled from `ToolCallEntry`. |
-| 5 | **Background Tasks Panel** | `acpd`: `state/semantic.rs:108-193,967-994` (classifies locally from `raw_input`)<br>`client`: `prompt_queue_tray.dart:341`<br>`web`: `Composer.tsx:2244-2260`<br>`mobile`: `lib/ui/widgets/sky_fleet_drawer.dart:202-220,566-575` | `acpd` inspects `raw_input` **in-process** before emitting `BackgroundTaskRecord[]` (`detail <= 80 chars`). Desktop & Web read `backgroundTasks` only. **Mobile `SkyFleetDrawerOverlay`** scans `parentEntries` / child mirror for `(entry.output ?? entry.text)`! | **Catalog** (`backgroundTasks[]` + `BackgroundTaskRecord.detail` + `assistant_message.text`); **On-Demand Detail** for full running tool output | Update Mobile `SkyFleetDrawerOverlay._resolveInlineToolSnippet` to show `BackgroundTaskRecord.detail` / `ToolCallCatalogEntry.title` + `status` instead of scraping `entry.output` (live output only if user opens that tool). |
+| 5 | **Background Tasks Panel** | `acpd`: `state/semantic.rs:108-193,967-994` (classifies locally from `raw_input`)<br>`client`: `prompt_queue_tray.dart:341`<br>`web`: `Composer.tsx:2244-2260`<br>`mobile`: `lib/ui/widgets/sky_fleet_drawer.dart:202-220,566-575` | `acpd` inspects `raw_input` **in-process** before emitting `BackgroundTaskRecord[]` (`detail <= 80 chars`). Desktop & Web read `backgroundTasks` only. Mobile `SkyFleetDrawerOverlay` currently scans `parentEntries` / child mirror for `(entry.output ?? entry.text)`. | **Catalog** (`backgroundTasks[]` + `BackgroundTaskRecord.detail` + `assistant_message.text`); **On-Demand Detail** for full running tool output | Update Mobile `SkyFleetDrawerOverlay._resolveInlineToolSnippet` to show `BackgroundTaskRecord.detail` / `ToolCallCatalogEntry.title` + `status` instead of scraping `entry.output`. |
 | 6 | **Usage Stats** | `acpd`: `state/telemetry.rs`, `state/acp_updates.rs:136-163,620-715`<br>`client`: `usage_widgets.dart`, `telemetry_status_bar.dart`, `turn_stats_footer.dart`<br>`mobile`: `local_session_record.dart`, `pda_session_mirror_reducer.dart:176,505` (compaction flag only)<br>`web`: `ContextPanel.tsx:474-507`, `TranscriptEntryList.tsx:841-842` | `SessionSnapshot.usage` (`SessionUsage`), `usage_update` delta, `AssistantMessageEntry.turnUsage` & `turnDurationMs`. Zero transcript scanning of tool/thought payloads. | **Catalog** (stays in `session.snapshot.usage`, `usage_update`, `AssistantMessageCatalogEntry`) | Zero detail fetches needed. |
-| 7a | **Cross-Node `polyglot_read_session` & Search (`session.search` / `polyglot_search_sessions`)** | `acpd`: `runtime/session.rs:1264-1333` (`session.search` in-memory)<br>`client`: `local_api_service.dart:662-889`, `polyglot_db.dart:1374-1565` (FTS5 + `payload_json`)<br>`mobile`: `pda_mcp_session_handlers.dart:303-655,826-936`, `pda_mcp_app_dispatch.dart:573-647` (`_readRemoteSessionFallback`)<br>`server`: `rpc_routing.go:367-380,627-675` (pure relay) | Host-local RPCs execute on the **owning host** against full local DB/`LocalSessionRecord`/`acpd` RAM. **Exception 1:** Mobile local `polyglot_read_session` currently prefers `mirror.entries` when lengths match (`:332-343`) and drops `content`/`diffs` (`:826-842`). **Exception 2:** Mobile `_readRemoteSessionFallback` (for headless `acpd`) falls back to remote `session.entries.page`. | **Host-Local Store** on owning node; **On-Demand Detail** only for `_readRemoteSessionFallback` when caller explicitly passes `includeToolOutput`/`includeThoughts`/`includeDiffs: true` | Fix Mobile local `polyglot_read_session` to always read authoritative `LocalSessionRecord` (not catalog mirror). Default `polyglot_read_session` (`includeToolOutput=false, includeThoughts=false`) already works from Catalog. |
-| 7b | **In-Thread `Ctrl+F` Search** | `client`: `app/lib/ui/features/transcript/transcript_search_bar.dart:25-71` | Searches `user_prompt.text`, `assistant_message.text`, `thought.text`, `tool_call.title` + `locations.path`, `local_shell.{command,stdout,stderr}`, `compaction`, `child_completion`. | **Catalog** (+ locally cached details) for instant client search; owning-node `session.search` RPC for full remote deep search | Must NOT trigger background detail fetches on `Ctrl+F`. |
+| 7a | **Cross-Node `polyglot_read_session` & Search (`session.search` / `polyglot_search_sessions`)** | `acpd`: `runtime/session.rs:1264-1333` (`session.search` in-memory)<br>`client`: `local_api_service.dart:662-889`, `polyglot_db.dart:1374-1565` (FTS5 + `payload_json`)<br>`mobile`: `pda_mcp_session_handlers.dart:303-655,826-936`, `pda_mcp_app_dispatch.dart:573-647` (`_readRemoteSessionFallback`)<br>`server`: `rpc_routing.go:367-380,627-675` (pure relay) | Host-local RPCs execute on the **owning host** against full local DB/`LocalSessionRecord`/`acpd` RAM. Mobile local `polyglot_read_session` currently prefers `mirror.entries` (`:332-343`) and drops `content`/`diffs` (`:826-842`). Mobile `_readRemoteSessionFallback` (for headless `acpd`) falls back to remote `session.entries.page`. | **Host-Local Store** on owning node; **On-Demand Detail** only for `_readRemoteSessionFallback` when caller explicitly passes `includeToolOutput`/`includeThoughts`/`includeDiffs: true` | Fix Mobile local `polyglot_read_session` to always read authoritative `LocalSessionRecord` (not catalog mirror). Default `polyglot_read_session` works from Catalog. |
+| 7b | **In-Thread `Ctrl+F` Search** | `client`: `app/lib/ui/features/transcript/transcript_search_bar.dart:25-71` | Searches `user_prompt.text`, `assistant_message.text`, `thought.text`, `tool_call.title` + `locations.path`, `local_shell.{command,stdout,stderr}`, `compaction`, `child_completion`. | **Catalog** (+ locally cached details) for instant client search; owning-node `session.search` RPC for full remote deep search | Must NOT trigger automatic detail fetches on `Ctrl+F`. |
 | 8 | **Voice** | `mobile`: `lib/state/pda_controller_voice.dart:119-149,192-285`, `transcript_entry_card.dart:298-407` (absent in `acpd`/`client`/`web`) | Reads **only `entry.text`** of last 6 `user_prompt`/`assistant_message` entries + `header.workspacePath` for STT term biasing, plus `attachments` (`kind: "audio"`). Zero reads of tool calls or thoughts. | **Catalog** (already 100% satisfied) | Zero detail fetches needed. |
-| 9a | **Context Handoff / Resume / Provider Switch / Compaction** | `acpd`: `runtime/session.rs:1678-1858`, `runtime/connection.rs:116-195`, `runtime/prompt.rs:3728-4246`<br>`client`: `transcript_models.dart:2370-2500`<br>`mobile`: `local_session_record.dart:222-274` | All execute **on the owning host** against local RAM / SQLite / `LocalSessionRecord`. (`acpd` handoff reads prose, `shared_with_agent` shell, `ChildCompletion`, and up to 12 touched paths; ignores `rawInput`/`rawOutput`/`thought`.) | **Host-Local Store** (unaffected by relay catalog) | Preserved by the in-process FFI boundary (§2.2). |
-| 9b | **Side-Branch `landedTrace` & `session.branch.peek`** | `acpd`: `state/branch_landing.rs:258-291`, `state/branch_lifecycle.rs:902-1010`<br>`client`: `assistant_message_card.dart:213`, `merged_branch_group_card.dart:211`<br>`web`: `TranscriptEntryList.tsx:324-334` | `landedTrace` currently embeds full cloned `ThoughtEntry` & `ToolCallEntry` (with base64 images & `rawOutput`). `session.branch.peek` returns full `TranscriptEntry[]` in `mainlineDelta`/`peerEntries`. | **Catalog** (catalog-form entries inside `landedTrace` & `branch.peek`); **On-Demand Detail** via `(entryId, traceEntryId)` | Critical leak plugged: `landedTrace` items MUST use `ThoughtCatalogEntry` / `ToolCallCatalogEntry`. |
-| 10 | **Local Shell (`!cmd`)** | `client`: `local_shell_card.dart`, `transcript_models.dart:335-427`<br>`mobile`: `transcript_entry_card_blocks.dart:19-121`<br>`web`: `TranscriptTracePrimitives.tsx:941-986`, `App.tsx:970-978` | `command`, `workingDirectory`, `exitCode`, `isRunning`, `durationMs`, `stdout`, `stderr`. | **Catalog** (`command`, `workingDirectory`, `exitCode`, `isRunning`, `durationMs`, `details` sizes); **On-Demand Detail** (`shell_stdout`, `shell_stderr` + live subscribe while running) | Prevents multi-MB `!cmd` output from bloating snapshots or deltas. |
-| 11 | **Diffs & Touched Files (`ReviewTab`, `ChangesTab`, `@` completion)** | `client`: `transcript_models.dart:2722-2960`, `context_panel.dart:254-281`, `review_tab.dart`, `changes_tab.dart`, `tool_call_row.dart:649-676`<br>`mobile`: `transcript_entry_card.dart:832-956`, `room_action_whitelist.dart:419-471`, `pda_controller_sessions.dart:582`<br>`web`: `TranscriptTracePrimitives.tsx:271-323`, `useC2CRemote.ts:1750-1780` | `ToolCall.content[].diff` (`oldText`/`newText`), `ToolCall.locations`, `rawInput` prior content for deleted files, `SessionSnapshot.consolidatedDiffs`. | **Catalog**: per-tool `changedFiles: [{ path, addedLines, removedLines, isDeleted }]` + lightweight `touchedFiles` (no diff text).<br>**On-Demand Detail**: `diff` (`oldText`/`newText`) via `session.entry.detail.get` (and `session.diffs.read` routed in `polyglot-server` for ReviewTab). | Remove `consolidatedDiffs` from `SessionSnapshot`. `@` file completion, ChangesTab, badges, and Room Mode file counts all work from `changedFiles` with 0 detail fetches. |
-| 12 | **Thought Cards, Auto-Expand & TurnGraph** | `client`: `thought_row.dart:180`, `turn_graph_layout.dart:174,276`, `quick_prompt_coordinator.dart:615`<br>`mobile`: `transcript_entry_card.dart:608-709` (auto-expands streaming thought in Studio!)<br>`web`: `TranscriptTracePrimitives.tsx:340-419`, `turnGraphLayout.ts:97-98` | `ThoughtEntry.text`. | **Catalog**: `startedAt`, `completedAt`, `durationMs`, `details` (`thought` byte size).<br>**On-Demand Detail**: `thought` text via `detail.get` / `detail.subscribe` only when tapped open. | Mobile Studio MUST NOT auto-expand / auto-fetch streaming thoughts unless user opens them (Rule 4). TurnGraph shows `Thought · <duration>` instead of `text.slice(0, 96)`. |
-| 13 | **Tool-Call Expanded Details & Sub-Presenters** | `client`: `tool_call_row.dart` (`_SearchCallDetails`, `_ScheduleCallDetails`, `_BranchToolCallDetails`, fallback JSON)<br>`mobile`: `room_action_whitelist.dart` (`pu_*`, `polyglot_set_*`), `transcript_entry_card.dart`<br>`web`: `TranscriptTracePrimitives.tsx:516-728` | `rawInput`, `rawOutput`, `content[]`, `commandPreview`. | **Catalog**: `title`, `kind`, `status`, `durationMs`, `changedFiles`, `details`, `detailRevision`, `toolName`, `portal`.<br>**On-Demand Detail**: `tool_input`, `tool_output`, `terminal`, `diff`, `image`. | All expanded sub-presenters move cleanly to on-demand detail. Collapsed rows use catalog fields only (see §6.2 on `pu_*` / `polyglot_set_*` Room labels). |
-| 14 | **Images (Tool-Generated vs. User/Markdown)** | `acpd`: `ContentBlock::Image` stored in RAM `content[]`<br>`client`: `relay_file_stream_uploader.dart`, `hub_relay_service.dart:891-965`<br>`mobile`: `pda_remote_media_cache.dart`, `remote_media_image.dart` (already HTTP!)<br>`web`: `useC2CRemote.ts:2207-2265` (still WS `node.file.read` base64!) | Base64 inside `ToolCall.content[]` & `rawOutput`; file paths in `PromptAttachmentSummary` & Markdown `![alt](path)`. | **Catalog**: `details` carries `{ kind: "image", byteSize, count }` (zero base64).<br>**Detail + HTTP**: `detail.get` returns `ImageAssetRef` -> client fetches raw bytes over `GET /v1/nodes/{nodeId}/files/raw` (`entry_asset` source). | Zero WS JSON base64. Web migrates remote image loading from `node.file.read` to HTTP `GET /v1/nodes/{nodeId}/files/raw` -> `Blob` URL. |
-| 15 | **Markdown Export & Copy** | `client`: `transcript_exporter.dart:63-350`<br>`mobile`: `chat_session_actions_sheet.dart:16-117`<br>`web`: `App.tsx:951-1000` | `user_prompt.text`, `assistant_message.text`, `child_completion`; optionally `tool_call` output/diffs, `thought.text`, `local_shell.stdout/stderr`. | **Catalog** by default on remote clients (or explicit user-triggered detail pull if user selects "Include full tool outputs/thoughts"). | Local host exports read local store directly; remote exports never silently bulk-fetch all details unless user explicitly requests full export. |
-| 16 | **Cloud Chat Archival (`polyglot-server/ext/chat`)** | `server`: `internal/hub/bound_worker.go:239-346`, `ext/chat/persistence.go:19-64` | Calls `Hub.FetchSessionSnapshot` before stopping a bound cloud worker and saves `entries` to `cloud_entries` SQLite. | **Needs explicit handling** (see §6.9) | If `acpd-daemon` emits catalog-only snapshots, `ext/chat` archival loses detail payloads unless it fetches details or requests an internal archive dump before worker teardown. |
+| 9a | **Context Handoff / Resume / Provider Switch / Compaction** | `acpd`: `runtime/session.rs:1678-1858`, `runtime/connection.rs:116-195`, `runtime/prompt.rs:3728-4246`<br>`client`: `transcript_models.dart:2370-2500`<br>`mobile`: `local_session_record.dart:222-274` | All execute **on the owning host** against local RAM / SQLite / `LocalSessionRecord`. | **Host-Local Store** (unaffected by relay catalog) | Preserved by the in-process FFI boundary (§2.2). |
+| 9b | **Side-Branch `landedTrace` & `session.branch.peek`** | `acpd`: `state/branch_landing.rs:258-291`, `state/branch_lifecycle.rs:902-1010`<br>`client`: `assistant_message_card.dart:213`, `merged_branch_group_card.dart:211`<br>`web`: `TranscriptEntryList.tsx:324-334` | `landedTrace` currently embeds full cloned `ThoughtEntry` & `ToolCallEntry` (with base64 images & `rawOutput`). `session.branch.peek` returns full `TranscriptEntry[]` in `mainlineDelta`/`peerEntries`. | **Catalog** (catalog-form entries inside `landedTrace` & `branch.peek`); **On-Demand Detail** via `target: { kind: "entry", entryId, traceEntryId }` | Plugs side-branch payload leak completely. |
+| 10 | **Local Shell (`!cmd`)** | `client`: `local_shell_card.dart`, `transcript_models.dart:335-427`<br>`mobile`: `transcript_entry_card_blocks.dart:19-121`<br>`web`: `TranscriptTracePrimitives.tsx:941-986`, `App.tsx:970-978` | `command`, `workingDirectory`, `exitCode`, `isRunning`, `durationMs`, `stdout`, `stderr`. | **Catalog** (`command`, `workingDirectory`, `exitCode`, `isRunning`, `durationMs`, `details`, `detailTag`); **On-Demand Detail** (`shell_stdout`, `shell_stderr`, pull-refreshed while running & opened) | Prevents multi-MB `!cmd` output from bloating snapshots or deltas. |
+| 11 | **Diffs & Touched Files (`ReviewTab`, `ChangesTab`, `@` completion)** | `client`: `transcript_models.dart:2722-2960`, `context_panel.dart:254-281`, `review_tab.dart`, `changes_tab.dart`, `tool_call_row.dart:649-676`<br>`mobile`: `transcript_entry_card.dart:832-956`, `room_action_whitelist.dart:419-471`, `pda_controller_sessions.dart:582`<br>`web`: `TranscriptTracePrimitives.tsx:271-323`, `useC2CRemote.ts:1750-1780` | `ToolCall.content[].diff` (`oldText`/`newText`), `ToolCall.locations`, `rawInput` prior content for deleted files, `SessionSnapshot.consolidatedDiffs`. | **Catalog**: per-tool `changedFiles: [{ path, addedLines, removedLines, isDeleted }]` + lightweight `touchedFiles` (no diff text).<br>**On-Demand Detail**: `diff` (`oldText`/`newText`) via `session.entry.detail.get` (and `session.diffs.read` routed in `polyglot-server` for Desktop ReviewTab). | Remove `consolidatedDiffs` from `SessionSnapshot`. `@` file completion, ChangesTab, badges, and Room Mode file counts work from `changedFiles` with 0 detail fetches. |
+| 12 | **Thought Cards, Auto-Expand & TurnGraph** | `client`: `thought_row.dart:180`, `turn_graph_layout.dart:174,276`, `quick_prompt_coordinator.dart:615`<br>`mobile`: `transcript_entry_card.dart:608-709`<br>`web`: `TranscriptTracePrimitives.tsx:340-419`, `turnGraphLayout.ts:97-98` | `ThoughtEntry.text`. | **Catalog**: `startedAt`, `completedAt`, `durationMs`, `details` (`thought` byte size), `detailTag`.<br>**On-Demand Detail**: `thought` text via `detail.get` only when tapped open on remote sessions. | Remote sessions keep thoughts collapsed by default (0 detail requests until tapped). Local Mobile sessions do not traverse network and keep existing Studio auto-expand. TurnGraph shows `Thought · <duration>`. |
+| 13 | **Tool-Call Expanded Details & Sub-Presenters** | `client`: `tool_call_row.dart` (`_SearchCallDetails`, `_ScheduleCallDetails`, `_BranchToolCallDetails`, fallback JSON)<br>`mobile`: `room_action_whitelist.dart` (`pu_*`, `polyglot_set_*`), `transcript_entry_card.dart`<br>`web`: `TranscriptTracePrimitives.tsx:516-728` | `rawInput`, `rawOutput`, `content[]`, `commandPreview`. | **Catalog**: `title`, `kind`, `status`, `durationMs`, `changedFiles`, `details`, `detailTag`, `toolName`, `portal`.<br>**On-Demand Detail**: `tool_input`, `tool_output`, `terminal`, `diff`, `image`. | All expanded sub-presenters move cleanly to on-demand detail. `toolName` + `changedFiles` satisfy Room Mode classification (`pu_*`, `polyglot_set_*`). |
+| 14 | **Images (Tool-Generated vs. User/Markdown)** | `acpd`: `ContentBlock::Image` stored in RAM `content[]`<br>`client`: `relay_file_stream_uploader.dart`, `hub_relay_service.dart:891-965`<br>`mobile`: `pda_remote_media_cache.dart`, `remote_media_image.dart` (already HTTP!)<br>`web`: `useC2CRemote.ts:2207-2265` (still WS `node.file.read` base64!) | Base64 inside `ToolCall.content[]` & `rawOutput`; file paths in `PromptAttachmentSummary` & Markdown `![alt](path)`. | **Catalog**: `details` carries `{ kind: "image", byteSize, count }` (zero base64).<br>**Detail + HTTP**: `detail.get` returns `ImageAssetRef` -> client fetches raw bytes over `GET /v1/nodes/{nodeId}/files/raw` (`entry_asset` source). | Zero WS JSON base64. Exact base64 duplicates in `rawOutput` replaced with `assetId` ref. Web migrates remote image loading to HTTP `fetch` -> `Blob` URL. Mobile host file stream raised to `64 MiB` with streaming I/O. |
+| 15 | **Markdown Export & Copy** | `client`: `transcript_exporter.dart:63-350`<br>`mobile`: `chat_session_actions_sheet.dart:16-117`<br>`web`: `App.tsx:951-1000` | `user_prompt.text`, `assistant_message.text`, `child_completion`; optionally `tool_call` output/diffs, `thought.text`, `local_shell.stdout/stderr`. | **Catalog** by default on remote clients (or explicit user-triggered detail pull if user selects "Include full tool outputs/thoughts"). | Local host exports read local store directly; remote exports never silently bulk-fetch details. |
+| 16 | **Cloud Chat Archival (`polyglot-server/ext/chat`)** | `server`: `internal/hub/bound_worker.go:239-346`, `ext/chat/persistence.go:19-64` | Calls `Hub.FetchSessionSnapshot` before stopping a bound cloud worker and persists canonical `TranscriptEntry` JSON into `cloud_entries`. | **Server-side Catalog + Detail Pull before Worker Stop** (§4.8) | Pulls catalog pages + entry details via `session.entry.detail.get` within bounded page/deadline limits before stopping worker; lands BEFORE strict validation and `acpd-daemon.lock.json` bump. |
 
 ---
 
 ## 4. Wire Protocol Draft
 
-The normative Draft 2020-12 JSON Schema for all new and updated payloads is provided in [`spec/drafts/catalog-detail-protocol.schema.json`](../../spec/drafts/catalog-detail-protocol.schema.json).
+The normative Draft 2020-12 JSON Schema for all new and updated payloads is provided in [`spec/drafts/catalog-detail-protocol.schema.json`](../../spec/drafts/catalog-detail-protocol.schema.json). `HubEnvelope.version` remains `1`.
 
-### 4.1 Catalog Entry Model (`CatalogEntry`)
+### 4.1 Opaque `detailTag` and `partGeneration` Tokens
+
+Numeric monotonic counters reset on host restart, allowing a newly restarted running entry to collide with an older client cache tag and trigger false `notModified: true` hits or corrupted partial continuations. Therefore, both entry-level tags and part-level generations are **opaque non-empty strings** (zero DB schema change required):
+
+- **`detailTag` (entry-level cache & change token):**
+  - **Settled / completed entries** (`status` in `completed | failed`, finalized `thought`, `local_shell` with `isRunning == false`): deterministic content digest over canonical entry detail bytes (e.g. `"sha256:<16-hex>"`, or `"empty"` when `details` is empty). Computed lazily on read and cached in RAM while resident — **stable across host restarts**, so client local caches still get `notModified: true` after a host reboot!
+  - **Running / mutable entries** (`status` in `pending | in_progress`, open `thought`, `local_shell` with `isRunning == true`): `"live:<bootId>:<monotonicSeq>"`, where `<bootId>` is a fresh random 128-bit hex/base64url token generated once per host process startup and `<monotonicSeq>` increments on every detail mutation. Guaranteed never to collide across restarts.
+- **`partGeneration` (per-part prefix-stability token inside `DetailPageCursor` and `DetailPageItem`):**
+  - **Settled parts:** deterministic digest (e.g. `"sha256:<16-hex>"`).
+  - **Running parts:** `"live:<bootId>:<partGenCounter>"`.
+    - Stays **unchanged** when an update strictly appends to the existing byte prefix (e.g., `_meta.terminal_output_delta`, streaming `thought`, `local_shell` stdout/stderr append, or prefix-preserving `tool_output`).
+    - **Increments** whenever upstream ACP performs a non-prefix-preserving full replacement of that part (`content[]`, `rawOutput`, `diff`) or changes the part's kind/identity.
+
+### 4.2 Catalog Entry Model (`CatalogEntry`)
 
 Every catalog entry requires:
 - `type`: closed discriminator (`user_prompt | assistant_message | tool_call | thought | local_shell | provider_handoff | compaction | child_completion`)
@@ -131,220 +149,235 @@ Every catalog entry requires:
 #### Key Per-Type Catalog Contracts (`additionalProperties: false`)
 
 1. **`ToolCallCatalogEntry` (`type: "tool_call"`)** — strictly forbids `rawInput`, `rawOutput`, `content`, `diffs`, `locations`:
-   - Required: `type`, `id`, `seq`, `timestamp`, `toolCallId`, `title`, `kind` (`ToolCallKind` enum), `status` (`ToolCallStatus`), `durationMs` (`integer | null`), `changedFiles` (`ToolFileChangeSummary[]`, required, `[]` when none), `details` (`DetailPartSummary[]`, required, `[]` when none), `detailRevision` (`integer >= 0`).
+   - Required: `type`, `id`, `seq`, `timestamp`, `toolCallId`, `title`, `kind` (`ToolCallKind` enum), `status` (`ToolCallStatus`), `durationMs` (`integer | null`), `changedFiles` (`ToolFileChangeSummary[]`, required, `[]` when none), `details` (`DetailPartSummary[]`, required, `[]` when none), `detailTag` (`string`, minLength 1).
    - Optional typed metadata: `agentId`, `toolName` (`string | null`), `portal` (`SessionPortalMeta | null`), `branchId`, `detached`, `detachedAtEpoch`.
    - `ToolFileChangeSummary`: required `{ path: string, addedLines: integer, removedLines: integer, isDeleted: boolean }`.
    - `DetailPartSummary`: required `{ kind: DetailKind, byteSize: integer, count: integer }`, where `DetailKind` is `tool_input | tool_output | diff | terminal | thought | shell_stdout | shell_stderr | image`.
-   - `SessionPortalMeta`: strongly-typed first-party navigation payload `{ action, targetSessionId, targetNodeId, targetNodeName, targetTitle, branchId, branches, outcome }` (optional, `null` for non-portal tools).
+   - `SessionPortalMeta`: strongly-typed navigation payload `{ action, outcome, targetSessionId, targetNodeId, targetNodeName, targetTitle, branchId, branches, diffCount }` projected by the owning Node from `acpd-core::mcp` contracts.
 
 2. **`ThoughtCatalogEntry` (`type: "thought"`)** — strictly forbids `text`:
-   - Required: `type`, `id`, `seq`, `timestamp`, `startedAt`, `completedAt` (`date-time | null`), `durationMs` (`integer | null`), `details` (`DetailPartSummary[]`, containing `{ kind: "thought", byteSize, count: 1 }` when non-empty), `detailRevision` (`integer >= 0`).
+   - Required: `type`, `id`, `seq`, `timestamp`, `startedAt`, `completedAt` (`date-time | null`), `durationMs` (`integer | null`), `details` (`DetailPartSummary[]`, containing `{ kind: "thought", byteSize, count: 1 }` when non-empty), `detailTag` (`string`, minLength 1).
 
 3. **`LocalShellCatalogEntry` (`type: "local_shell"`)** — strictly forbids `stdout`, `stderr`:
-   - Required: `type`, `id`, `seq`, `timestamp`, `command`, `workingDirectory`, `exitCode` (`integer | null`), `isRunning` (`boolean`), `durationMs` (`integer | null`), `sharedWithAgent` (`boolean`), `contextDelivered` (`boolean`), `details` (`DetailPartSummary[]` for `shell_stdout` / `shell_stderr`), `detailRevision` (`integer >= 0`).
+   - Required: `type`, `id`, `seq`, `timestamp`, `command`, `workingDirectory`, `exitCode` (`integer | null`), `isRunning` (`boolean`), `durationMs` (`integer | null`), `sharedWithAgent` (`boolean`), `contextDelivered` (`boolean`), `details` (`DetailPartSummary[]` for `shell_stdout` / `shell_stderr`), `detailTag` (`string`, minLength 1).
 
 4. **`UserPromptCatalogEntry` (`type: "user_prompt"`) & `AssistantMessageCatalogEntry` (`type: "assistant_message"`)**:
    - Required: `text` (`string`) and `textSlice` (`TextByteSlice`: `{ offsetBytes, lengthBytes, totalBytes, isComplete }`).
-   - `AssistantMessageCatalogEntry.landedTrace`: `Array<ThoughtCatalogEntry | ToolCallCatalogEntry>` (catalog-form ONLY; each item's detail is fetched via `(entryId, traceEntryId)`).
+   - `AssistantMessageCatalogEntry.landedTrace`: `Array<ThoughtCatalogEntry | ToolCallCatalogEntry>` (catalog-form ONLY; each item's detail is fetched via `target: { kind: "entry", entryId, traceEntryId }`).
    - `UserPromptCatalogEntry.attachments`: `PromptAttachmentSummary[]` (never carries `bytesBase64`).
 
 5. **`ProviderHandoffCatalogEntry`, `CompactionCatalogEntry`, `ChildCompletionCatalogEntry`**:
-   - Carry required `seq`; `CompactionCatalogEntry` (`summary`) and `ChildCompletionCatalogEntry` (`summary`) include `summarySlice: TextByteSlice | null` so even abnormally large summaries obey the 256 KiB rule without truncation.
+   - Carry required `seq`; `CompactionCatalogEntry` (`summary`) and `ChildCompletionCatalogEntry` (`summary`) include `summarySlice: TextByteSlice | null` so abnormally large summaries also obey the 256 KiB rule without truncation.
 
-### 4.2 Unified 256 KiB Envelope-Inclusive Pagination (`polyglot_core` & `acpd-core`)
+### 4.3 Unified 256 KiB Envelope-Inclusive Pagination & Connection-Wide Single-Flight
 
-Constant: `MAX_WIRE_PAGE_BYTES = 262_144` (`256 KiB`), measured as the exact `UTF-8` byte length of the serialized outer `HubEnvelope` JSON (with `MarshalEnvelopeNoEscapeHTML` / non-HTML-escaped JSON).
+Constant: `MAX_WIRE_PAGE_BYTES = 262_144` (`256 KiB`), measured as the exact `UTF-8` byte length of the serialized outer `HubEnvelope` JSON (non-HTML-escaped).
 
 #### Reverse Catalog Pagination (`session.snapshot` & `session.entries.page`)
 
-- **Cursor (`CatalogPageCursor`):**
-  ```json
-  { "entrySeq": 42, "textEndByte": 180000 }
-  ```
-  - `entrySeq`: `integer >= 0` — the next entry index to pack (inclusive when `textEndByte != null`, exclusive upper bound when `textEndByte == null`).
-  - `textEndByte`: `integer >= 0 | null` — exclusive UTF-8 byte end offset inside `entrySeq`'s prose `text` when a single entry spans multiple pages (`null` means pack complete entry `entrySeq - 1` and older).
+- **Cursor (`CatalogPageCursor`):** `{ "entrySeq": integer >= 0, "textEndByte": integer >= 0 | null }`.
+  - When `textEndByte == null`, `entrySeq` is the exclusive upper bound (`pack entrySeq - 1` and older).
+  - When `textEndByte != null`, packing resumes backward inside `entrySeq`'s prose `text` ending at exclusive UTF-8 byte `textEndByte`.
 - **Packing Algorithm (newest-to-oldest):**
-  1. Serialize the outer envelope shell (metadata + empty `entries: []` + worst-case cursor placeholder) and compute exact `baseBytes`.
-  2. Iterate backward from the starting `(entrySeq, textEndByte)`:
+  1. Serialize the outer envelope shell (metadata + empty `entries: []` + worst-case cursor placeholder) and measure exact `baseBytes`.
+  2. Iterate backward from starting `(entrySeq, textEndByte)`:
      - Measure exact serialized UTF-8 bytes of appending candidate catalog entry `E`.
      - If `currentBytes + entryBytes <= MAX_WIRE_PAGE_BYTES`: prepend `E` to page and advance to `entrySeq - 1`.
-     - Else if `entries` is **non-empty**: stop packing this page; emit `hasMoreBefore = true`, `nextBeforeCursor = { entrySeq: E.seq + 1, textEndByte: null }` so `E` starts fresh in the next page without needless fragmentation.
-     - Else (`entries` is **empty**, meaning single entry `E` alone exceeds remaining page budget):
-       - For text-bearing entries (`user_prompt`, `assistant_message`, `compaction`, `child_completion`): compute available text bytes `budget = MAX_WIRE_PAGE_BYTES - shellWithEmptyTextBytes`, binary-search/scan backward from `endByte` to the largest UTF-8 scalar boundary (`char` boundary) whose JSON-escaped UTF-8 length fits `<= budget`. Emit slice `[startByte..endByte)` with `textSlice = { offsetBytes: startByte, lengthBytes: endByte - startByte, totalBytes, isComplete: false }`.
-       - If `startByte > 0`, set `nextBeforeCursor = { entrySeq: E.seq, textEndByte: startByte }`, `hasMoreBefore = true`.
-       - If `startByte == 0`, set `nextBeforeCursor = (E.seq > 0) ? { entrySeq: E.seq, textEndByte: null } : null`, `hasMoreBefore = E.seq > 0`.
-       - *(Edge guard for `SessionSnapshot` metadata overflow: if non-entry `SessionSnapshot` metadata leaves less than `MIN_ENTRY_BUDGET_BYTES = 16 KiB`, `session.snapshot` emits `entries: []`, `hasMoreBefore = totalEntryCount > 0`, `nextBeforeCursor = { entrySeq: totalEntryCount, textEndByte: null }`, and the client pulls the first catalog page via `session.entries.page`. See §6.5.)*
+     - Else if `entries` is **non-empty**: stop packing; emit `hasMoreBefore = true`, `nextBeforeCursor = { entrySeq: E.seq + 1, textEndByte: null }`.
+     - Else (`entries` is **empty**, meaning single entry `E` alone exceeds remaining budget):
+       - For prose entries (`user_prompt`, `assistant_message`, `compaction`, `child_completion`): compute remaining text byte budget, binary-search/scan backward from `endByte` to the largest UTF-8 scalar boundary (`char` boundary) whose JSON-escaped UTF-8 length fits `<= budget`. Emit slice `[startByte..endByte)` with `textSlice = { offsetBytes: startByte, lengthBytes: endByte - startByte, totalBytes, isComplete: false }`.
+       - Set `nextBeforeCursor = (startByte > 0) ? { entrySeq: E.seq, textEndByte: startByte } : ((E.seq > 0) ? { entrySeq: E.seq, textEndByte: null } : null)` and `hasMoreBefore = nextBeforeCursor != null`.
+       - *(Snapshot metadata overflow guard: if non-entry `SessionSnapshot` metadata leaves less than `MIN_ENTRY_BUDGET_BYTES = 16 KiB`, `session.snapshot` emits `entries: []`, `hasMoreBefore = totalEntryCount > 0`, `nextBeforeCursor = { entrySeq: totalEntryCount, textEndByte: null }`, and the client fetches the first catalog page via `session.entries.page`.)*
 - **Client Reassembly Invariant:**
-  - Clients key entries by `entry.id` and maintain a sorted map of `(offsetBytes -> textChunk)` for any entry with `textSlice.isComplete == false` (never naively deduplicating by `entry.id` alone!).
-  - When contiguous chunks cover `[0..totalBytes)`, the entry is marked complete with zero lost or duplicated bytes.
+  - Clients key entries by `entry.id` and merge non-overlapping `(offsetBytes -> textChunk)` segments in ascending `offsetBytes` order whenever `textSlice.isComplete == false` (never dropping continuation slices via naive `entry.id` deduplication!).
+  - When segments cover `[0..totalBytes)`, the entry is complete with zero lost or duplicated bytes.
+
+#### Connection-Wide Single-Flight Page Scheduler
+
+- **Client side (`polyglot_core` `HubClientTransport` and `polyglot-web` `HubSocket`):**
+  - Maintain a **single connection-wide in-flight page gate** (max concurrency = `1` across ALL sessions on that WebSocket connection) governing:
+    1. `session.subscribe` calls that expect a full `session.snapshot` (reconnect catch-up / fresh open),
+    2. `session.entries.page` catalog pagination, and
+    3. `session.entry.detail.get` (both entry details and oversized approval details).
+  - **Priority order in the connection-wide queue** (strictly prevents noisy running cards or background reconnects from starving interactive user actions):
+    1. Active-session `session.subscribe` / pending approval detail page
+    2. Explicit user-initiated `session.entry.detail.get` (initial open or manual "Load more") and active-session `session.entries.page`
+    3. Open running-card pull refresh triggered by `detailTag` change
+    4. Background / non-active session reconnect `session.subscribe`
+- **Node host side (`RelayHostHandler`, `PdaRelayHostBridge`, `acpd-daemon`):**
+  - Serialize outbound `256 KiB` page/snapshot frames through a single-lane page writer that completes one frame write and yields to higher-priority control frames (Ping/Pong, `approval.requested`, `approval.decide`) before starting the next page frame, protecting the Node's single WS connection even when two separate remote clients query the same Node simultaneously.
 
 #### Request & Response (`session.entries.page` -> `session.entries.page.result`)
 
-- **Request (`SessionEntriesPageRequest`):**
-  - Required: `nodeId`, `sessionId`
-  - Optional: `beforeCursor: CatalogPageCursor | null` (`null` = newest page), `maxEntries: integer (1..200, default 80)` — note byte budget `256 KiB` is always the hard ceiling; `maxEntries` only caps count.
-- **Response (`SessionEntriesPageResult`):**
-  - Required: `sessionId`, `entries: CatalogEntry[]` (ordered oldest-to-newest within the page), `totalEntryCount`, `hasMoreBefore`, `nextBeforeCursor: CatalogPageCursor | null`.
-  - Note: Promote reply type to explicit `session.entries.page.result` (replacing ad-hoc `ack` overloading in Desktop/Mobile) so schema validation covers both request and response symmetrically.
+- **Request (`SessionEntriesPageRequest`):** required `nodeId`, `sessionId`, `beforeCursor` (`CatalogPageCursor | null`); optional `maxEntries` (`1..200`, default `80`; `256 KiB` byte budget is always the hard ceiling).
+- **Response (`SessionEntriesPageResult`):** required `sessionId`, `entries: CatalogEntry[]` (oldest-to-newest), `totalEntryCount`, `hasMoreBefore`, `nextBeforeCursor`.
 
-### 4.3 Catalog `session.snapshot` & `session.delta` Changes
+### 4.4 Catalog `session.snapshot`, `session.delta`, and Running-Entry Throttling
 
-- **`SessionSnapshot` changes:**
+- **`CatalogSessionSnapshot` changes:**
   - Required pagination fields: `entries: CatalogEntry[]`, `totalEntryCount`, `hasMoreBefore`, `nextBeforeCursor: CatalogPageCursor | null`.
-  - **Removed:** `consolidatedDiffs` (replaced by per-tool `changedFiles` + optional lightweight `touchedFiles` without diff text).
+  - **Pending approvals decoupled from snapshot payload size:** Carries `pendingApprovalIds: string[]` (compact IDs only); Node/Hub immediately delivers each active pending approval as its own `<= 256 KiB` `approval.requested` frame alongside `session.snapshot` (matching existing `UpToDate`/`Replay` and Hub subscribe replay behavior). This guarantees multiple concurrent approvals can never overflow `session.snapshot`.
+  - **Removed:** `consolidatedDiffs` (replaced by per-tool `changedFiles` + lightweight `touchedFiles` without diff text).
   - **Tightened:** `QueuedPromptItem.attachments` on wire MUST use `PromptAttachmentSummary` (no `bytesBase64`).
-- **`SessionDelta` (`CatalogDeltaOp`) changes:**
-  - `entry_append`: `entry: CatalogEntry`. If a single newly appended prose entry exceeds `256 KiB`, the producer splits it into an initial `entry_append` (first UTF-8-aligned chunk, `textSlice.isComplete: false`) followed by sequential `text_append` deltas, each `<= 256 KiB`.
+- **`CatalogSessionDelta` (`CatalogDeltaOp`) changes:**
+  - `entry_append`: `entry: CatalogEntry`. If a single newly appended prose entry exceeds `256 KiB`, split into initial `entry_append` + sequential `text_append` deltas, each `<= 256 KiB`.
   - `text_append`: `field` restricted to `"text"` on `user_prompt` / `assistant_message` ONLY (removed `"stdout"` and `"stderr"`).
-  - `tool_call_patch`: **catalog fields only** — required `op`, `entryId`, `toolCallId`, `detailRevision`; optional `title`, `kind`, `status`, `durationMs`, `changedFiles`, `details`, `toolName`, `portal`. Strictly **forbids** `rawInput`, `rawOutput`, `content`, `locations`, `terminalOutputDelta`, `terminalMetaId`, `terminalExitCode`.
-  - `thought_patch` *(new)*: required `op: "thought_patch"`, `entryId`, `detailRevision`, `details`; optional `completedAt`, `durationMs`. Never carries `text`.
-  - `local_shell_patch` *(new)*: required `op: "local_shell_patch"`, `entryId`, `detailRevision`, `details`; optional `exitCode`, `isRunning`, `durationMs`. Never carries `stdout`/`stderr`.
+  - `tool_call_patch`: **catalog fields only** — required `op`, `entryId`, `toolCallId`, `detailTag`; optional `title`, `kind`, `status`, `durationMs`, `changedFiles`, `details`, `toolName`, `portal`. Strictly **forbids** `rawInput`, `rawOutput`, `content`, `locations`, `terminalOutputDelta`, `terminalMetaId`, `terminalExitCode`.
+  - `thought_patch` *(new)*: required `op: "thought_patch"`, `entryId`, `details`, `detailTag`; optional `completedAt`, `durationMs`. Never carries `text`.
+  - `local_shell_patch` *(new)*: required `op: "local_shell_patch"`, `entryId`, `details`, `detailTag`; optional `exitCode`, `isRunning`, `durationMs`. Never carries `stdout`/`stderr`.
   - `entry_update`: `entry: CatalogEntry`.
+- **Running-Entry `detailTag` Throttle (`250 ms` coalescing window):**
+  - While an entry is running (`tool_call` in `pending | in_progress`, open `thought`, or `local_shell` with `isRunning == true`), pure detail-growth updates (`details` byte counts + `detailTag` changes) are coalesced per entry on the owning Node and emitted at most **once every `250 ms` (`4 Hz`)**.
+  - **Immediate `0 ms` bypass flush** MUST occur on any lifecycle/semantic transition: `status` change (`pending -> in_progress -> completed | failed`), `isRunning: true -> false`, `completedAt` set, `exitCode` set, `changedFiles` changed, or `portal` changed.
+  - **Rationale:**
+    1. `assistant_message` prose keeps the existing `16 ms` coalescing window for silky text streaming, whereas noisy tool logs (e.g. `cargo test`) can emit dozens of chunks per second. Without throttling, unopened clients would receive ~60 useless `tool_call_patch` frames/s and opened clients would spin continuous detail fetches.
+    2. `250 ms` matches 1–2 mobile RTTs (40–120 ms) while still feeling visibly live (~4 refreshes/s) to a human watching an expanded terminal/tool output.
+    3. Unopened catalog overhead drops ~15× to `< 1 KiB/s` during bursty tool runs, and `0 ms` transition flush ensures the final settled output is pulled immediately with zero stale tail.
 
-### 4.4 On-Demand Entry Detail RPC (`session.entry.detail.get` -> `session.entry.detail.result`)
+### 4.5 On-Demand Detail Pull (`session.entry.detail.get` -> `session.entry.detail.result`) & Running-Card Refresh
+
+This single RPC handles **completed entries**, **live running entries**, **nested `landedTrace` entries**, and **oversized pending approval details**:
 
 - **Request (`SessionEntryDetailGetRequest`):**
   ```json
   {
     "nodeId": "node-example-01",
     "sessionId": "sess-example-001",
-    "entryId": "ent-tc-001",
-    "traceEntryId": null,
+    "target": {
+      "kind": "entry",
+      "entryId": "ent-tc-001",
+      "traceEntryId": null
+    },
     "kinds": null,
-    "cursor": null,
-    "ifNoneMatchRevision": null
+    "cursor": {
+      "partIndex": 0,
+      "partGeneration": "live:8f3a2c10:1",
+      "byteOffset": 4096
+    },
+    "ifNoneMatchTag": null
   }
   ```
-  - `traceEntryId`: `null` for top-level entries; set to child ID when opening a `ThoughtCatalogEntry` or `ToolCallCatalogEntry` inside `AssistantMessage.landedTrace`.
+  - `target` discriminated union:
+    - `{ "kind": "entry", "entryId": "...", "traceEntryId": null | "..." }` (transcript entry or nested `landedTrace` item)
+    - `{ "kind": "approval", "approvalId": "..." }` (page 2+ of an oversized pending approval, even if no transcript entry exists yet)
   - `kinds`: optional `DetailKind[]` filter (`null` = all parts in deterministic order: `tool_input` -> `terminal` -> `diff` -> `tool_output` -> `image` for `tool_call`; `thought` for `thought`; `shell_stdout` -> `shell_stderr` for `local_shell`).
-  - `cursor` (`DetailPageCursor | null`): `{ "partIndex": integer >= 0, "byteOffset": integer >= 0 }`.
-  - `ifNoneMatchRevision`: optional `integer >= 0`; if entry's current `detailRevision` matches, node replies immediately with `{ notModified: true, items: [], hasMore: false, nextCursor: null }`.
+  - `cursor` (`DetailPageCursor | null`): `{ partIndex: int >= 0, partGeneration: string, byteOffset: int >= 0 }` (`null` starts from `(partIndex: 0, byteOffset: 0)`).
+  - `ifNoneMatchTag`: optional opaque string (`detailTag`); if unchanged, Node replies immediately with `{ notModified: true, resetToStart: false, items: [], hasMore: false, nextCursor: null }`.
 - **Response (`SessionEntryDetailResult`, strictly `<= 256 KiB` including envelope):**
-  - Required: `sessionId`, `entryId`, `traceEntryId`, `detailRevision`, `notModified`, `items: DetailPageItem[]`, `hasMore`, `nextCursor: DetailPageCursor | null`.
-  - **`DetailPageItem` discriminated union (`kind`):**
-    - `tool_input`: `{ kind, partIndex, encoding: "json"|"text", data, slice: TextByteSlice }`
-    - `tool_output`: `{ kind, partIndex, encoding: "json"|"text", data, slice: TextByteSlice }`
-    - `terminal`: `{ kind, partIndex, terminalId, command, exitCode, output, slice: TextByteSlice }`
-    - `diff`: `{ kind, partIndex, path, isDeleted, addedLines, removedLines, oldText, newText, slice: DiffTextSlice }` where `DiffTextSlice` tracks byte offsets cleanly across `oldText` then `newText` (`section: "old"|"new"`, `offsetBytes`, `lengthBytes`, `totalOldBytes`, `totalNewBytes`, `isComplete`) so even a multi-megabyte diff paginates cleanly in `<= 256 KiB` frames!
-    - `thought`: `{ kind, partIndex, text, slice: TextByteSlice }`
-    - `shell_stdout` / `shell_stderr`: `{ kind, partIndex, data, slice: TextByteSlice }`
-    - `image` (`ImageAssetRef` — **zero base64**):
-      ```json
-      {
-        "kind": "image",
-        "partIndex": 3,
-        "assetId": "content:0",
-        "mimeType": "image/png",
-        "byteSize": 5242880,
-        "width": 1920,
-        "height": 1080,
-        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "source": {
-          "kind": "entry_asset",
-          "sessionId": "sess-example-001",
-          "entryId": "ent-tc-001",
-          "traceEntryId": null,
-          "assetId": "content:0"
-        }
-      }
-      ```
+  - Required: `sessionId`, `target`, `detailTag`, `notModified`, `resetToStart`, `items: DetailPageItem[]`, `hasMore`, `nextCursor: DetailPageCursor | null`.
+  - **Prefix-continuation vs. Full-replacement semantics (`partGeneration`):**
+    1. **Prefix preserved (`cursor.partGeneration == currentPart.partGeneration` and `cursor.byteOffset <= currentPart.totalBytes`):** Node returns strictly the new bytes `[cursor.byteOffset .. end)` with `replaced: false` and `resetToStart: false`. Client appends to its local part buffer.
+    2. **Part replaced (`cursor.partGeneration != currentPart.partGeneration` at the same `partIndex`):** Node **does not error** — it immediately serves from `byteOffset: 0` of the new part (`slice.offsetBytes == 0`), setting `replaced: true` on that `DetailPageItem` (and the new `partGeneration`). Client replaces its local buffer for that part in a single RTT.
+    3. **Part list restructured (`cursor.partIndex >= parts.len()` or part kind changed at `partIndex`):** Node resets to `(partIndex: 0, byteOffset: 0)` with `resetToStart: true` on `SessionEntryDetailResult`. Client discards stale partial state for this entry and renders the returned page 0 cleanly.
+- **Typed `DetailPageItem` variants (`kind`):**
+  - `tool_input` / `tool_output`: `{ kind, partIndex, partGeneration, replaced, encoding: "json"|"text", data, slice: TextByteSlice }`. Exact base64 strings inside `rawOutput` that byte-match a `content[]` `ContentBlock::Image` are replaced on projection with `{"$polyglotAssetRef":"<assetId>"}`.
+  - `terminal`: `{ kind, partIndex, partGeneration, replaced, terminalId, command, exitCode, output, slice: TextByteSlice }`.
+  - `diff`: `{ kind, partIndex, partGeneration, replaced, path, isDeleted, addedLines, removedLines, oldText, newText, slice: DiffTextSlice }` (`DiffTextSlice` tracks `section: "old"|"new"`, `offsetBytes`, `lengthBytes`, `totalOldBytes`, `totalNewBytes`, `isComplete`).
+  - `thought`: `{ kind, partIndex, partGeneration, replaced, text, slice: TextByteSlice }`.
+  - `shell_stdout` / `shell_stderr`: `{ kind, partIndex, partGeneration, replaced, data, slice: TextByteSlice }`.
+  - `image` (`ImageAssetRef` — **zero base64**): `{ kind: "image", partIndex, partGeneration, replaced, assetId, mimeType, byteSize, width, height, sha256, source: EntryAssetSource }`.
+- **Client Live Pull State Machine (Running Entries Only):**
+  - When a user expands a running entry:
+    1. Client fetches from `cursor: null` (or from cached tail cursor if reopening an already-cached entry whose `detailTag` changed).
+    2. While the card remains expanded AND the entry is not yet settled:
+       - Whenever a catalog `session.delta` updates this entry's `detailTag` to a value different from `lastFetchedDetailTag`:
+         - If no request is in flight for this card, enqueue a `session.entry.detail.get` (priority 3 in the connection-wide scheduler) using the card's last `(partIndex, partGeneration, byteOffset)` cursor.
+         - If a request IS already in flight for this card, set `pendingRefresh = true` (coalescing any number of tag updates during the flight into at most **1** follow-up fetch upon completion).
+       - If the response returns `replaced: true` or `resetToStart: true`, update the local buffer to page 0 of the new content; do NOT auto-loop additional pages if `hasMore == true` (wait for user to scroll/tap "Load more").
+    3. The instant the user **collapses the card**, **leaves the session**, or **WebSocket disconnects**: clear `openCardPullState` and drop any queued refresh. Reconnect **never** auto-resumes open cards (Rule 4).
 
-### 4.5 Images via Existing HTTP Byte Channel (Zero Base64 Over WebSocket)
+### 4.6 Images via Existing HTTP Byte Channel (Zero Base64 Over WebSocket)
 
 Reuse `polyglot-server`'s existing zero-buffer reverse-pull HTTP pipe (`GET /v1/nodes/{nodeId}/files/raw` -> WS `node.file.stream.pull` -> Node `PUT /v1/nodes/{nodeId}/file-streams/{streamId}`, `internal/hub/file_stream.go:20-557`):
 
-- **Extend `GET /v1/nodes/{nodeId}/files/raw`** (or add sibling alias `GET /v1/nodes/{nodeId}/sessions/{sessionId}/entries/{entryId}/assets/{assetId}`) to accept entry-bound asset queries (`sessionId`, `entryId`, optional `traceEntryId`, `assetId`, optional `maxWidth`, `If-None-Match`).
+- **Extend `GET /v1/nodes/{nodeId}/files/raw`** to accept either workspace file query (`path`, optional `workspacePath`) OR entry-bound asset query (`sessionId`, `entryId`, optional `traceEntryId`, `assetId`, optional `maxWidth`, `If-None-Match`).
 - **Extend `node.file.stream.pull` payload** with a typed `source` union:
-  - `{ kind: "path", path, workspacePath }` (existing disk files inside `allowedRoots` — used by user attachments and Markdown images)
-  - `{ kind: "entry_asset", sessionId, entryId, traceEntryId, assetId }` (reads the entry from RAM / SQLite / `LocalSessionRecord` on the owning node, base64-decodes the indexed `ContentBlock::Image` on the fly, verifies `ETag`/`If-None-Match`, optionally downscales if `maxWidth` requested, and streams raw bytes directly to `PUT /v1/nodes/{nodeId}/file-streams/{streamId}`).
+  - `{ kind: "path", path, workspacePath }` (existing disk files inside `allowedRoots` — user attachments and Markdown images)
+  - `{ kind: "entry_asset", sessionId, entryId, traceEntryId, assetId }` (reads the entry from RAM / SQLite / `LocalSessionRecord` on the owning Node, decodes base64 incrementally in `64 KiB` streaming chunks directly into the HTTP `PUT` request stream without allocating a full decoded copy, verifies `ETag`/`If-None-Match`, optionally downscales if `maxWidth` requested).
+- **Streaming I/O & `64 MiB` Alignment:**
+  - Desktop (`RelayFileStreamUploader`), Mobile (`PdaRelayHostBridge`), and `acpd-daemon` all align their file stream cap with `polyglot-server` (`MaxFileStreamBytes = 64 MiB`).
+  - Disk `path` streams MUST use streaming `file.openRead()` -> chunked HTTP `PUT` (never `readAsBytes()` into RAM!).
+  - `entry_asset` streams MUST use incremental chunked base64 decoding into the HTTP stream (never allocating a second full decoded `Uint8List`). *(Note: for legacy Mobile `<sessionId>.json` files, loading the JSON document itself still touches RAM proportional to the JSON file size, while chunked decode prevents doubling peak memory; true constant-memory `64 MiB` streaming applies to all on-disk `path` streams.)*
 - **Client fetching:**
   - Desktop & Mobile: reuse `HubRelayClient` HTTP byte stream + `PdaRemoteMediaCache` (keyed by `sha256` / `ETag`).
-  - Web: replace WS `node.file.read` image path with `fetch(url, { headers: { Authorization: "Bearer ..." } })` -> `Blob` -> `URL.createObjectURL(blob)` (revoked on unmount/eviction), matching `NativeMediaPdfPlugin.tsx`.
-  - **Zero DB schema change, zero migration:** historical SQLite/JSON entries containing inline base64 images are decoded on demand by the owning host only when a user opens that entry and requests the asset.
+  - Web: migrate remote image loading from WS `node.file.read` base64 to `fetch(url, { headers: { Authorization: "Bearer ..." } })` -> `Blob` -> `URL.createObjectURL(blob)` (revoked on unmount/eviction).
 
-### 4.6 Running Tool / Live Entry Detail Streaming
+### 4.7 Pending Approvals & Oversized Approval Pagination (Rule 6)
 
-Decouple **historical catch-up** (`session.entry.detail.get`) from **live tail streaming** (`session.entry.detail.subscribe` / `unsubscribe` / `delta`) so multi-client fan-out requires zero per-client cursor state on the Node:
+- Every pending approval (`permission`, `question`, `cross_session_dispatch`) is delivered in its own **`approval.requested`** frame strictly bounded to **`<= 256 KiB`** (including outer envelope):
+  - Always carries full decision metadata inline: `approvalId`, `sessionId`, `branchId`, `kind`, `receivedAt`, `expiresAt`, plus:
+    - `permission`: `toolCallId`, `toolName`, `title`, `kind`, `commandPreview`, `options` (full option list), plus `inlineDetail` (first page of `DetailPageItem[]`, e.g., tool arguments/diff), `hasMoreDetail: boolean`, `nextDetailCursor: DetailPageCursor | null`, `totalDetailBytes: integer`.
+    - `question`: unified `PendingQuestionPayload` (full `questions[]` & options; `acpd`'s `ElicitationRequest` aligned to this schema in Phase 2).
+    - `cross_session_dispatch`: full target metadata, delegation chain, and first page of `prompt` (`promptSlice: TextByteSlice`, `hasMoreDetail`, `nextDetailCursor`).
+- **Oversized Approval Handling (`hasMoreDetail == true`):**
+  1. **Decision controls remain immediately enabled:** Approve, Reject, and existing swipe-left Allow All MUST be clickable/usable immediately without forcing the user to paginate remaining detail pages first.
+  2. **Explicit partial-content indicator:** Whenever `hasMoreDetail == true`, the UI MUST display a clear banner/badge (`"Content partially shown"`) alongside a `"Load more"` control.
+  3. **On-demand continuation:** When the user expands/scrolls for more approval detail, the client calls `session.entry.detail.get` with `target: { kind: "approval", approvalId }` and `cursor: nextDetailCursor`, using the exact same `256 KiB` pager and connection-wide single-flight scheduler.
+  4. **Snapshot decoupling:** `CatalogSessionSnapshot` carries `pendingApprovalIds: string[]`; whenever a session has active approvals on subscribe, the owning Node / Hub immediately emits each `approval.requested` frame alongside `session.snapshot`.
 
-1. **User opens a running entry (`status == "in_progress"` / streaming `thought` / running `local_shell`):**
-   - Client calls `session.entry.detail.get` (paginating to current tail at `detailRevision = R`) and sends `session.entry.detail.subscribe`:
-     ```json
-     {
-       "nodeId": "node-example-01",
-       "sessionId": "sess-example-001",
-       "entryId": "ent-tc-001",
-       "traceEntryId": null,
-       "afterRevision": 3
-     }
-     ```
-2. **Hub Ref-Counted Subscription Management (`detailSubs` & `peerDetailSubs`):**
-   - Hub tracks `detailKey = (nodeId, sessionId, entryId, traceEntryId)` separately from `h.subs`, enforcing a per-peer ceiling (e.g., `maxDetailSubsPerPeer = 16`, returning `detail_subscription_limit` on abuse).
-   - Hub forwards `session.entry.detail.subscribe` to the owning Node **only on `0 -> 1` ref-count transition**.
-   - Incoming `session.entry.detail.delta` frames from the Node are routed **strictly to `detailSubs[detailKey]`** (never broadcast to other session subscribers who did not open the entry).
-   - On `session.entry.detail.unsubscribe`, `session.unsubscribe`, or peer WS disconnect, Hub removes the peer from `detailSubs` and forwards `session.entry.detail.unsubscribe` to the Node immediately on `1 -> 0` transition.
-3. **Live Delta Frame (`session.entry.detail.delta`, 16 ms coalesced, strictly `<= 256 KiB`):**
-   - Required: `sessionId`, `entryId`, `traceEntryId`, `detailRevision`, `ops: DetailDeltaOp[]`.
-   - `DetailDeltaOp` variants (explicitly handling `acpd-core`'s mixed append vs. full-replace ACP semantics):
-     - `append`: `{ op: "append", partIndex, kind, offsetBytes, data }` — for append-only streams (`terminal` output deltas, `thought` chunks, `shell_stdout`/`shell_stderr`, or prefix-preserving `tool_output`).
-     - `part_replaced`: `{ op: "part_replaced", item: DetailPageItem }` — when upstream ACP `tool_call_update` replaces `content`/`rawOutput`/`diff` and the full item fits in `<= 256 KiB`.
-     - `part_invalidated`: `{ op: "part_invalidated", partIndex, kind, byteSize }` — lightweight (~120 B) notice when a full-replacement update exceeds `256 KiB`; the opened client pulls fresh pages via `session.entry.detail.get`.
-     - `asset_added`: `{ op: "asset_added", asset: ImageAssetRef }` — when a running tool emits a new image (zero base64).
-     - `entry_settled`: `{ op: "entry_settled", finalStatus, detailRevision }` — emitted once upon entry completion/finalization; Hub and Node immediately tear down the detail subscription.
-4. **Collapse / Reconnect Rule:**
-   - Collapsing the card sends `session.entry.detail.unsubscribe` immediately.
-   - On WS disconnect/reconnect, client clears all active detail subscriptions and **never auto-resubscribes** (Rule 4).
+### 4.8 Cloud Worker Archival (`polyglot-server/ext/chat`)
 
-### 4.7 Pending Approval Exception (Rule 6)
+`polyglot-server/ext/chat` persists cloud worker sessions into `cloud_entries` SQLite (`ext/chat/persistence.go:19-64`, schema 1:1 isomorphic with Desktop `transcript_entries.payload_json`) before tearing down a bound cloud worker (`acpd-daemon`).
 
-- `approval.requested` (`ApprovalRequestedEvent`) and `session.snapshot.pendingApprovals` carry **full** `PendingPermissionPayload` (`toolCall` with full command/arguments/diff), `PendingQuestionPayload` (full `questions[]` & options), and `PendingCrossSessionDispatch` (full target & prompt).
-- **Schema hygiene fix bundled into Phase 2:** Align `acpd-core/src/runtime/approval.rs:340-416` (`ElicitationRequest` JSON emitted into `ApprovalRequestedEvent.question`) with the canonical `PendingQuestionPayload` schema in `hub-protocol-v1.schema.json` and add a golden fixture for `approval_requested_question`.
-- See §6.5 regarding the collision when a single pending approval payload itself exceeds 256 KiB.
+Under catalog/detail separation, worker teardown archival MUST preserve full entry details using the exact same pagination protocol (zero DB schema change):
 
-### 4.8 Error Codes
+1. **Archive Drain Procedure (before `worker.Stop`):**
+   - Pull all unarchived catalog entries via `FetchSessionSnapshot` + reverse `session.entries.page` (using connection-wide single-flight).
+   - For every catalog entry with non-empty `details` (including nested `landedTrace` items), paginate `session.entry.detail.get` until `hasMore == false` and reassemble complete `TranscriptEntry` JSON (`rawInput`, `rawOutput`, `content`, `thought.text`, `local_shell.stdout/stderr`) into `cloud_entries.payload_json`.
+   - For `image` `ImageAssetRef` items within archival byte caps, stream raw bytes via `node.file.stream.pull` (`entry_asset`) to reconstruct `ContentBlock::Image` (or retain the `ImageAssetRef` metadata if asset exceeds archival cap).
+2. **Hard Budgets & Partial-Failure Handling (Zero Worker-Teardown Hangs):**
+   - `MAX_ARCHIVE_DETAIL_PAGES_PER_ENTRY = 32` (~8 MiB per entry)
+   - `MAX_ARCHIVE_TOTAL_PAGES = 256` (~64 MiB total detail drain per teardown)
+   - `ARCHIVE_DRAIN_DEADLINE = 30s`
+   - **When a cap or deadline is reached (or worker disconnects mid-drain):**
+     1. Commit all catalog entries and all detail pages successfully retrieved so far (never discard the session).
+     2. Annotate each incomplete entry inside its persisted `payload_json` with explicit archival metadata (`archiveIncomplete: true`, `archiveIncompleteReason: "page_limit_exceeded" | "deadline_exceeded" | "worker_disconnected"`, preserving the catalog's `details` summary & original `byteSize`).
+     3. Emit a structured `slog.Warn` event with counts and reason for operator visibility.
+     4. Proceed with stopping the worker so cloud compute resources never leak.
+3. **Rollout Gate:** `ext/chat` archival drain MUST land in `polyglot-server` **before** enabling Hub strict catalog validation and **before** bumping `acpd-daemon.lock.json`.
+
+### 4.9 Error Codes
 
 | `ErrorPayload.code` | `retryable` | When Emitted | Required Client Behavior |
 |---|---|---|---|
-| `invalid_payload` | `false` | Missing required catalog/detail field, unknown field, or forbidden legacy heavy field (`rawInput`/`rawOutput`/`content`/`consolidatedDiffs`) | Fail fast; surface version mismatch banner ("Client/Node upgrade required"); do not retry |
-| `entry_not_found` | `false` | `(sessionId, entryId[, traceEntryId])` does not exist on Node | Show "Entry unavailable" in detail panel; stop |
-| `detail_not_available` | `false` | Entry or requested `kinds` has no detail payload | Render empty detail state; stop |
+| `invalid_payload` | `false` | Missing required catalog/detail field, unknown field, or forbidden legacy heavy field (`rawInput`/`rawOutput`/`content`/`consolidatedDiffs`) | Fail fast; surface upgrade notice; do not retry |
+| `entry_not_found` | `false` | Requested `target` (`entryId[, traceEntryId]` or `approvalId`) does not exist on Node | Show "Unavailable" in detail panel; stop |
+| `detail_not_available` | `false` | Target or requested `kinds` has no detail payload | Render empty detail state; stop |
 | `invalid_cursor` | `false` | Malformed, out-of-range, or non-UTF-8-boundary cursor | Stop pagination; offer manual reload |
-| `detail_revision_changed` | `false` | Running entry mutated between paginated `detail.get` pages | At most 1 restart from `cursor: null` per user open; on 2nd consecutive hit, stop and show manual "Refresh" |
 | `asset_not_found` | `false` | Requested `entry_asset` `(sessionId, entryId, assetId)` missing | Render broken-image placeholder; stop |
 | `asset_too_large` | `false` | Asset exceeds HTTP byte channel max (`64 MiB`) | Render size-exceeded notice; stop |
-| `detail_subscription_limit` | `false` | Client exceeded concurrent open `detailSubs` cap (`16`) | Reject new open or close oldest; do not retry loop |
 | `payload_too_large` | `false` | Defensive Edge guard if an outbound frame ever exceeded `256 KiB` | Stop; log bug; never auto-retry same request |
 | `session_not_found` | `false` | Target `sessionId` unknown on Node | Stop |
 | `node_offline` | `true` | Target Node disconnected during RPC | Show offline state; retry only on manual user action |
 | `forbidden` | `false` | Cross-tenant or unauthorized node/session access | Stop |
-| `unsupported_type` | `false` | Hub/Node does not recognize message type (e.g. un-upgraded peer) | Surface upgrade notice; do not retry |
+| `unsupported_type` | `false` | Hub/Node does not recognize message type | Surface upgrade notice; do not retry |
 
-### 4.9 Single-Writer Ownership Matrix (`AGENTS.md §1`)
+*(Note: non-prefix part replacements are handled inline in 1 RTT via `partGeneration` + `replaced: true` / `resetToStart: true` rather than returning an error code, and pull-driven refresh requires no server-side detail subscription state or limit code.)*
+
+### 4.10 Single-Writer Ownership Matrix (`AGENTS.md §1`)
 
 | Field / Surface | Authoritative Writer | Read-Only Peers |
 |---|---|---|
-| `CatalogEntry.seq`, `textSlice`, `details`, `detailRevision`, `changedFiles`, `portal` | Owning Node Relay Projector (`RelayHostHandler` / `PdaRelayHostBridge` / `acpd-daemon`) | Hub, Remote Clients |
+| `CatalogEntry.{seq, textSlice, details, detailTag, changedFiles, portal, toolName}` | Owning Node Relay Projector (`RelayHostHandler` / `PdaRelayHostBridge` / `acpd-daemon`) | Hub, Remote Clients |
 | `SessionEntriesPageResult.{hasMoreBefore, nextBeforeCursor, totalEntryCount}` | Owning Node Relay Projector | Hub, Remote Clients |
-| `SessionEntryDetailResult.{detailRevision, items, hasMore, nextCursor}` | Owning Node Relay Projector | Hub, Remote Clients |
-| `detailSubs` / `peerDetailSubs` ref-count & cleanup | Hub (`polyglot-server`) | Nodes (act on Hub `0->1`/`1->0`), Clients (explicit open/close) |
-| `ApprovalRequestedEvent` full payload & single-winner arbitration | Owning Node (origin) + Hub (`polyglot-server`, single-winner resolution) | Remote Clients |
-| Local SQLite / `LocalSessionStore` full entries | Embedding Host (`Desktop` / `Mobile`) consuming in-process `acpd-ffi` | Remote Clients (never mutate) |
+| `SessionEntryDetailResult.{detailTag, resetToStart, items, hasMore, nextCursor}` & `partGeneration` | Owning Node Relay Projector | Hub, Remote Clients |
+| `ApprovalRequestedEvent` (`inlineDetail`, `hasMoreDetail`, `nextDetailCursor`) & single-winner arbitration | Owning Node (origin) + Hub (`polyglot-server`, single-winner resolution) | Remote Clients |
+| Local SQLite / `LocalSessionStore` / `cloud_entries` full entries | Embedding Host (`Desktop` / `Mobile`) or `ext/chat` archival drain | Remote Clients (never mutate) |
 
-### 4.10 Schemas & Golden Fixtures to Update (Phase 2)
+### 4.11 Schemas & Golden Fixtures to Update (Phase 2)
 
 1. **`polyglot-acpd` (SoT):**
-   - `spec/hub-protocol-v1.schema.json` (fold in `spec/drafts/catalog-detail-protocol.schema.json`; remove `consolidatedDiffs` from `SessionSnapshot`, `bytesBase64` from wire `QueuedPromptItem`, heavy fields from `TranscriptEntry` / `tool_call_patch`; add `session.entries.page[.result]`, `session.entry.detail.{get,result,subscribe,unsubscribe,delta}`, `thought_patch`, `local_shell_patch`, `node.file.stream.pull` `entry_asset` source).
-   - `spec/fixtures/hub_protocol_v1_golden.json` (migrate all `session_snapshot*`, `session_delta*`, `landed_trace*` fixtures to catalog form; add golden cases for: `session_entries_page_{req,res}` including multi-page oversized text slice, `session_entry_detail_{get,res}` covering text pagination + diff + `image` `ImageAssetRef`, `session_entry_detail_{subscribe,delta,unsubscribe}`, `node_file_stream_pull_entry_asset`, `approval_requested_question`, and negative rejection cases).
+   - `spec/hub-protocol-v1.schema.json` (fold in `spec/drafts/catalog-detail-protocol.schema.json`; remove `consolidatedDiffs` from `SessionSnapshot`, `bytesBase64` from wire `QueuedPromptItem`, heavy fields from `TranscriptEntry` / `tool_call_patch`; add `session.entries.page[.result]`, `session.entry.detail.{get,result}`, `thought_patch`, `local_shell_patch`, `node.file.stream.pull` `entry_asset` source, `approval.requested` inline first page + pagination fields).
+   - `spec/fixtures/hub_protocol_v1_golden.json` (migrate all `session_snapshot*`, `session_delta*`, `landed_trace*` fixtures to catalog form; add golden cases for `session_entries_page_{req,res}` incl. multi-page oversized text slice, `session_entry_detail_{get,res}` covering prefix append, `partGeneration` replacement, diff slice, exact-match `rawOutput` asset ref, `image` `ImageAssetRef`, and approval detail target, `node_file_stream_pull_entry_asset`, `approval_requested_{permission_paginated,question}`, and negative strict-rejection cases).
    - `crates/acpd-core/tests/hub_contract.rs` & `crates/acpd-core/src/state/tests.rs`.
    - *(Unchanged: `spec/acp-extensions.schema.json`, `spec/knowledge-v1.schema.json`.)*
 2. **`polyglot-server`:**
-   - `internal/protocol/testdata/hub-protocol-v1.schema.json` (byte-for-byte sync from `polyglot-acpd`).
-   - `internal/protocol/testdata/hub_protocol_v1_golden.json` (byte-for-byte sync from `polyglot-acpd`).
-   - `internal/protocol/schema_contract_test.go`, `internal/protocol/protocol_test.go`, `internal/hub/oversize_circuit_breaker_test.go`.
-   - `ext/docs/openapi-v1.yaml` + `ext/docs/docs_test.go` (entry-asset query parameters / endpoint).
+   - `internal/protocol/testdata/hub-protocol-v1.schema.json` & `hub_protocol_v1_golden.json` (byte-for-byte sync from `polyglot-acpd`).
+   - `internal/protocol/schema_contract_test.go`, `protocol_test.go`, `internal/hub/oversize_circuit_breaker_test.go`, `ext/docs/openapi-v1.yaml`, `ext/docs/docs_test.go`.
 3. **`polyglot-client`:**
    - `app/test/fixtures/hub_protocol_v1_golden.json` (byte-for-byte sync from `polyglot-acpd`).
    - `app/test/services/hub_protocol_contract_test.dart`, `app/test/helpers/fake_acpd_engine_bridge.dart`.
-   - `packages/polyglot_core/test/sot_contracts_test.dart`, `shared_mobile_contracts_test.dart`, `hub_outbound_frame_guard_test.dart`, plus new 256 KiB pagination budget golden suite.
+   - `packages/polyglot_core/test/sot_contracts_test.dart`, `shared_mobile_contracts_test.dart`, `hub_outbound_frame_guard_test.dart`, plus new 256 KiB pagination & connection-wide single-flight golden suites.
    - `app/test/services/relay_snapshot_wire_budget_test.dart`, `relay_host_pagination_test.dart`, `relay_file_stream_uploader_test.dart`.
 4. **`polyglot-mobile`:**
    - `test/fixtures/hub_protocol_v1_golden.json` (byte-for-byte sync from `polyglot-acpd`).
@@ -356,128 +389,70 @@ Decouple **historical catch-up** (`session.entry.detail.get`) from **live tail s
 
 ---
 
-## 5. Merge & Production Rollout Order
+## 5. Merge & Production Rollout Order (Approved Option B)
 
 ### Dependency & Deployment Constraints
 
-- **Package/Binary dependencies:**
-  1. `polyglot-acpd` is the protocol SoT (`spec/`), builds `acpd-ffi` (consumed by Desktop & Mobile), and builds `acpd-daemon` (pinned in `polyglot-server/acpd-daemon.lock.json` for `c2s`).
-  2. `polyglot-client` owns `packages/polyglot_core` & `packages/polyglot_ui_kit`, pinned by exact git commit SHA in `polyglot-mobile/pubspec.yaml` (`scripts/check_pinned_client_refs.py`).
-  3. `polyglot-web` is a standalone static SPA (NOT embedded in `polyglot-server`).
-- **Auto-deploy hazard:** Pushing/merging to `polyglot-server` `main` triggers `.github/workflows/container.yml` -> GHCR `relay` image -> AWS Lambda webhook -> `polyglot-infra-selfhosted` deploy to production Lightsail in **~4 minutes**.
-- **Strict zero-compat hazard:** Because missing required fields are rejected immediately with `invalid_payload` (and `polyglot-server` returns `unsupported_type` for unknown message types), **any mismatch between deployed `polyglot-server`, live Desktop host, live Mobile app, and live Web SPA breaks remote sessions**.
+- `polyglot-server` automatically deploys shortly after merge to `main`, so Hub strict rejection MUST be sequenced **after** clients and hosts are upgraded and ready.
+- `polyglot-acpd` is the protocol SoT (`spec/`), builds `acpd-ffi` (Desktop & Mobile), and builds `acpd-daemon` (pinned in `polyglot-server/acpd-daemon.lock.json`).
+- `polyglot-mobile/pubspec.yaml` pins `polyglot-client` (`polyglot_core`, `polyglot_ui_kit`) by exact git commit SHA.
+- `polyglot-web` is a standalone static SPA (not embedded in `polyglot-server`).
+- `HubEnvelope.version` stays `1`, so additive server routes coexist cleanly during rollout while clients and hosts carry **zero** legacy wire compatibility code.
 
-### Option A: Strict Single-PR Hard Cutover (Literal Zero-Compat, Planned 5–10 Min Maintenance Window)
+### Step-by-Step Rollout Sequence
 
-Use this order if `polyglot-server` enforces strict catalog validation in a single PR:
-
-| Step | Repo / Action | Live Impact | Gate Before Next Step |
+| Wave | Repo / PR | Live Impact | Gate Before Next Wave |
 |---:|---|---|---|
-| **1** | **Merge `polyglot-acpd` PR** (SoT schema + golden fixtures + Rust catalog/detail projector + `acpd-daemon` asset stream + `acpd-ffi`/`acpd-daemon` build) | None (no auto-deploy) | CI green; release/publish `acpd-ffi` & `acpd-daemon` artifacts |
-| **2** | **Merge `polyglot-client` PR** (`polyglot_core` 256 KiB pager & wire types + Desktop `RelayHostHandler` + Desktop UI + `polyglot_ui_kit`) | None until Desktop binary is restarted | CI green; record `polyglot-client` `main` SHA; **pre-build new Desktop binary locally (do NOT launch against prod yet)** |
-| **3** | **Merge `polyglot-mobile` PR & `polyglot-web` PR in parallel** (Mobile pins Step 2 `client` SHA; implements `PdaRelayHostBridge` 256 KiB pager + detail UI; Web implements detail UI + HTTP Blob images) | None until APK installed / static `dist/` published | CI green; **pre-build signed Mobile APK & Web `dist/` locally (do NOT cut over yet)** |
-| **4** | **Begin Maintenance Window -> Merge `polyglot-server` PR** (adds `session.entry.detail.*` routes, `detailSubs`, `entry_asset` HTTP pipe, strict catalog validation, `acpd-daemon.lock.json` bump) | **T+4 min:** Prod Lightsail deploys; old Desktop/Mobile/Web connections fail with `invalid_payload` | Confirm `GET /v1/health` reports the new server SHA (~4 min after merge) |
-| **5** | **Immediate Coordinated Device Cutover:** restart Desktop with Step 2 binary, install/launch Step 3 Mobile APK, deploy Step 3 Web `dist/` | **Service restored across all devices** | Smoke-test snapshot `<= 256 KiB`, unopened detail count `= 0`, tool image HTTP stream, approval flow |
-
-> **Critical invariant for Option A:** **NEVER merge `polyglot-server` (Step 4) until Steps 1–3 are merged AND new Desktop/Mobile/Web binaries are already built and ready to swap locally.** Merging `polyglot-server` early locks out all running devices 4 minutes later until builds finish.
-
-### Option B: Two-Step Server Merge (Zero Unplanned Outage, Still Zero Legacy Compat in Clients/Hosts)
-
-If you want to avoid even a 5–10 minute synchronized device swap while keeping **zero legacy compatibility code in `acpd`, `client`, `mobile`, and `web`**:
-
-1. **Merge `polyglot-server` PR 1 (Route-Enablement Only):** Adds `session.entry.detail.*` routes, `detailSubs`, `session.entries.page.result`, `session.diffs.read`, and `entry_asset` on `GET /v1/nodes/{nodeId}/files/raw`, while keeping `session.snapshot`/`session.delta` pass-through (exactly as `origin/main` already does). Auto-deploys in ~4 min with **zero outage** for running devices.
-2. **Merge & roll out `polyglot-acpd` -> `polyglot-client` (Desktop) -> `polyglot-mobile` + `polyglot-web`:** Build and install each upgraded client/host (each already strictly rejects legacy payloads). Once Desktop, Mobile, and Web are swapped onto the new binaries, all traffic is 100% Catalog/Detail immediately.
-3. **Merge `polyglot-server` PR 2 (Strict Hub Gate & `acpd-daemon` Lock Bump):** Turns on strict catalog/detail field validation on Hub + updates `acpd-daemon.lock.json` + syncs golden fixtures. Auto-deploys in ~4 min with **zero outage** because all live peers are already upgraded.
-
-*(Decision between Option A and Option B is escalated in §8.)*
+| **1** | **`polyglot-server` PR S1 (Additive Routes + `ext/chat` Archival)** — adds `session.entry.detail.get` / `result` routing, `session.entries.page.result`, `session.diffs.read`, `GET /v1/nodes/{nodeId}/files/raw` `entry_asset` support, and `ext/chat` bounded catalog+detail worker teardown archival. Keeps `session.snapshot`/`session.delta` pass-through temporarily. | Auto-deploys on merge; **zero downtime** for existing clients/hosts | `/v1/health` shows new server version; route & archival tests green |
+| **2** | **`polyglot-acpd` PRs A1–A2** — folds schema draft into `spec/hub-protocol-v1.schema.json`, updates golden fixtures, implements Rust 256 KiB pager, `detailTag`/`partGeneration`, `250 ms` running-entry throttle, `session.entry.detail.get`, `node.file.stream.pull` (`entry_asset`), approval first-page pagination, and `ElicitationRequest` alignment. | None (library/daemon release only) | `cargo test --workspace` green; publish `acpd-ffi` & `acpd-daemon` artifacts |
+| **3** | **`polyglot-client` PRs C1–C2** — `polyglot_core` shared 256 KiB pager + connection-wide single-flight scheduler + catalog/detail types; Desktop `RelayHostHandler` + `RelayFileStreamUploader` (`entry_asset`, `64 MiB` streaming) + Desktop UI + `polyglot_ui_kit` `portal` support. | None until Desktop binary rebuilt & restarted | CI green; record `polyglot-client` `main` SHA; rebuild & restart Desktop |
+| **4** | **`polyglot-mobile` PRs M1–M2 & `polyglot-web` PR W1 (parallel)** — Mobile pins Wave 3 `client` SHA, updates `PdaRelayHostBridge` (shared `polyglot_core` 256 KiB pager + `entry_asset` streaming up to `64 MiB`) + remote detail pull UI (remote thoughts collapsed, local thoughts auto-expand); Web adopts catalog/detail pull UI, connection-wide single-flight, and HTTP `Blob` image fetch. | Upgraded devices run 100% on Catalog/Detail protocol immediately | CI green; install new Mobile build & publish new Web `dist/` |
+| **5** | **`polyglot-server` PR S2 (Strict Hub Gate + `acpd-daemon` Lock Bump)** — syncs SoT schema & golden fixtures, enables strict Hub validation rejecting missing required catalog fields or forbidden legacy fields (`invalid_payload`), bumps `acpd-daemon.lock.json` to Wave 2 `acpd-daemon`. | Auto-deploys on merge; **zero downtime** because all live Desktop/Mobile/Web devices and `ext/chat` archival are already upgraded | All 5 repos on strict Catalog/Detail; run full Acceptance Criteria verification (§7) |
 
 ---
 
-## 6. Design Critique: Weak Spots & Structural Tensions
+## 6. Residual Engineering Considerations & Trade-Offs
 
-The following gaps and contradictions were verified directly against `origin/main` across the five repositories and MUST be resolved or explicitly accepted before Phase 2 implementation begins:
+With the major design questions resolved (Option B rollout, producer-projected `portal`/`toolName`, pull-driven running-card refresh, opaque `detailTag`/`partGeneration`, connection-wide single-flight, `ext/chat` bounded archival, approval page 1 inline + always-actionable buttons, exact-match `rawOutput` image dedup, `protocolVersion: 1`, Mobile `64 MiB` streaming & local-vs-remote thought behavior), four residual engineering constraints remain to track cleanly during Phase 2:
 
-### 6.1 Lockstep Rollout vs. 4-Minute Server Auto-Deploy (`polyglot-server`)
-Strict zero-compat on `polyglot-server` collides physically with asynchronous device upgrades (Desktop rebuild + Mobile APK sideload/install + Web deploy). Under Option A, any build failure or delay in installing Mobile/Desktop turns a 4-minute server deploy into a prolonged self-lockout. Option B eliminates this operational risk without introducing any legacy compatibility code into clients or hosts.
-
-### 6.2 Contradiction: "Zero Tool-Name/Field-Name Whitelists" vs. Session Portals & Mobile Room Mode
-The approved design forbids tool-name or field-name whitelists/blacklists, yet:
-- **Session Portals** (`PolyglotToolPresenter` in `polyglot_ui_kit`, Web `describeBranchMcpTool`) MUST render clickable target session/branch portals **while the tool row is collapsed** (Rule 4 forbids auto-fetching details to discover portal targets!).
-- **Mobile Room Mode** (`RoomActionWhitelist`) MUST hide `polyglot_kb_*` / `update_plan` / `polyglot_set_*` housekeeping tools and render action pills for `pu_*` Phone-Use tools without opening them.
-- Upstream ACP providers (`agy`, `claude`, `codex`) emit Polyglot MCP calls as generic `tool_call` entries whose target IDs live only inside `rawInput` / `rawOutput`.
-
-**Candid verdict:** You cannot simultaneously have (a) zero producer-side inspection of first-party Polyglot MCP tool payloads, (b) zero detail fetches on unopened rows, and (c) working collapsed session portals & Room Mode pills.
-**Cleanest resolution:** Keep the **wire** 100% strongly typed (`toolName` + `portal: SessionPortalMeta | null`) with zero generic heuristic whitelists, and project `portal` **strictly on the producer side from Polyglot's own first-party `acpd-core::mcp` schema contract (ADR 0005)** (ideally attached via structured `_meta` by our MCP servers for new calls, plus narrow first-party projection for legacy persisted entries).
-
-### 6.3 Existing HTTP Byte Channel Only Serves Disk `path` — Not In-Memory/SQLite Tool Base64 Images
-`GET /v1/nodes/{nodeId}/files/raw` + `node.file.stream.pull` currently serves **only filesystem paths inside `allowedRoots`**. However:
-- `acpd-core` keeps tool-generated `ContentBlock::Image` base64 **strictly in memory** (never writes to disk); Desktop/Mobile persist it inside `transcript_entries.payload_json` / `<sessionId>.json`.
-- Because DB schema and old data are NOT migrated, existing sessions containing 3× 5 MB images have **no file path on disk**.
-- Furthermore: (1) `acpd-daemon` does **not** implement `node.file.stream.pull` at all; (2) `polyglot-web` does **not** call `GET /v1/nodes/{nodeId}/files/raw` (still uses WS `node.file.read` base64); (3) Mobile-as-host caps file streams at **`8 MiB`** (`hardMaxRemoteFileReadBytes = 8 MiB`) vs Desktop `50 MiB` and Server `64 MiB` — a single 10 MiB image on a Mobile host would fail!
-
-**Resolution proposed in §4.5:** Extend `node.file.stream.pull` with typed `source: { kind: "entry_asset", ... }`, implement it in Desktop, Mobile (raising/aligning cap with server), and `acpd-daemon`, and migrate Web to HTTP `fetch` + `Blob` URL.
-
-### 6.4 Unstructured Base64 Duplicated Inside `rawOutput`
-The incident notes that an image generator's base64 can appear in **both** `content[]` (typed `ContentBlock::Image`) and `rawOutput` (untyped JSON/string).
-- In the **Catalog**, both `content[]` and `rawOutput` are completely absent — so the catalog stays tiny and safe.
-- However, once the user **opens** that tool's **Detail**, `content[]` images become lightweight `ImageAssetRef` pointers (HTTP channel), whereas an untyped 5 MB base64 string sitting inside `rawOutput` is still serialized text — meaning `session.entry.detail.get` will paginate 5 MB of useless base64 JSON across ~25 pages of 256 KiB! It won't break the 256 KiB wire ceiling, but it wastes bandwidth and produces unreadable raw output unless either: (a) we accept paginated raw text for unstructured `rawOutput`, or (b) the detail extractor deduplicates exact base64 strings already extracted from `content[]` (replacing only exact byte-matched duplicates with an `assetId` reference — no heuristic sniffing, pure exact match against `content[]` images!).
-
-### 6.5 Collision Between Rule 6 (Full Approval Payload) and Rule 3 (256 KiB Hard Ceiling) + Snapshot Skeleton Bloat
-1. **Large Approval Payloads:** If an agent requests permission for a `write_file` call carrying a 400 KiB file body, Rule 6 ("等待用户决定的审批必须携带完整内容，不能让人对着标题批准") and Rule 3 ("每页不超过 256 KiB（含信封）") directly collide. Embedding `pendingApprovals` inside `session.snapshot` can also leave zero or negative byte budget for `entries[]`.
-   - **Proposed resolution (needs sign-off):** Deliver full approval payloads via dedicated `approval.requested` frames (which `polyglot-server` already replays on `session.subscribe` at `session_relay.go:84-93`) with a separate approval-frame ceiling (e.g., `1 MiB`, or paginated approval preview if > 256 KiB), and keep `session.snapshot` carrying either lightweight approval IDs or enforcing `entries: []` overflow fallback when metadata consumes the snapshot budget.
-2. **Non-Entry Snapshot Skeleton Bloat:** `SessionSnapshot` also includes `configOptions`, `availableCommands`, `sideBranches`, `branchHandles`, `queuedPrompts`, and `steerBuffer`. A session with dozens of side branches or large queued `quotedText` can push the snapshot skeleton itself near or over 256 KiB even with 0 entries.
-   - **Minimum fix:** Strip `bytesBase64` from `QueuedPromptItem.attachments` on wire, and add the `entries: []` + `hasMoreBefore: true` overflow fallback defined in §4.2 (plus optional pagination/capping of `queuedPrompts` quoted previews if needed).
-
-### 6.6 Embedded `acpd-ffi` Local Persistence Boundary
-`acpd-core` is stateless-disk; Desktop SQLite and Mobile `LocalSessionStore` rely on receiving full entries from `acpd-ffi` to persist transcripts. Stripping details inside `acpd-core::state` would silently corrupt local persistence on both Desktop and Mobile. Catalog projection MUST sit at the **Network Relay Wire boundary** (`RelayHostHandler`, `PdaRelayHostBridge`, `acpd-daemon` WS layer), never inside `acpd-core`'s local FFI persistence stream.
-
-### 6.7 Upstream ACP `tool_call_update` Is Full-Replacement, Not Append-Only
-Audit of `acpd-core/src/state/acp_updates.rs:459-477` confirms that only `_meta.terminal_output_delta` is incremental; `content[]`, `rawInput`, and `rawOutput` are **full replacements** on every `tool_call_update`. Therefore, running-tool detail streaming CANNOT assume append-only byte deltas — §4.6 explicitly defines `append`, `part_replaced` (`<= 256 KiB`), and `part_invalidated` (`> 256 KiB` -> client pulls fresh paginated slices) to avoid either silent corruption or 256 KiB violations.
-
-### 6.8 Single-Socket Burst Head-of-Line Risk at 1 Mbps Remains Possible
-At 1 Mbps (`125 KB/s`), one `256 KiB` frame transmits in ~2.1s — safely under the `10s` Pong/write timeout. However, if a Node bursts 5 consecutive `256 KiB` frames onto `priorityCh` (e.g., multiple subscribed sessions resyncing simultaneously, or a large unpaginated `node.inventory` containing full `modelConfigOptions` + `availableCommands` + 50 sessions), total queued bytes exceed `1.25 MiB` (> 10s at 1 Mbps) and can STILL trip the 10s Pong timeout.
-- **Recommendation:** Enforce single-flight per-session pagination on clients, keep `session.entries.page.result` / `session.entry.detail.result` paced (not bursting multiple pages concurrently on one WS), and track `node.inventory` size as a follow-up guard.
-
-### 6.9 Four Non-Tool Wire Leaks & `polyglot-server/ext/chat` Archival
-Besides `ToolCallEntry` and `ThoughtEntry`, the audit found four more leaks that MUST be included in Phase 2 or the 256 KiB guarantee breaks:
-1. `AssistantMessageEntry.landedTrace` (must store catalog-form entries only)
-2. `LocalShellEntry.stdout` / `stderr` (must move to on-demand detail)
-3. `SessionSnapshot.consolidatedDiffs` (must be removed from `session.snapshot`; route `session.diffs.read` in `polyglot-server` for Desktop remote `ReviewTab`)
-4. `QueuedPromptItem.attachments[].bytesBase64` (must not appear on wire)
-Additionally, `polyglot-server/ext/chat` (`FetchSessionSnapshot`) archives bound cloud workers to SQLite before stopping them; if `acpd-daemon` sends catalog-only snapshots, `ext/chat` needs an explicit archive fetch or detail drain before worker shutdown.
-
-### 6.10 Multi-Language Pagination Parity & Secondary UX Shifts
-- **`polyglot_core` (Dart) vs. `acpd-core` (Rust):** `polyglot_core` unifies Desktop and Mobile hosts, while `acpd-daemon` (Rust) requires a mirrored Rust implementation of the exact same 256 KiB budget & cursor algorithm validated by shared golden tests.
-- **UX behavior changes to confirm:**
-  1. Mobile Studio mode currently auto-expands streaming `ThoughtEntry` (`transcript_entry_card.dart:608-666`); under Rule 4, thoughts MUST start collapsed and fetch/stream only on user tap.
-  2. Desktop remote in-thread `Ctrl+F` (`transcript_search_bar.dart`) will search catalog fields + locally cached details (not unexpanded thoughts/shell output) unless backed by `session.search` RPC.
-  3. Web & Desktop `TurnGraph` thought nodes show duration/status rather than `thought.text.slice(0, 96)`.
-  4. **Fail-fast handshake:** Staying on `protocolVersion: 1` rejects old peers on first `session.snapshot`/`session.delta` (`invalid_payload`); bumping `protocolVersion: 2` rejects old peers immediately at `auth.authenticated` / `node.register` handshake with a clearer upgrade prompt.
+1. **In-Process FFI Persistence Boundary (§2.2):** Embedded `acpd-ffi` MUST continue emitting full internal events to local Desktop SQLite and Mobile `LocalSessionStore`; catalog projection sits strictly at the Network Relay Wire boundary (`RelayHostHandler`, `PdaRelayHostBridge`, `acpd-daemon` WS layer).
+2. **Mobile `entry_asset` Streaming vs. Legacy Single-File JSON:** For disk files (`source.kind == "path"`), `file.openRead()` -> chunked HTTP `PUT` achieves true `O(64 KiB)` constant-memory streaming up to `64 MiB`. For historical `entry_asset` images embedded as base64 inside Mobile's single-file `<sessionId>.json` (no DB/storage migration), chunked `64 KiB` base64 decoding avoids allocating a second decoded `Uint8List`, while parsing `<sessionId>.json` itself still loads the JSON file into memory.
+3. **Pull-Driven Running-Card Latency & Priority:** Pull-driven refresh eliminates all Hub detail-subscription state and leak classes; the trade-off is 1 RTT per live update (`250 ms` catalog throttle + `detail.get`). Placing running-card refresh at priority 3 (below active snapshot, approval detail, and explicit user pagination) in the connection-wide single-flight queue ensures a noisy running tool never starves user navigation.
+4. **Non-Entry `SessionSnapshot` Metadata & `node.inventory`:** Stripping `consolidatedDiffs`, `QueuedPromptItem.bytesBase64`, and moving pending approvals to individual `<= 256 KiB` `approval.requested` frames keeps `session.snapshot` compact (with the `< 16 KiB` remaining-budget fallback to `entries: []` + `hasMoreBefore: true`). Large unpaginated `node.inventory` frames (many sessions + full `modelConfigOptions`) remain a separate future follow-up if session counts grow very large.
 
 ---
 
-## 7. Acceptance Criteria (For Subsequent Implementation Phases)
+## 7. Acceptance Criteria (For Phase 2 Implementation Verification)
 
 All verification tests MUST assert observable external behavior and MUST NOT bind to internal implementation details:
 
 1. **Multi-Image Session First-Page Budget & Zero-Prefetch Invariant:**
    - Given a session containing **3× 5 MiB images** (embedded in tool call `content[]` and/or `rawOutput`), the initial `session.snapshot` (and any first catalog page) MUST be **`<= 256 KiB`** (complete UTF-8 encoded envelope bytes).
-   - When the user never expands any detail entry (including across scrolling, reconnects, and re-subscriptions), total `session.entry.detail.*` requests MUST be **`0`** and total HTTP file/asset requests for tool images MUST be **`0`**.
+   - When the user never expands any remote detail entry (including across scrolling, reconnects, and re-subscriptions), total `session.entry.detail.get` requests MUST be **`0`** and total HTTP file/asset requests for tool images MUST be **`0`**.
 2. **Lossless, Order-Preserving Exhaustive Pagination:**
-   - Paginating continuously from the newest catalog page to `hasMoreBefore == false` MUST deliver every entry with **zero omissions, zero duplicates, and exact monotonic order**, including sessions containing a **single prose entry (`user_prompt` or `assistant_message`) exceeding 256 KiB** (spanning multiple pages with UTF-8 multi-byte characters at slice boundaries).
-   - Paginating an entry's detail (`session.entry.detail.get`) to `hasMore == false` MUST reconstruct the exact original `tool_input`, `tool_output`, `diff`, `terminal`, `thought`, or `shell_stdout`/`shell_stderr` bytes without loss or duplication.
-3. **1 Mbps Throttled Link Liveness:**
+   - Paginating continuously from the newest catalog page to `hasMoreBefore == false` MUST deliver every entry with **zero omissions, zero duplicates, and exact monotonic order**, including sessions containing a **single prose entry (`user_prompt` or `assistant_message`) exceeding 256 KiB** (spanning multiple pages with multi-byte UTF-8 characters at slice boundaries).
+   - Paginating an entry's detail (`session.entry.detail.get`) to `hasMore == false` MUST reconstruct the exact original `tool_input`, `tool_output`, `diff`, `terminal`, `thought`, or `shell_stdout`/`shell_stderr` bytes without loss or duplication (including prefix continuation and `partGeneration` full-replacement reset on running entries).
+3. **1 Mbps Throttled Link Liveness (Single & Multi-Session Reconnect):**
    - Opening the 3× 5 MiB image session over a link rate-limited to **1 Mbps** MUST complete catalog load without disconnecting due to WebSocket Ping/Pong or write heartbeat timeout.
-4. **Full Pending Approval Visibility:**
-   - Pending `permission`, `question`, and `cross_session_dispatch` approvals MUST render complete decision content (command/arguments/diff, all questions/options, target/prompt) immediately without requiring a separate detail expansion.
+   - **Simultaneously reconnecting multiple sessions** (e.g., 3–5 active sessions on one client connection) over a **1 Mbps** throttled link MUST serialize page/snapshot traffic to at most 1 in-flight page across the whole connection and complete without heartbeat timeout disconnects.
+4. **Pending Approval Visibility & Immediate Actionability:**
+   - Normal approvals (`<= 256 KiB`) render complete decision content immediately with zero extra detail requests.
+   - Oversized approvals (`> 256 KiB`) render full decision metadata (`options`, `title`, `toolName`, `commandPreview`) plus page 1 inline (`<= 256 KiB`), clearly indicate `"Content partially shown"`, keep **Approve / Reject / swipe-left Allow All** immediately actionable without waiting for remaining pages, and load page 2+ on demand via `session.entry.detail.get` when the user inspects further.
 
 ---
 
-## 8. Open Decisions Requiring Sign-Off Before Phase 2
+## 8. Phase 2 Implementation Breakdown
 
-1. **Rollout Strategy (§5 & §6.1):** Choose **Option A** (single-PR hard cutover with ~5–10 min planned downtime after pre-building Desktop/Mobile/Web) vs. **Option B** (two-step `polyglot-server` merge: PR 1 adds new routes with zero outage -> upgrade all hosts/clients -> PR 2 enables strict Hub validation; still zero legacy compat code in clients/hosts).
-2. **Session Portal & Room Mode Metadata (§6.2):** Approve projecting strongly-typed `portal: SessionPortalMeta | null` and `toolName: string | null` on `ToolCallCatalogEntry` on the **producer** side from Polyglot's first-party `acpd-core::mcp` contract (ADR 0005), OR accept that unopened session portals / Room Mode pills would stop working until tapped?
-3. **Pending Approval > 256 KiB Collision (§6.5):** When a single `PendingPermissionPayload` itself exceeds 256 KiB (e.g., giant `write_file`), should `approval.requested` carry a higher dedicated cap (e.g., `1 MiB` separate from the 256 KiB catalog page budget, with `session.snapshot` carrying approval IDs / replayed via `approval.requested`), OR should oversized approval diffs also paginate on demand while keeping full command/metadata inline?
-4. **Duplicated Base64 Inside Untyped `rawOutput` (§6.4):** When the user opens a tool's detail, should exact base64 strings matching an already-extracted `content[]` `ContentBlock::Image` be replaced with a pointer to that `assetId`, OR left as paginated raw JSON text across ~25 detail pages?
-5. **Protocol Version Bump (§6.10):** Keep `version: 1` (strict field validation rejects old peers on first `session.snapshot` / `session.delta`), OR bump `protocolVersion: 2` on `node.register` / `auth.authenticated` so mismatched peers fail fast at connection handshake?
-6. **Mobile Host HTTP File Stream Ceiling (§6.3) & Mobile Studio Thought Auto-Expand (§6.10):** Confirm raising Mobile host `hardMaxRemoteFileReadBytes` from `8 MiB` toward Desktop/Server (`50–64 MiB`), and confirm changing Mobile Studio streaming thoughts to stay collapsed by default (0 detail requests until tapped).
+Each PR below is scoped to be independently reviewable, testable, and mergeable in wave order without breaking production:
+
+| PR ID | Repo | Scope & Key Changes | Depends On | Verified Acceptance Criteria / Tests |
+|---|---|---|---|---|
+| **PR S1** | `polyglot-server` | **Additive Hub Routes + `ext/chat` Archival:** Add `session.entry.detail.get` / `session.entry.detail.result` correlated routing, `session.entries.page.result`, `session.diffs.read`, extend `GET /v1/nodes/{nodeId}/files/raw` & `node.file.stream.pull` with `entry_asset` source; implement bounded catalog+detail archival drain in `ext/chat` before worker stop (`32` pages/entry, `256` total, `30s` deadline, partial-archive marker + warning). Keep snapshot/delta pass-through temporarily. | Phase 1 ADR sign-off | Hub route unit/race tests; `entry_asset` HTTP pipe tests (incl. 304 ETag & tenant isolation); `ext/chat` archival complete + cap-exhaustion tests; OpenAPI alignment test |
+| **PR A1** | `polyglot-acpd` | **SoT Schema, Golden Fixtures & Rust Protocol Types:** Fold `spec/drafts/catalog-detail-protocol.schema.json` into `spec/hub-protocol-v1.schema.json`; migrate & expand `spec/fixtures/hub_protocol_v1_golden.json` (catalog snapshots/deltas, multi-page oversized text, detail pull/prefix/replacement/asset-ref, paginated approval, `approval_requested_question`, negative strict-rejection cases); align `ElicitationRequest` -> `PendingQuestionPayload` schema. | Phase 1 ADR sign-off | `hub_contract.rs` full schema + bidirectional serde round-trip + negative rejection tests |
+| **PR A2** | `polyglot-acpd` | **Rust 256 KiB Pager & `acpd-daemon` Catalog/Detail Runtime:** Implement Rust 256 KiB envelope-inclusive catalog/detail pager, opaque `detailTag`/`partGeneration`, exact-match `rawOutput` image dedup, `250 ms` running-entry catalog throttle (0 ms transition flush), `session.entry.detail.get`, `node.file.stream.pull` (`entry_asset` + `path`, streaming up to `64 MiB`), outbound single-lane page serializer, and approval page-1 splitting — strictly on `acpd-daemon` WS boundary (preserving full in-process FFI events). | **PR A1** | AC1 (3×5 MB <= 256 KiB), AC2 (lossless multi-page text & detail + `partGeneration` reset), AC4 (oversized approval page 1 + `approvalId` detail pull) |
+| **PR C1** | `polyglot-client` | **`polyglot_core` Shared 256 KiB Pager & Connection-Wide Single-Flight:** Add canonical Dart 256 KiB envelope-inclusive catalog/detail pager, `TextByteSlice`/`DiffTextSlice` reassembler, opaque `detailTag`/`partGeneration` helpers, exact-match `rawOutput` image dedup, catalog/detail wire types, strict field validation, and connection-wide single-flight page scheduler in `HubClientTransport`; sync `hub_protocol_v1_golden.json`. | **PR A1** | AC1/AC2/AC3 unit & golden parity tests across `polyglot_core` (incl. multi-session connection-wide single-flight queue & priority ordering) |
+| **PR C2** | `polyglot-client` | **Desktop Host, `polyglot_ui_kit` Portals & Desktop Client UI:** Wire `RelayHostHandler` onto `polyglot_core` 256 KiB pager (`250 ms` running throttle, single-lane page writer, `portal`/`toolName` projection, `session.entry.detail.get`, approval page 1); extend `RelayFileStreamUploader` for `entry_asset` streaming (`64 MiB`); update `PolyglotToolPresenter` to consume `portal`/`toolName`; update Desktop remote client UI (`ToolCallRow`, `ThoughtRow`, `LocalShellCard`, `ApprovalBar` partial banner, `ReviewTab` via `session.diffs.read`, remote `Ctrl+F` scoped to catalog+cache). | **PR S1, PR A2, PR C1** | AC1 (0 detail/file requests unopened), AC2 (full pagination UI reassembly), AC3 (1 Mbps single + multi-session reconnect), AC4 (oversized approval immediately actionable + partial badge) |
+| **PR M1** | `polyglot-mobile` | **Mobile Host (`PdaRelayHostBridge`) & Local Store Fix:** Pin Wave 3 `polyglot-client` SHA; replace count-only `_applySnapshotWireBudget` with shared `polyglot_core` 256 KiB pager, `250 ms` throttle, `portal`/`toolName` projection, `session.entry.detail.get`, and streaming `64 MiB` `node.file.stream.pull` (`path` via `file.openRead()`, `entry_asset` via chunked base64 decode); fix local `polyglot_read_session` to read authoritative `LocalSessionRecord`. | **PR S1, PR A2, PR C1, PR C2** | Mobile-as-host AC1/AC2 tests; streaming `64 MiB` path & chunked `entry_asset` tests; golden contract parity |
+| **PR M2** | `polyglot-mobile` | **Mobile Client On-Demand Detail UI & Local/Remote Thought Split:** Wire `PdaSessionMirrorStore` & UI cards (`TranscriptEntryCard`, `SkyFleetDrawerOverlay`, `ApprovalSheetCard` partial banner + swipe-left Allow All intact, `RoomActionWhitelist` via `toolName`+`portal`) to catalog/detail pull; keep remote Studio thoughts collapsed by default (0 detail requests until tapped) while preserving local-session auto-expand; wire tool `ImageAssetRef` into `PdaRemoteMediaCache` (HTTP only). | **PR M1** | AC1 (0 detail/HTTP requests unopened across scroll/reconnect), AC2 (multi-page text & running-card `detailTag` pull + collapse stop), AC3 (1 Mbps multi-session reconnect), AC4 (oversized approval + swipe-left Allow All) |
+| **PR W1** | `polyglot-web` | **Web Catalog/Detail Pull UI & HTTP Image Streaming:** Sync `hub_protocol_v1_golden.json`; update `HubSocket` (connection-wide single-flight, `session.entries.page.result`, `session.entry.detail.get`), `remoteSessionState` (strict catalog parsing, text-slice reassembly, running-card pull refresh, collapse/disconnect stop), `TranscriptTracePrimitives` / `branchHelpers` (consume `portal` & on-demand detail), `ApprovalCard` (page 1 inline + partial banner + load more), `TurnGraph` (duration label), and migrate remote images from WS `node.file.read` base64 to HTTP `GET /v1/nodes/{nodeId}/files/raw` -> `Blob` URL. | **PR S1, PR A1** | AC1/AC2/AC3/AC4 Vitest suites + `hubProtocolContract.test.ts` + HTTP Blob image fetch/revoke tests |
+| **PR S2** | `polyglot-server` | **Strict Hub Validation Gate & `acpd-daemon` Lock Bump:** Sync SoT `hub-protocol-v1.schema.json` & `hub_protocol_v1_golden.json`; enable strict Hub payload validation rejecting missing required catalog fields or forbidden legacy fields (`invalid_payload`); bump `acpd-daemon.lock.json` to Wave 2 `acpd-daemon` build. *(Merge ONLY after Desktop, Mobile, and Web are upgraded to C2/M2/W1.)* | **PR S1, PR A2, PR C2, PR M2, PR W1** (deployed) | Full `go test -race ./...`, SoT schema & golden parity, strict negative-payload rejection tests, end-to-end 1 Mbps throttled acceptance run across all devices |
