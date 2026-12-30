@@ -499,7 +499,10 @@ where
                     Ok(env) => {
                         // A subsequent valid inbound frame after we sent a business response
                         // proves the peer accepted our prior outbound frame without closing.
-                        if reader_progress.business_response_sent.load(Ordering::Acquire) {
+                        if reader_progress
+                            .business_response_sent
+                            .load(Ordering::Acquire)
+                        {
                             reader_progress
                                 .confirmed_business_progress
                                 .store(true, Ordering::Release);
@@ -515,7 +518,10 @@ where
                 Ok(Message::Ping(_)) => {
                     // Receiving a keepalive ping after sending a business response also confirms
                     // the peer's read loop stayed healthy after ingesting our outbound frame.
-                    if reader_progress.business_response_sent.load(Ordering::Acquire) {
+                    if reader_progress
+                        .business_response_sent
+                        .load(Ordering::Acquire)
+                    {
                         reader_progress
                             .confirmed_business_progress
                             .store(true, Ordering::Release);
@@ -528,7 +534,9 @@ where
                         let code: u16 = cf.code.into();
                         reader_progress.close_code.store(code, Ordering::Release);
                         if cf.code == CloseCode::Size || code == WS_CLOSE_MESSAGE_TOO_BIG {
-                            reader_progress.oversize_error.store(true, Ordering::Release);
+                            reader_progress
+                                .oversize_error
+                                .store(true, Ordering::Release);
                         }
                     }
                     break;
@@ -536,7 +544,9 @@ where
                 Ok(_) => {}
                 Err(err) => {
                     if matches!(err, WsError::Capacity(_)) {
-                        reader_progress.oversize_error.store(true, Ordering::Release);
+                        reader_progress
+                            .oversize_error
+                            .store(true, Ordering::Release);
                     }
                     debug!(error = %err, direction = direction_label, "WS read ended");
                     break;
@@ -595,8 +605,8 @@ where
 
     let raw_code = progress.close_code.load(Ordering::Acquire);
     let close_code = (raw_code != 0).then_some(raw_code);
-    let oversize_error =
-        progress.oversize_error.load(Ordering::Acquire) || close_code == Some(WS_CLOSE_MESSAGE_TOO_BIG);
+    let oversize_error = progress.oversize_error.load(Ordering::Acquire)
+        || close_code == Some(WS_CLOSE_MESSAGE_TOO_BIG);
     let confirmed_business_progress =
         !oversize_error && progress.confirmed_business_progress.load(Ordering::Acquire);
 
@@ -1691,9 +1701,14 @@ mod tests {
         env.node_id = Some("acpd-test".to_string());
 
         let res = send_envelope(&tx, &env).await;
-        assert!(res.is_ok(), "oversized envelope should be blocked cleanly without killing channel");
+        assert!(
+            res.is_ok(),
+            "oversized envelope should be blocked cleanly without killing channel"
+        );
 
-        let emitted = rx.try_recv().expect("should emit compact error envelope for correlated oversized frame");
+        let emitted = rx
+            .try_recv()
+            .expect("should emit compact error envelope for correlated oversized frame");
         assert!(
             emitted.len() < 4096,
             "emitted frame must be compact error, got {} bytes",
@@ -1706,7 +1721,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_worker_backoff_grows_on_proxy_masked_drop_after_unconfirmed_response_and_refills_on_confirmed_progress() {
+    async fn outbound_worker_backoff_grows_on_proxy_masked_drop_after_unconfirmed_response_and_refills_on_confirmed_progress(
+    ) {
         let yaml = include_str!("../../../spec/providers/antigravity.yaml");
         let manifest = load_provider_manifest_str(yaml, "antigravity.yaml").unwrap();
         let engine = AcpdEngine::new(EngineConfig {
