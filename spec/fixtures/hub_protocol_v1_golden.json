@@ -65,6 +65,7 @@
       "nodeId": "node-desktop-1",
       "payload": {
         "sessionId": "sess-golden-1",
+        "trigger": "manual",
         "fromSeq": 147,
         "includeThoughts": true
       }
