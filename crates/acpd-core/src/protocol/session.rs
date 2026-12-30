@@ -649,6 +649,16 @@ pub struct SessionConfigSetRequest {
     pub value: String,
 }
 
+/// Origin classification for `session.subscribe` (`manual` vs `auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscribeTrigger {
+    /// Explicit user-initiated subscribe or manual resync.
+    Manual,
+    /// Automatic reconnect, resume, node-online, or resync resubscribe.
+    Auto,
+}
+
 /// `session.subscribe` request payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -658,6 +668,9 @@ pub struct SessionSubscribeRequest {
     pub node_id: Option<String>,
     /// Client identifies the session ID to subscribe to; engine replays missed deltas or emits a full snapshot.
     pub session_id: String,
+    /// Classifies explicit user-initiated subscribe (`manual`) vs automatic resubscribe (`auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<SubscribeTrigger>,
     /// Client optionally supplies its last applied delta sequence number; engine replays missed deltas or emits a full snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_seq: Option<u64>,

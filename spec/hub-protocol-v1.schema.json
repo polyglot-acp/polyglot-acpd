@@ -2416,10 +2416,15 @@
     },
     "SessionSubscribeRequest": {
       "type": "object",
-      "required": ["sessionId"],
+      "required": ["sessionId", "trigger"],
       "additionalProperties": false,
       "properties": {
         "sessionId": { "type": "string", "minLength": 1 },
+        "trigger": {
+          "type": "string",
+          "enum": ["manual", "auto"],
+          "description": "Distinguishes explicit user-initiated subscribe/resync ('manual') from automatic reconnect, resume, node-online, or resync resubscribe ('auto')."
+        },
         "fromSeq": {
           "type": ["integer", "null"],
           "minimum": 0,
