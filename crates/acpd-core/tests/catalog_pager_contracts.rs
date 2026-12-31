@@ -97,6 +97,7 @@ fn make_snapshot(session_id: &str, entries: Vec<TranscriptEntry>) -> SessionSnap
         steer_phase: SteerPhase::Idle,
         steer_buffer: Vec::new(),
         background_tasks: Vec::new(),
+        subagents: Vec::new(),
         bypass_permissions: false,
     }
 }
@@ -133,6 +134,7 @@ fn make_assistant(id: &str, text: &str, is_streaming: bool) -> TranscriptEntry {
         turn_usage: None,
         turn_duration_ms: None,
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
         summary_of_branch_id: None,
@@ -163,6 +165,7 @@ fn make_tool_call(
         raw_output,
         agent_id: Some("agy".to_string()),
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     }
@@ -970,6 +973,7 @@ fn t3_detail_five_part_order_kinds_filter_thought_shell_landed_trace_and_unavail
         model_id: None,
         model_label: None,
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     };
@@ -1979,6 +1983,7 @@ fn t5_project_catalog_delta_all_ops_expansion_and_multi_frame_splitting() {
         model_id: None,
         model_label: None,
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     };

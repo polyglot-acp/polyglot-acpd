@@ -431,6 +431,7 @@ fn reducer_apply_update_only_advances_updated_at_for_conversational_content() {
             text: "Hello!".to_string(),
             message_id: Some("m1".to_string()),
             phase: None,
+            subagent_id: None,
         },
         "2026-12-27T10:05:00Z",
     );

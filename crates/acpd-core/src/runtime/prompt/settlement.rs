@@ -135,8 +135,13 @@ impl AcpdEngine {
                 sess.state.apply_turn_result(&res, &now, duration_ms)
             } else {
                 let bg_ids = sess.semantic.background_tool_call_ids().clone();
-                sess.state
-                    .apply_turn_result_with_background(&res, &now, duration_ms, &bg_ids)
+                sess.state.apply_turn_result_with_options(
+                    &res,
+                    &now,
+                    duration_ms,
+                    &bg_ids,
+                    yielded_to_background,
+                )
             };
             let settled_tel = sess.telemetry.on_turn_settle(
                 settle_now,
@@ -157,7 +162,9 @@ impl AcpdEngine {
             if full_disconnect_settle {
                 let _ = sess.semantic.on_agent_disconnected();
             } else {
-                let _ = sess.semantic.on_turn_settled(res.stop_reason);
+                let _ = sess
+                    .semantic
+                    .on_turn_settled_with_yield(res.stop_reason, yielded_to_background);
             }
             if sess.semantic.take_background_dirty() {
                 ops.push(sess.background_tasks_replace_op());
@@ -190,6 +197,7 @@ impl AcpdEngine {
                     .find(|e| {
                         !crate::reducer::entry_is_detached(e)
                             && crate::reducer::entry_branch_id(e).is_none()
+                            && crate::reducer::entry_subagent_id(e).is_none()
                             && !pending_queued_cc_ids.contains(crate::reducer::entry_id_of(e))
                     })
                     .map(|e| crate::reducer::entry_id_of(e).to_string());

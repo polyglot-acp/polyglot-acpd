@@ -13,7 +13,7 @@ use super::{
     default_true, is_false, is_zero_u64, ApprovalRequestedEvent, BackgroundTaskRecord,
     BranchHandleRecord, CompactionPolicy, HookSubscription, PromptAttachmentInput,
     ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SessionUsage, SideBranchRecord,
-    SteerPhase, TranscriptEntry,
+    SteerPhase, SubagentRecord, TranscriptEntry,
 };
 
 /// Prompt dispatch mode (`prompt.send`).
@@ -287,6 +287,9 @@ pub struct SessionHydrateRequest {
     /// Host restores epoch-scoped side-branch ACP handles; engine uses them on branch follow-up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branch_handles: Vec<BranchHandleRecord>,
+    /// Host restores persisted in-session subagent metadata (`PLG-24`); engine preserves it without advancing `updated_at`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentRecord>,
     /// Host supplies the highest persisted delta sequence number; engine continues monotonic numbering above it.
     #[serde(default)]
     pub initial_seq: u64,
@@ -755,6 +758,9 @@ pub struct SessionSnapshotEvent {
     /// Engine snapshots detached background tasks tracked outside foreground turns; clients treat them as read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_tasks: Vec<BackgroundTaskRecord>,
+    /// Engine snapshots tracked in-session subagent records (`PLG-24`); clients group entries by `subagentId` read-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentRecord>,
 }
 
 /// `prompt.cancel` request payload.

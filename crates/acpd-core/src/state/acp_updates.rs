@@ -5,14 +5,15 @@ use crate::acp::{
     SessionPromptResult, StopReason, TokenUsage, ToolCallContent, ToolCallStatus,
 };
 use crate::hub::{
-    bound_tool_raw_input, AgentActivityState, SessionStatus, TranscriptDeltaOp, TranscriptEntry,
+    bound_tool_raw_input, AgentActivityState, SessionStatus, SubagentRecord, SubagentStatus,
+    TranscriptDeltaOp, TranscriptEntry,
 };
 use crate::provider::{AgentConfigSlot, ConfigSlotsConfig, ProviderManifest};
 
 use super::telemetry::{compute_cache_breakdown, SettledTurnTelemetry};
 use super::{
-    derive_prompt_fallback_title, entry_branch_id, entry_is_detached, is_placeholder_title,
-    is_polluted_handoff_title, SessionState,
+    derive_prompt_fallback_title, entry_branch_id, entry_is_detached, entry_subagent_id,
+    is_placeholder_title, is_polluted_handoff_title, SessionState,
 };
 
 impl SessionState {
@@ -233,12 +234,58 @@ impl SessionState {
                 }
                 ops
             }
-            ParsedSessionUpdate::AgentThoughtChunk { text, .. } => {
+            ParsedSessionUpdate::AgentThoughtChunk {
+                text, subagent_id, ..
+            } => {
                 if text.is_empty() {
                     return Vec::new();
                 }
                 self.header.updated_at = Some(now.to_string());
                 let mut ops = Vec::new();
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    if let Some(TranscriptEntry::Thought {
+                        id,
+                        text: existing,
+                        completed_at,
+                        ..
+                    }) = self.last_active_subagent_streaming_entry_mut(sub_id)
+                    {
+                        if completed_at.is_none() {
+                            existing.push_str(text);
+                            let entry_id = id.clone();
+                            ops.push(TranscriptDeltaOp::TextAppend {
+                                entry_id,
+                                field: "text".to_string(),
+                                delta: text.clone(),
+                                is_streaming: Some(true),
+                            });
+                            return ops;
+                        }
+                    }
+                    ops.extend(self.finalize_subagent_streaming_tail(sub_id, now));
+                    let entry_id = self.next_entry_id("thought");
+                    let entry = TranscriptEntry::Thought {
+                        id: entry_id,
+                        timestamp: now.to_string(),
+                        text: text.clone(),
+                        started_at: now.to_string(),
+                        completed_at: None,
+                        agent_id: Some(self.header.agent_id.clone()),
+                        model_id: self.header.current_model_id.clone(),
+                        model_label: self.header.current_model_label.clone(),
+                        branch_id: None,
+                        subagent_id: Some(sub_id.to_string()),
+                        detached: false,
+                        detached_at_epoch: None,
+                    };
+                    self.entries.push(entry.clone());
+                    self.refresh_branch_header_fields();
+                    ops.push(TranscriptDeltaOp::EntryAppend { entry });
+                    if let Some(sub_op) = self.record_subagent_entry_activity(sub_id, now) {
+                        ops.push(sub_op);
+                    }
+                    return ops;
+                }
                 if let Some(TranscriptEntry::Thought {
                     id,
                     text: existing,
@@ -270,6 +317,7 @@ impl SessionState {
                     model_id: self.header.current_model_id.clone(),
                     model_label: self.header.current_model_label.clone(),
                     branch_id: None,
+                    subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
                 };
@@ -280,13 +328,74 @@ impl SessionState {
                 ops
             }
             ParsedSessionUpdate::AgentMessageChunk {
-                text, message_id, ..
+                text,
+                message_id,
+                subagent_id,
+                ..
             } => {
                 if text.is_empty() {
                     return Vec::new();
                 }
                 self.header.updated_at = Some(now.to_string());
                 let mut ops = Vec::new();
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    if let Some(TranscriptEntry::AssistantMessage {
+                        id,
+                        text: existing,
+                        is_streaming,
+                        message_id: existing_msg_id,
+                        ..
+                    }) = self.last_active_subagent_streaming_entry_mut(sub_id)
+                    {
+                        let same_msg = match (existing_msg_id.as_deref(), message_id.as_deref()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        if *is_streaming && same_msg {
+                            existing.push_str(text);
+                            if existing_msg_id.is_none() && message_id.is_some() {
+                                *existing_msg_id = message_id.clone();
+                            }
+                            let entry_id = id.clone();
+                            ops.push(TranscriptDeltaOp::TextAppend {
+                                entry_id,
+                                field: "text".to_string(),
+                                delta: text.clone(),
+                                is_streaming: Some(true),
+                            });
+                            return ops;
+                        }
+                    }
+                    ops.extend(self.finalize_subagent_streaming_tail(sub_id, now));
+                    let entry_id = self.next_entry_id("msg");
+                    let entry = TranscriptEntry::AssistantMessage {
+                        id: entry_id,
+                        timestamp: now.to_string(),
+                        text: text.clone(),
+                        is_streaming: true,
+                        message_id: message_id.clone(),
+                        agent_id: Some(self.header.agent_id.clone()),
+                        model_id: self.header.current_model_id.clone(),
+                        model_label: self.header.current_model_label.clone(),
+                        turn_usage: None,
+                        turn_duration_ms: None,
+                        branch_id: None,
+                        subagent_id: Some(sub_id.to_string()),
+                        detached: false,
+                        detached_at_epoch: None,
+                        summary_of_branch_id: None,
+                        landed_by: None,
+                        merge_group_id: None,
+                        landed_trace: Vec::new(),
+                    };
+                    self.entries.push(entry.clone());
+                    self.refresh_branch_header_fields();
+                    ops.push(TranscriptDeltaOp::EntryAppend { entry });
+                    if let Some(sub_op) = self.record_subagent_entry_activity(sub_id, now) {
+                        ops.push(sub_op);
+                    }
+                    return ops;
+                }
                 if let Some(TranscriptEntry::AssistantMessage {
                     id,
                     text: existing,
@@ -328,6 +437,7 @@ impl SessionState {
                     turn_usage: None,
                     turn_duration_ms: None,
                     branch_id: None,
+                    subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: None,
@@ -350,10 +460,16 @@ impl SessionState {
                 content,
                 raw_input,
                 raw_output,
+                subagent_id,
                 ..
             } => {
                 self.header.updated_at = Some(now.to_string());
-                let mut ops = self.finalize_streaming_tail(now);
+                let mut ops = if let Some(sub_id) = subagent_id.as_deref() {
+                    // Subagent tool calls NEVER finalize the parent mainline's streaming reply.
+                    self.finalize_subagent_streaming_tail(sub_id, now)
+                } else {
+                    self.finalize_streaming_tail(now)
+                };
                 let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
                 // If a tool call with the same ID already exists, patch it instead of duplicating.
                 if let Some(TranscriptEntry::ToolCall {
@@ -366,7 +482,7 @@ impl SessionState {
                     raw_input: cur_in,
                     raw_output: cur_out,
                     ..
-                }) = self.find_tool_call_mut(tool_call_id)
+                }) = self.find_tool_call_mut(tool_call_id, subagent_id.as_deref())
                 {
                     *cur_title = title.clone();
                     if kind.is_some() {
@@ -400,6 +516,13 @@ impl SessionState {
                         terminal_meta_id: None,
                         terminal_exit_code: None,
                     });
+                    if subagent_id.is_none() {
+                        if let Some(sub_op) =
+                            self.link_subagents_from_tool_content(tool_call_id, content, now)
+                        {
+                            ops.push(sub_op);
+                        }
+                    }
                     return ops;
                 }
 
@@ -417,13 +540,25 @@ impl SessionState {
                     raw_output: raw_output.clone(),
                     agent_id: Some(self.header.agent_id.clone()),
                     branch_id: None,
+                    subagent_id: subagent_id.clone(),
                     detached: false,
                     detached_at_epoch: None,
                 };
                 self.entries.push(entry.clone());
                 self.refresh_branch_header_fields();
-                self.header.activity_state = AgentActivityState::Working;
+                if subagent_id.is_none() {
+                    self.header.activity_state = AgentActivityState::Working;
+                }
                 ops.push(TranscriptDeltaOp::EntryAppend { entry });
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    if let Some(sub_op) = self.record_subagent_entry_activity(sub_id, now) {
+                        ops.push(sub_op);
+                    }
+                } else if let Some(sub_op) =
+                    self.link_subagents_from_tool_content(tool_call_id, content, now)
+                {
+                    ops.push(sub_op);
+                }
                 ops
             }
             ParsedSessionUpdate::ToolCallUpdate {
@@ -438,6 +573,7 @@ impl SessionState {
                 terminal_meta_id,
                 terminal_output_delta,
                 terminal_exit_code,
+                subagent_id,
                 ..
             } => {
                 self.header.updated_at = Some(now.to_string());
@@ -452,7 +588,7 @@ impl SessionState {
                     raw_input: cur_in,
                     raw_output: cur_out,
                     ..
-                }) = self.find_tool_call_mut(tool_call_id)
+                }) = self.find_tool_call_mut(tool_call_id, subagent_id.as_deref())
                 {
                     if let Some(t) = title {
                         *cur_title = t.clone();
@@ -484,7 +620,7 @@ impl SessionState {
                         );
                     }
                     let entry_id = id.clone();
-                    return vec![TranscriptDeltaOp::ToolCallPatch {
+                    let mut ops = vec![TranscriptDeltaOp::ToolCallPatch {
                         entry_id,
                         tool_call_id: tool_call_id.clone(),
                         title: title.clone(),
@@ -498,10 +634,24 @@ impl SessionState {
                         terminal_meta_id: terminal_meta_id.clone(),
                         terminal_exit_code: *terminal_exit_code,
                     }];
+                    if subagent_id.is_none() {
+                        if let Some(cnt) = content.as_deref() {
+                            if let Some(sub_op) =
+                                self.link_subagents_from_tool_content(tool_call_id, cnt, now)
+                            {
+                                ops.push(sub_op);
+                            }
+                        }
+                    }
+                    return ops;
                 }
 
                 // Synthesize a ToolCall entry if an update arrives before initial `tool_call`.
-                let mut ops = self.finalize_streaming_tail(now);
+                let mut ops = if let Some(sub_id) = subagent_id.as_deref() {
+                    self.finalize_subagent_streaming_tail(sub_id, now)
+                } else {
+                    self.finalize_streaming_tail(now)
+                };
                 let mut initial_content = content.clone().unwrap_or_default();
                 if terminal_output_delta.is_some() || terminal_exit_code.is_some() {
                     apply_terminal_meta_to_content(
@@ -525,12 +675,30 @@ impl SessionState {
                     raw_output: raw_output.clone(),
                     agent_id: Some(self.header.agent_id.clone()),
                     branch_id: None,
+                    subagent_id: subagent_id.clone(),
                     detached: false,
                     detached_at_epoch: None,
                 };
                 self.entries.push(entry.clone());
                 self.refresh_branch_header_fields();
                 ops.push(TranscriptDeltaOp::EntryAppend { entry });
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    if let Some(sub_op) = self.record_subagent_entry_activity(sub_id, now) {
+                        ops.push(sub_op);
+                    }
+                } else {
+                    let link_op = if let Some(TranscriptEntry::ToolCall { content, .. }) =
+                        self.entries.last()
+                    {
+                        let cloned_content = content.clone();
+                        self.link_subagents_from_tool_content(tool_call_id, &cloned_content, now)
+                    } else {
+                        None
+                    };
+                    if let Some(sub_op) = link_op {
+                        ops.push(sub_op);
+                    }
+                }
                 ops
             }
             ParsedSessionUpdate::Plan { entries } => {
@@ -563,22 +731,116 @@ impl SessionState {
                     goal: Some(goal.clone()),
                 }]
             }
-            ParsedSessionUpdate::SubagentActivity {
+            ParsedSessionUpdate::SubagentUpdate {
+                session_id: sub_id,
+                title,
                 description,
-                is_active,
+                state,
+                cwd,
+            } => {
+                if sub_id.trim().is_empty() {
+                    return Vec::new();
+                }
+                self.explicit_subagent_ids.insert(sub_id.clone());
+                let next_status = state
+                    .as_deref()
+                    .map(SubagentStatus::from_wire)
+                    .unwrap_or(SubagentStatus::Running);
+                let mut ops = Vec::new();
+                if next_status.is_terminal() || next_status == SubagentStatus::Idle {
+                    ops.extend(self.finalize_subagent_streaming_tail(sub_id, now));
+                }
+                if let Some(sub_op) = self.upsert_subagent_metadata(
+                    sub_id,
+                    title.as_deref(),
+                    description.as_deref(),
+                    Some(next_status),
+                    None,
+                    cwd.as_deref(),
+                    now,
+                ) {
+                    ops.push(sub_op);
+                }
+                ops
+            }
+            ParsedSessionUpdate::SessionMessage {
+                sender_session_id,
+                recipient_session_id,
+                parent_tool_call_id,
                 ..
             } => {
+                let mut ops = Vec::new();
+                if let Some(parent_tc) = parent_tool_call_id.as_deref() {
+                    let mainline_sid = self.acp_session_id.as_deref();
+                    let child_sid = recipient_session_id
+                        .as_deref()
+                        .filter(|sid| mainline_sid != Some(*sid))
+                        .or_else(|| {
+                            sender_session_id
+                                .as_deref()
+                                .filter(|sid| mainline_sid != Some(*sid))
+                        });
+                    if let Some(sub_id) = child_sid {
+                        self.explicit_subagent_ids.insert(sub_id.to_string());
+                        if let Some(sub_op) = self.upsert_subagent_metadata(
+                            sub_id,
+                            None,
+                            None,
+                            None,
+                            Some(parent_tc),
+                            None,
+                            now,
+                        ) {
+                            ops.push(sub_op);
+                        }
+                    }
+                }
+                ops
+            }
+            ParsedSessionUpdate::SessionMessageChunk { .. } => Vec::new(),
+            ParsedSessionUpdate::SubagentActivity {
+                subagent_id,
+                description,
+                is_active,
+                status,
+                ..
+            } => {
+                let mut ops = Vec::new();
+                if !subagent_id.trim().is_empty() {
+                    self.explicit_subagent_ids.insert(subagent_id.clone());
+                    let next_status = if *is_active {
+                        SubagentStatus::Running
+                    } else if let Some(s) = status.as_deref() {
+                        SubagentStatus::from_wire(s)
+                    } else {
+                        SubagentStatus::Completed
+                    };
+                    if next_status.is_terminal() {
+                        ops.extend(self.finalize_subagent_streaming_tail(subagent_id, now));
+                    }
+                    if let Some(sub_op) = self.upsert_subagent_metadata(
+                        subagent_id,
+                        None,
+                        description.as_deref(),
+                        Some(next_status),
+                        None,
+                        None,
+                        now,
+                    ) {
+                        ops.push(sub_op);
+                    }
+                }
                 if let Some(goal) = self.goal.as_mut() {
                     goal.active_subagent = if *is_active {
                         description.clone()
                     } else {
                         None
                     };
-                    return vec![TranscriptDeltaOp::GoalUpdate {
+                    ops.push(TranscriptDeltaOp::GoalUpdate {
                         goal: Some(goal.clone()),
-                    }];
+                    });
                 }
-                Vec::new()
+                ops
             }
             ParsedSessionUpdate::TurnCompleted {
                 stop_reason,
@@ -649,13 +911,40 @@ impl SessionState {
         turn_duration_ms: Option<u64>,
         background_tool_ids: &std::collections::BTreeSet<String>,
     ) -> Vec<TranscriptDeltaOp> {
+        self.apply_turn_result_with_options(
+            result,
+            now,
+            turn_duration_ms,
+            background_tool_ids,
+            false,
+        )
+    }
+
+    /// Settles a completed or soft-yielded `session/prompt` turn while respecting still-running
+    /// explicit subagents (`PLG-24`) and preserving inferred subagents across soft background yields (`P0-1`).
+    pub fn apply_turn_result_with_options(
+        &mut self,
+        result: &SessionPromptResult,
+        now: &str,
+        turn_duration_ms: Option<u64>,
+        background_tool_ids: &std::collections::BTreeSet<String>,
+        yielded_to_background: bool,
+    ) -> Vec<TranscriptDeltaOp> {
         let tool_terminal_status = if result.stop_reason == StopReason::Cancelled {
             ToolCallStatus::Failed
         } else {
             ToolCallStatus::Completed
         };
+        let sub_op = if yielded_to_background {
+            None
+        } else {
+            self.settle_inferred_subagents_on_turn_end(result.stop_reason, now)
+        };
         let mut ops =
             self.finalize_open_entries_excluding(now, tool_terminal_status, background_tool_ids);
+        if let Some(op) = sub_op {
+            ops.push(op);
+        }
         let finalized_assistant_id = self
             .last_finalized_assistant_id(&ops)
             .or_else(|| self.last_turn_completed_assistant_id.take());
@@ -749,8 +1038,9 @@ impl SessionState {
         ops
     }
 
-    /// Closes every lingering streaming thought / assistant message and settles
-    /// any unresolved `pending` / `in_progress` tool calls on mainline to `tool_terminal_status`.
+    /// Closes every lingering streaming thought / assistant message, settles
+    /// any unresolved `pending` / `in_progress` tool calls on mainline to `tool_terminal_status`,
+    /// and settles all running in-session subagents (`P0-3`).
     ///
     /// Side-branch entries (`branch_id.is_some()`) are strictly isolated and untouched so
     /// parallel branches continue streaming cleanly across mainline turn boundaries.
@@ -760,24 +1050,73 @@ impl SessionState {
         tool_terminal_status: ToolCallStatus,
     ) -> Vec<TranscriptDeltaOp> {
         self.last_turn_completed_assistant_id = None;
+        let sub_terminal = if tool_terminal_status == ToolCallStatus::Failed {
+            SubagentStatus::Failed
+        } else {
+            SubagentStatus::Completed
+        };
+        let sub_op = self.settle_all_running_subagents(sub_terminal, true, now);
         let empty = std::collections::BTreeSet::new();
-        self.finalize_open_entries_excluding(now, tool_terminal_status, &empty)
+        let mut ops = self.finalize_open_entries_excluding(now, tool_terminal_status, &empty);
+        if let Some(op) = sub_op {
+            ops.push(op);
+        }
+        ops
+    }
+
+    /// Transitions all currently `Running` in-session subagents to `terminal` (`P0-3`),
+    /// optionally clearing `explicit_subagent_ids` on connection teardown/provider switch.
+    pub fn settle_all_running_subagents(
+        &mut self,
+        terminal: SubagentStatus,
+        clear_explicit: bool,
+        now: &str,
+    ) -> Option<TranscriptDeltaOp> {
+        if clear_explicit {
+            self.explicit_subagent_ids.clear();
+        }
+        let mut changed = false;
+        for rec in &mut self.subagents {
+            if rec.status == SubagentStatus::Running {
+                rec.status = terminal;
+                if rec.completed_at.is_none() {
+                    rec.completed_at = Some(now.to_string());
+                }
+                changed = true;
+            }
+        }
+        changed.then(|| TranscriptDeltaOp::SubagentsReplace {
+            subagents: self.subagents.clone(),
+        })
     }
 
     /// Closes open mainline streaming thoughts/messages and settles unresolved foreground
-    /// mainline `pending`/`in_progress` tool calls while excluding detached `background_tool_ids`
-    /// and leaving all side-branch entries untouched.
+    /// mainline `pending`/`in_progress` tool calls while excluding detached `background_tool_ids`,
+    /// preserving entries owned by still-`Running` subagents (`P0-3`), and leaving all
+    /// side-branch entries untouched.
     pub fn finalize_open_entries_excluding(
         &mut self,
         now: &str,
         tool_terminal_status: ToolCallStatus,
         excluded_tool_ids: &std::collections::BTreeSet<String>,
     ) -> Vec<TranscriptDeltaOp> {
+        let running_subagents: std::collections::BTreeSet<String> = self
+            .subagents
+            .iter()
+            .filter(|r| r.status == SubagentStatus::Running)
+            .map(|r| r.id.clone())
+            .collect();
         let mut ops = Vec::new();
         for entry in &mut self.entries {
             if entry_is_detached(entry) || entry_branch_id(entry).is_some() {
                 continue;
             }
+            if let Some(sid) = entry_subagent_id(entry) {
+                if running_subagents.contains(sid) {
+                    continue;
+                }
+            }
+            let is_subagent_entry = entry_subagent_id(entry).is_some();
             match entry {
                 TranscriptEntry::Thought {
                     id, completed_at, ..
@@ -813,7 +1152,7 @@ impl SessionState {
                     status,
                     ..
                 } if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress)
-                    && !excluded_tool_ids.contains(tool_call_id) =>
+                    && (is_subagent_entry || !excluded_tool_ids.contains(tool_call_id)) =>
                 {
                     *status = tool_terminal_status;
                     ops.push(TranscriptDeltaOp::ToolCallPatch {
@@ -873,20 +1212,244 @@ impl SessionState {
     }
 
     fn last_active_mainline_entry_mut(&mut self) -> Option<&mut TranscriptEntry> {
-        self.entries
-            .iter_mut()
-            .rev()
-            .find(|e| !entry_is_detached(e) && entry_branch_id(e).is_none())
+        self.entries.iter_mut().rev().find(|e| {
+            !entry_is_detached(e) && entry_branch_id(e).is_none() && entry_subagent_id(e).is_none()
+        })
     }
 
     /// Returns the most recent active mainline entry excluding asynchronous
-    /// [`TranscriptEntry::ChildCompletion`] markers so a child settling mid-turn never
-    /// splits or orphans an actively streaming `Thought` or `AssistantMessage`.
+    /// [`TranscriptEntry::ChildCompletion`] markers and in-session subagent entries (`PLG-24`)
+    /// so concurrent subagent activity never splits or orphans an actively streaming parent
+    /// `Thought` or `AssistantMessage`.
     fn last_active_streaming_entry_mut(&mut self) -> Option<&mut TranscriptEntry> {
         self.entries.iter_mut().rev().find(|e| {
             !entry_is_detached(e)
                 && entry_branch_id(e).is_none()
+                && entry_subagent_id(e).is_none()
                 && !matches!(e, TranscriptEntry::ChildCompletion { .. })
+        })
+    }
+
+    /// Returns the most recent active streaming entry belonging strictly to `target_subagent_id`.
+    fn last_active_subagent_streaming_entry_mut(
+        &mut self,
+        target_subagent_id: &str,
+    ) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().rev().find(|e| {
+            !entry_is_detached(e)
+                && entry_branch_id(e).is_none()
+                && entry_subagent_id(e) == Some(target_subagent_id)
+        })
+    }
+
+    /// Marks any open streaming thought or assistant message at the tail of `target_subagent_id`
+    /// complete without touching the parent mainline or sibling subagents.
+    fn finalize_subagent_streaming_tail(
+        &mut self,
+        target_subagent_id: &str,
+        now: &str,
+    ) -> Vec<TranscriptDeltaOp> {
+        let mut ops = Vec::new();
+        match self.last_active_subagent_streaming_entry_mut(target_subagent_id) {
+            Some(TranscriptEntry::Thought {
+                id, completed_at, ..
+            }) if completed_at.is_none() => {
+                *completed_at = Some(now.to_string());
+                ops.push(TranscriptDeltaOp::EntryFinalize {
+                    entry_id: id.clone(),
+                    completed_at: Some(now.to_string()),
+                    is_streaming: false,
+                    exit_code: None,
+                    duration_ms: None,
+                    turn_usage: None,
+                    turn_duration_ms: None,
+                });
+            }
+            Some(TranscriptEntry::AssistantMessage {
+                id, is_streaming, ..
+            }) if *is_streaming => {
+                *is_streaming = false;
+                ops.push(TranscriptDeltaOp::EntryFinalize {
+                    entry_id: id.clone(),
+                    completed_at: Some(now.to_string()),
+                    is_streaming: false,
+                    exit_code: None,
+                    duration_ms: None,
+                    turn_usage: None,
+                    turn_duration_ms: None,
+                });
+            }
+            _ => {}
+        }
+        ops
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_subagent_metadata(
+        &mut self,
+        subagent_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        status: Option<SubagentStatus>,
+        parent_tool_call_id: Option<&str>,
+        cwd: Option<&str>,
+        now: &str,
+    ) -> Option<TranscriptDeltaOp> {
+        let bounded_title =
+            crate::hub::bound_subagent_text(title, crate::hub::MAX_SUBAGENT_TITLE_BYTES);
+        let bounded_desc = crate::hub::bound_subagent_text(
+            description,
+            crate::hub::MAX_SUBAGENT_DESCRIPTION_BYTES,
+        );
+        let bounded_cwd = crate::hub::bound_subagent_text(cwd, crate::hub::MAX_SUBAGENT_CWD_BYTES);
+        let mut changed = false;
+        if let Some(existing) = self.subagents.iter_mut().find(|r| r.id == subagent_id) {
+            if let Some(t) = bounded_title {
+                if existing.title.as_deref() != Some(t.as_str()) {
+                    existing.title = Some(t);
+                    changed = true;
+                }
+            }
+            if let Some(d) = bounded_desc {
+                if existing.description.as_deref() != Some(d.as_str()) {
+                    existing.description = Some(d);
+                    changed = true;
+                }
+            }
+            if let Some(st) = status {
+                if existing.status != st {
+                    existing.status = st;
+                    changed = true;
+                }
+                if st.is_terminal() && existing.completed_at.is_none() {
+                    existing.completed_at = Some(now.to_string());
+                    changed = true;
+                } else if !st.is_terminal() && existing.completed_at.is_some() {
+                    existing.completed_at = None;
+                    changed = true;
+                }
+            }
+            if let Some(ptc) = parent_tool_call_id {
+                if existing.parent_tool_call_id.as_deref() != Some(ptc) {
+                    existing.parent_tool_call_id = Some(ptc.to_string());
+                    changed = true;
+                }
+            }
+            if let Some(c) = bounded_cwd {
+                if existing.cwd.as_deref() != Some(c.as_str()) {
+                    existing.cwd = Some(c);
+                    changed = true;
+                }
+            }
+        } else {
+            let st = status.unwrap_or(SubagentStatus::Running);
+            self.subagents.push(SubagentRecord {
+                id: subagent_id.to_string(),
+                title: bounded_title,
+                description: bounded_desc,
+                status: st,
+                parent_tool_call_id: parent_tool_call_id.map(ToString::to_string),
+                cwd: bounded_cwd,
+                started_at: Some(now.to_string()),
+                completed_at: st.is_terminal().then(|| now.to_string()),
+                entry_count: 0,
+            });
+            changed = true;
+        }
+        changed.then(|| TranscriptDeltaOp::SubagentsReplace {
+            subagents: self.subagents.clone(),
+        })
+    }
+
+    fn record_subagent_entry_activity(
+        &mut self,
+        subagent_id: &str,
+        now: &str,
+    ) -> Option<TranscriptDeltaOp> {
+        if let Some(existing) = self.subagents.iter_mut().find(|r| r.id == subagent_id) {
+            existing.entry_count = existing.entry_count.saturating_add(1);
+            if existing.status.is_terminal() || existing.status == SubagentStatus::Idle {
+                existing.status = SubagentStatus::Running;
+                existing.completed_at = None;
+            }
+        } else {
+            self.subagents.push(SubagentRecord {
+                id: subagent_id.to_string(),
+                title: None,
+                description: None,
+                status: SubagentStatus::Running,
+                parent_tool_call_id: None,
+                cwd: None,
+                started_at: Some(now.to_string()),
+                completed_at: None,
+                entry_count: 1,
+            });
+        }
+        Some(TranscriptDeltaOp::SubagentsReplace {
+            subagents: self.subagents.clone(),
+        })
+    }
+
+    fn link_subagents_from_tool_content(
+        &mut self,
+        parent_tool_call_id: &str,
+        content: &[ToolCallContent],
+        now: &str,
+    ) -> Option<TranscriptDeltaOp> {
+        let mut changed = false;
+        for item in content {
+            if let ToolCallContent::Session { session_id } = item {
+                let sid = session_id.trim();
+                if sid.is_empty() {
+                    continue;
+                }
+                self.explicit_subagent_ids.insert(sid.to_string());
+                if self
+                    .upsert_subagent_metadata(
+                        sid,
+                        None,
+                        None,
+                        None,
+                        Some(parent_tool_call_id),
+                        None,
+                        now,
+                    )
+                    .is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+        changed.then(|| TranscriptDeltaOp::SubagentsReplace {
+            subagents: self.subagents.clone(),
+        })
+    }
+
+    fn settle_inferred_subagents_on_turn_end(
+        &mut self,
+        stop_reason: StopReason,
+        now: &str,
+    ) -> Option<TranscriptDeltaOp> {
+        let terminal_status = if stop_reason == StopReason::Cancelled {
+            SubagentStatus::Cancelled
+        } else {
+            SubagentStatus::Completed
+        };
+        let mut changed = false;
+        for rec in &mut self.subagents {
+            let is_explicit = self.explicit_subagent_ids.contains(&rec.id);
+            if rec.status == SubagentStatus::Running
+                && (!is_explicit || stop_reason == StopReason::Cancelled)
+            {
+                rec.status = terminal_status;
+                if rec.completed_at.is_none() {
+                    rec.completed_at = Some(now.to_string());
+                }
+                changed = true;
+            }
+        }
+        changed.then(|| TranscriptDeltaOp::SubagentsReplace {
+            subagents: self.subagents.clone(),
         })
     }
 
@@ -897,6 +1460,7 @@ impl SessionState {
         self.entries.iter_mut().rev().find(|e| {
             !entry_is_detached(e)
                 && entry_branch_id(e).is_none()
+                && entry_subagent_id(e).is_none()
                 && matches!(e, TranscriptEntry::AssistantMessage { id, .. } if id == target_id)
         })
     }
@@ -907,6 +1471,7 @@ impl SessionState {
                 if self.entries.iter().any(|e| {
                     !entry_is_detached(e)
                         && entry_branch_id(e).is_none()
+                        && entry_subagent_id(e).is_none()
                         && matches!(e, TranscriptEntry::AssistantMessage { id, .. } if id == entry_id)
                 }) =>
             {
@@ -916,16 +1481,21 @@ impl SessionState {
         })
     }
 
-    fn find_tool_call_mut(&mut self, tool_call_id: &str) -> Option<&mut TranscriptEntry> {
+    fn find_tool_call_mut(
+        &mut self,
+        tool_call_id: &str,
+        target_subagent_id: Option<&str>,
+    ) -> Option<&mut TranscriptEntry> {
         self.entries.iter_mut().rev().find(|entry| {
             matches!(
                 entry,
                 TranscriptEntry::ToolCall {
                     tool_call_id: id,
                     branch_id: None,
+                    subagent_id,
                     detached: false,
                     ..
-                } if id == tool_call_id
+                } if id == tool_call_id && subagent_id.as_deref() == target_subagent_id
             )
         })
     }

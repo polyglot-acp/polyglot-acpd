@@ -624,6 +624,7 @@ impl SessionState {
                         None
                     },
                     branch_id: None,
+                    subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(branch_id.to_string()),
@@ -659,6 +660,7 @@ impl SessionState {
                         None
                     },
                     branch_id: None,
+                    subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(branch_id.to_string()),
@@ -1018,6 +1020,7 @@ impl SessionState {
                         None
                     },
                     branch_id: None,
+                    subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(item.branch_id.clone()),
@@ -1053,6 +1056,7 @@ impl SessionState {
                         None
                     },
                     branch_id: None,
+                    subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
                     summary_of_branch_id: Some(item.branch_id.clone()),

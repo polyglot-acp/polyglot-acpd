@@ -2,8 +2,9 @@
 //! and oversized prose chunking within `<= 256 KiB` frames (`ADR 0007 §4.4`).
 
 use crate::hub::{
-    CatalogDeltaOp, CatalogEntry, CatalogSessionDelta, SessionDelta, TextByteSlice, ToolCallKind,
-    TranscriptDeltaOp, TranscriptEntry, MAX_WIRE_PAGE_BYTES,
+    bound_catalog_subagents, CatalogDeltaOp, CatalogEntry, CatalogSessionDelta, SessionDelta,
+    TextByteSlice, ToolCallKind, TranscriptDeltaOp, TranscriptEntry, MAX_CATALOG_SUBAGENTS,
+    MAX_WIRE_PAGE_BYTES,
 };
 
 use super::entry_projection::project_queued_prompt;
@@ -371,6 +372,25 @@ impl CatalogProjectionState {
                     raw_ops.push(CatalogDeltaOp::BackgroundTasksReplace {
                         tasks: tasks.clone(),
                     });
+                }
+                TranscriptDeltaOp::SubagentsReplace { subagents } => {
+                    let mut bounded = bound_catalog_subagents(subagents, MAX_CATALOG_SUBAGENTS);
+                    while !bounded.is_empty() {
+                        let probe = CatalogSessionDelta {
+                            session_id: sid.to_string(),
+                            seq: delta.seq,
+                            coalesce_window_ms: delta.coalesce_window_ms,
+                            ops: vec![CatalogDeltaOp::SubagentsReplace {
+                                subagents: bounded.clone(),
+                            }],
+                        };
+                        if shell.encoded_len(&probe) <= MAX_WIRE_PAGE_BYTES {
+                            break;
+                        }
+                        let next_cap = bounded.len() / 2;
+                        bounded = bound_catalog_subagents(&bounded, next_cap);
+                    }
+                    raw_ops.push(CatalogDeltaOp::SubagentsReplace { subagents: bounded });
                 }
                 TranscriptDeltaOp::MainlineReset {
                     anchor_entry_id,

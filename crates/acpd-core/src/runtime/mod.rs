@@ -990,7 +990,7 @@ impl AcpdEngine {
             InboundCommand::ProjectsRemove(req) => self.handle_projects_remove(corr_id, req).await,
             InboundCommand::SessionList => self.handle_session_list(corr_id).await,
             InboundCommand::SessionCreate(req) => self.handle_session_create(corr_id, req).await,
-            InboundCommand::SessionHydrate(req) => self.handle_session_hydrate(corr_id, req).await,
+            InboundCommand::SessionHydrate(req) => self.handle_session_hydrate(corr_id, *req).await,
             InboundCommand::SessionUpdate(req) => self.handle_session_update(corr_id, req).await,
             InboundCommand::SessionDelete(req) => self.handle_session_delete(corr_id, req).await,
             InboundCommand::SessionDisconnect(req) => {

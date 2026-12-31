@@ -324,6 +324,7 @@ fn golden_conformance_extensions_stream_fixture() {
                 text,
                 message_id,
                 phase,
+                ..
             } => {
                 assert_eq!(text, exp["text"].as_str().unwrap());
                 assert_eq!(message_id.as_deref(), exp["messageId"].as_str());
@@ -425,6 +426,7 @@ fn apply_turn_result_settles_lingering_in_progress_tool_calls() {
             raw_input: None,
             raw_output: None,
             is_background_meta: false,
+            subagent_id: None,
         },
         now,
     );
@@ -433,6 +435,7 @@ fn apply_turn_result_settles_lingering_in_progress_tool_calls() {
             text: "All done!".to_string(),
             message_id: None,
             phase: None,
+            subagent_id: None,
         },
         now,
     );
@@ -489,6 +492,7 @@ fn apply_turn_result_settles_lingering_in_progress_tool_calls() {
             raw_input: None,
             raw_output: None,
             is_background_meta: false,
+            subagent_id: None,
         },
         now,
     );
@@ -1135,6 +1139,7 @@ fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_un
             text: "Part A ".to_string(),
             message_id: Some("m1".to_string()),
             phase: None,
+            subagent_id: None,
         },
         t1,
     );
@@ -1178,6 +1183,7 @@ fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_un
             text: "Part B".to_string(),
             message_id: Some("m1".to_string()),
             phase: None,
+            subagent_id: None,
         },
         t2,
     );
@@ -1282,6 +1288,7 @@ fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_un
             text: "Early completed reply".into(),
             message_id: None,
             phase: None,
+            subagent_id: None,
         },
         t5,
     );
@@ -1359,6 +1366,7 @@ fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_un
             text: "Errored turn partial reply".into(),
             message_id: None,
             phase: None,
+            subagent_id: None,
         },
         t7,
     );
@@ -1432,4 +1440,527 @@ fn child_completion_entry_preserves_streaming_tail_telemetry_search_and_reset_un
             ..
         } if text == "Errored turn partial reply" && u == &turn3_usage
     ));
+}
+
+#[test]
+fn agy_flat_stream_subagent_tool_calls_never_split_streaming_parent_reply() {
+    use crate::acp::TokenUsage;
+    use crate::hub::SubagentStatus;
+    use crate::providers::agy::normalize_flat_subagent_update;
+
+    let t0 = "2026-12-31T16:12:57Z";
+    let t1 = "2026-12-31T16:13:04Z";
+    let t2 = "2026-12-31T16:13:05Z";
+    let t3 = "2026-12-31T16:13:06Z";
+    let mut state = SessionState::new(
+        "sess-sub-1",
+        None,
+        None,
+        "/workspace/demo-app",
+        "agy",
+        "Parallel Tracks",
+        t0,
+    );
+
+    state.apply_user_prompt(
+        "Run Track A and Track B in parallel",
+        t0,
+        false,
+        None,
+        None,
+        None,
+    );
+
+    // Parent begins streaming a markdown summary containing bold and inline code.
+    let p1_ops = state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "2. **Dual-track ".to_string(),
+            message_id: Some("step-4".to_string()),
+            phase: None,
+            subagent_id: None,
+        },
+        t1,
+    );
+    assert!(matches!(
+        &p1_ops[0],
+        TranscriptDeltaOp::EntryAppend {
+            entry: TranscriptEntry::AssistantMessage {
+                subagent_id: None,
+                ..
+            }
+        }
+    ));
+
+    // Subagent B emits an AGY flat-stream `<uuid>:call_...` tool call mid-parent-sentence.
+    let sub_b = "4fe9b5d1-123e-4d54-b6f2-df6b3d67e931";
+    let sub_a = "d4825119-2b8c-43af-9551-41244b76d9cb";
+    let mut tc_b1 = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": format!("{sub_b}:call_10627175847023531462"),
+        "title": "File /workspace/demo-app/AGENTS.md",
+        "kind": "read",
+        "status": "in_progress"
+    }));
+    normalize_flat_subagent_update(&mut tc_b1);
+    let tc_b1_ops = state.apply_update(&tc_b1, t2);
+    assert!(
+        !tc_b1_ops
+            .iter()
+            .any(|op| matches!(op, TranscriptDeltaOp::EntryFinalize { .. })),
+        "subagent tool call must NEVER finalize parent streaming reply: {tc_b1_ops:?}"
+    );
+    assert!(
+        tc_b1_ops
+            .iter()
+            .any(|op| matches!(op, TranscriptDeltaOp::SubagentsReplace { .. })),
+        "first subagent tool call must emit SubagentsReplace"
+    );
+
+    // Parent streams the middle fragment (`Worktree** (`38`) -> must append to SAME msg!
+    let p2_ops = state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Worktree** (`38".to_string(),
+            message_id: Some("step-4".to_string()),
+            phase: None,
+            subagent_id: None,
+        },
+        t2,
+    );
+    assert!(matches!(
+        p2_ops.as_slice(),
+        [TranscriptDeltaOp::TextAppend { delta, .. }] if delta == "Worktree** (`38"
+    ));
+
+    // Subagent A interleaves a shell tool call right in the middle of the commit SHA.
+    let mut tc_a1 = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": format!("{sub_a}:call_11011873719686764987"),
+        "title": "git status -sb",
+        "kind": "execute",
+        "status": "completed"
+    }));
+    normalize_flat_subagent_update(&mut tc_a1);
+    let tc_a1_ops = state.apply_update(&tc_a1, t2);
+    assert!(!tc_a1_ops
+        .iter()
+        .any(|op| matches!(op, TranscriptDeltaOp::EntryFinalize { .. })));
+
+    // Parent finishes streaming the SHA and closing text.
+    let p3_ops = state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "f345c`) launched cleanly.".to_string(),
+            message_id: Some("step-4".to_string()),
+            phase: None,
+            subagent_id: None,
+        },
+        t3,
+    );
+    assert!(matches!(
+        p3_ops.as_slice(),
+        [TranscriptDeltaOp::TextAppend { delta, .. }] if delta == "f345c`) launched cleanly."
+    ));
+
+    // Turn settles with usage: parent reply must be 1 unbroken entry stamped with turn_usage,
+    // and both inferred subagents must settle to Completed.
+    let turn_usage = TokenUsage {
+        input_tokens: Some(1000),
+        output_tokens: Some(120),
+        total_tokens: Some(1120),
+        ..TokenUsage::default()
+    };
+    let settle_ops = state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: Some(turn_usage.clone()),
+            meta: None,
+        },
+        t3,
+        Some(2400),
+    );
+    assert!(settle_ops
+        .iter()
+        .any(|op| matches!(op, TranscriptDeltaOp::SubagentsReplace { .. })));
+
+    let parent_msgs: Vec<&TranscriptEntry> = state
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TranscriptEntry::AssistantMessage {
+                    subagent_id: None,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        parent_msgs.len(),
+        1,
+        "parent reply must remain 1 unbroken entry"
+    );
+    assert!(matches!(
+        parent_msgs[0],
+        TranscriptEntry::AssistantMessage {
+            text,
+            is_streaming: false,
+            turn_usage: Some(u),
+            turn_duration_ms: Some(2400),
+            ..
+        } if text == "2. **Dual-track Worktree** (`38f345c`) launched cleanly." && u == &turn_usage
+    ));
+
+    assert_eq!(state.subagents.len(), 2);
+    assert!(state
+        .subagents
+        .iter()
+        .all(|s| s.status == SubagentStatus::Completed && s.entry_count == 1));
+}
+
+#[test]
+fn standard_acp_subagent_sessions_isolate_thoughts_prose_tools_and_lifecycle() {
+    use crate::hub::SubagentStatus;
+
+    let t0 = "2026-12-31T16:20:00Z";
+    let t1 = "2026-12-31T16:20:01Z";
+    let t2 = "2026-12-31T16:20:02Z";
+    let t3 = "2026-12-31T16:20:03Z";
+    let mut state = SessionState::new(
+        "sess-std-sub",
+        None,
+        None,
+        "/workspace/demo-app",
+        "agy",
+        "Std Subagents",
+        t0,
+    );
+    state.acp_session_id = Some("acp-parent-1".to_string());
+    state.apply_user_prompt("Delegate audit", t0, false, None, None, None);
+
+    // 1. Standard ACP `subagent_update` registers child session without clobbering `updated_at`.
+    let sub_upd = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "subagent_update",
+        "sessionId": "acp-child-1",
+        "title": "Security Auditor",
+        "description": "Review auth handlers",
+        "state": "running",
+        "cwd": "/workspace/demo-app"
+    }));
+    let upd_ops = state.apply_update(&sub_upd, t1);
+    assert_eq!(
+        state.header.updated_at.as_deref(),
+        Some(t0),
+        "subagent_update metadata must not bump updated_at"
+    );
+    assert!(upd_ops
+        .iter()
+        .any(|op| matches!(op, TranscriptDeltaOp::SubagentsReplace { .. })));
+
+    // 2. Parent starts streaming while child streams thought + message + tool call concurrently.
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Parent intro. ".to_string(),
+            message_id: Some("p-1".to_string()),
+            phase: None,
+            subagent_id: None,
+        },
+        t1,
+    );
+
+    let mut child_thought = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "agent_thought_chunk",
+        "content": { "type": "text", "text": "Checking JWT expiry..." }
+    }));
+    child_thought.attach_child_subagent_id("acp-child-1");
+    state.apply_update(&child_thought, t1);
+
+    let mut child_tool = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "child-tc-1",
+        "title": "Read auth.rs",
+        "kind": "read",
+        "status": "completed"
+    }));
+    child_tool.attach_child_subagent_id("acp-child-1");
+    let child_tool_ops = state.apply_update(&child_tool, t2);
+    // Child tool finalizes child thought, NOT parent AssistantMessage!
+    assert!(child_tool_ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::EntryFinalize { entry_id, .. } if entry_id.starts_with("thought_")
+    )));
+    assert!(!child_tool_ops.iter().any(|op| matches!(
+        op,
+        TranscriptDeltaOp::EntryFinalize { entry_id, .. } if entry_id.starts_with("msg_")
+    )));
+
+    let mut child_msg = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "JWT checks look solid." }
+    }));
+    child_msg.attach_child_subagent_id("acp-child-1");
+    state.apply_update(&child_msg, t2);
+
+    // 3. Parent resumes streaming -> still appends to parent `msg_` entry!
+    let parent_cont = state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Parent outro.".to_string(),
+            message_id: Some("p-1".to_string()),
+            phase: None,
+            subagent_id: None,
+        },
+        t2,
+    );
+    assert!(matches!(
+        parent_cont.as_slice(),
+        [TranscriptDeltaOp::TextAppend { delta, .. }] if delta == "Parent outro."
+    ));
+
+    // 4. Parent ToolCall with `ToolCallContent::Session` links `parent_tool_call_id`.
+    let parent_spawn = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "parent-spawn-1",
+        "title": "Spawn Security Auditor",
+        "kind": "other",
+        "status": "completed",
+        "content": [{ "type": "session", "sessionId": "acp-child-1" }]
+    }));
+    state.apply_update(&parent_spawn, t2);
+
+    // 5. Explicit `subagent_update` transitions child to `idle`, preserved across parent `EndTurn`.
+    let child_idle = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "subagent_update",
+        "sessionId": "acp-child-1",
+        "state": "idle"
+    }));
+    state.apply_update(&child_idle, t3);
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            meta: None,
+        },
+        t3,
+        Some(1000),
+    );
+
+    let sub = state
+        .subagents
+        .iter()
+        .find(|s| s.id == "acp-child-1")
+        .expect("child subagent record");
+    assert_eq!(sub.title.as_deref(), Some("Security Auditor"));
+    assert_eq!(sub.description.as_deref(), Some("Review auth handlers"));
+    assert_eq!(sub.cwd.as_deref(), Some("/workspace/demo-app"));
+    assert_eq!(sub.parent_tool_call_id.as_deref(), Some("parent-spawn-1"));
+    assert_eq!(sub.status, SubagentStatus::Idle);
+    assert_eq!(sub.entry_count, 3);
+
+    let parent_reply = state
+        .entries
+        .iter()
+        .find(|e| {
+            matches!(
+                e,
+                TranscriptEntry::AssistantMessage {
+                    subagent_id: None,
+                    ..
+                }
+            )
+        })
+        .expect("parent reply");
+    assert!(matches!(
+        parent_reply,
+        TranscriptEntry::AssistantMessage { text, .. } if text == "Parent intro. Parent outro."
+    ));
+}
+
+#[test]
+fn subagent_regression_guards_tool_id_collisions_running_survival_and_mainline_reset() {
+    use crate::hub::SubagentStatus;
+
+    let t0 = "2026-12-31T16:40:00Z";
+    let t1 = "2026-12-31T16:40:01Z";
+    let t2 = "2026-12-31T16:40:02Z";
+    let mut state = SessionState::new(
+        "sess-guard",
+        None,
+        None,
+        "/workspace/demo-app",
+        "agy",
+        "Guards",
+        t0,
+    );
+    state.apply_user_prompt("Anchor turn", t0, false, None, None, None);
+    let anchor_id = entry_id_of(&state.entries[0]).to_string();
+
+    // P0-2: Parent and two sibling subagents all emit `toolCallId = "call_1"` without colliding.
+    state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "call_1".into(),
+            title: "Parent tool".into(),
+            kind: Some("read".into()),
+            status: ToolCallStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
+            raw_output: None,
+            is_background_meta: false,
+            subagent_id: None,
+        },
+        t1,
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::SubagentUpdate {
+            session_id: "child-explicit".into(),
+            title: Some("Explicit Child".into()),
+            description: None,
+            state: Some("running".into()),
+            cwd: None,
+        },
+        t1,
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "call_1".into(),
+            title: "Explicit child tool".into(),
+            kind: Some("read".into()),
+            status: ToolCallStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
+            raw_output: None,
+            is_background_meta: true,
+            subagent_id: Some("child-explicit".into()),
+        },
+        t1,
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Explicit child streaming ".into(),
+            message_id: None,
+            phase: None,
+            subagent_id: Some("child-explicit".into()),
+        },
+        t1,
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "call_1".into(),
+            title: "Inferred AGY child tool".into(),
+            kind: Some("read".into()),
+            status: ToolCallStatus::InProgress,
+            locations: vec![],
+            content: vec![],
+            raw_input: None,
+            raw_output: None,
+            is_background_meta: true,
+            subagent_id: Some("child-inferred".into()),
+        },
+        t1,
+    );
+
+    let tool_entries: Vec<&TranscriptEntry> = state
+        .entries
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::ToolCall { .. }))
+        .collect();
+    assert_eq!(
+        tool_entries.len(),
+        3,
+        "parent and subagents sharing call_1 must not overwrite each other"
+    );
+
+    // P0-3A & P0-3B: On parent EndTurn, explicit Running child stays streaming/InProgress,
+    // while inferred child settles BOTH SubagentRecord and its InProgress ToolCall!
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            meta: None,
+        },
+        t2,
+        Some(500),
+    );
+    assert!(matches!(
+        state.entries.iter().find(|e| matches!(
+            e,
+            TranscriptEntry::AssistantMessage { subagent_id: Some(s), .. } if s == "child-explicit"
+        )),
+        Some(TranscriptEntry::AssistantMessage {
+            is_streaming: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        state.entries.iter().find(|e| matches!(
+            e,
+            TranscriptEntry::ToolCall { subagent_id: Some(s), .. } if s == "child-explicit"
+        )),
+        Some(TranscriptEntry::ToolCall {
+            status: ToolCallStatus::InProgress,
+            ..
+        })
+    ));
+    assert!(matches!(
+        state.entries.iter().find(|e| matches!(
+            e,
+            TranscriptEntry::ToolCall { subagent_id: Some(s), .. } if s == "child-inferred"
+        )),
+        Some(TranscriptEntry::ToolCall {
+            status: ToolCallStatus::Completed,
+            ..
+        })
+    ));
+
+    // P1-1: Subagent entry cannot be chosen as mainline reset anchor, and reset/undo reconcile `entry_count`.
+    let sub_entry_id = entry_id_of(
+        state
+            .entries
+            .iter()
+            .find(|e| entry_subagent_id(e).is_some())
+            .unwrap(),
+    )
+    .to_string();
+    assert!(state.try_reset_mainline(&sub_entry_id, false, t2).is_err());
+
+    let reset = state
+        .try_reset_mainline(&anchor_id, false, t2)
+        .expect("reset");
+    assert!(!reset.no_op);
+    assert!(state.subagents.iter().all(|s| s.entry_count == 0));
+
+    let _ = state.undo_mainline_reset(t2).expect("undo");
+    assert_eq!(
+        state
+            .subagents
+            .iter()
+            .find(|s| s.id == "child-explicit")
+            .unwrap()
+            .entry_count,
+        2
+    );
+    assert_eq!(
+        state
+            .subagents
+            .iter()
+            .find(|s| s.id == "child-inferred")
+            .unwrap()
+            .entry_count,
+        1
+    );
+
+    // P0-3C: Teardown `finalize_all_open_entries` settles still-running explicit subagents cleanly.
+    let teardown_ops = state.finalize_all_open_entries(t2, ToolCallStatus::Failed);
+    assert!(teardown_ops
+        .iter()
+        .any(|op| matches!(op, TranscriptDeltaOp::SubagentsReplace { .. })));
+    assert_eq!(
+        state
+            .subagents
+            .iter()
+            .find(|s| s.id == "child-explicit")
+            .unwrap()
+            .status,
+        SubagentStatus::Failed
+    );
 }

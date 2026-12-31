@@ -50,7 +50,7 @@ pub enum InboundCommand {
     /// Host or client creates a new session (`session.create`).
     SessionCreate(SessionCreateRequest),
     /// Host restores persisted session state into stateless engine memory (`session.hydrate`).
-    SessionHydrate(SessionHydrateRequest),
+    SessionHydrate(Box<SessionHydrateRequest>),
     /// Host or client updates session control-plane metadata without advancing `updated_at` (`session.update`).
     SessionUpdate(SessionUpdateRequest),
     /// Client deletes a session and tears down its live handles (`session.delete`).
@@ -339,6 +339,7 @@ impl InboundCommand {
                 .map(Self::SessionCreate)
                 .map_err(decode),
             "session.hydrate" => serde_json::from_value(payload)
+                .map(Box::new)
                 .map(Self::SessionHydrate)
                 .map_err(decode),
             "session.update" => serde_json::from_value(payload)

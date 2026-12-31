@@ -2036,6 +2036,54 @@
           "totalDetailBytes": 300000
         }
       }
+    },
+    "session_delta_subagents_replace": {
+      "version": 1,
+      "id": "env-golden-subagents-delta-1",
+      "type": "session.delta",
+      "timestamp": "2026-12-31T16:30:00Z",
+      "nodeId": "node-example-1",
+      "payload": {
+        "sessionId": "sess-example-1",
+        "seq": 14,
+        "coalesceWindowMs": 16,
+        "ops": [
+          {
+            "op": "entry_append",
+            "entry": {
+              "type": "tool_call",
+              "id": "tool_14",
+              "seq": 13,
+              "timestamp": "2026-12-31T16:30:00Z",
+              "toolCallId": "sub-example-0001:call_9001",
+              "title": "Read AGENTS.md",
+              "kind": "read",
+              "status": "completed",
+              "durationMs": null,
+              "changedFiles": [],
+              "details": [],
+              "detailTag": "sha256:0000000000000000",
+              "agentId": "agy",
+              "subagentId": "sub-example-0001"
+            }
+          },
+          {
+            "op": "subagents_replace",
+            "subagents": [
+              {
+                "id": "sub-example-0001",
+                "title": "Track A Worker",
+                "description": "Inspect timeline controller",
+                "status": "running",
+                "parentToolCallId": "call_parent_1",
+                "cwd": "/workspace/demo-app",
+                "startedAt": "2026-12-31T16:29:58Z",
+                "entryCount": 1
+              }
+            ]
+          }
+        ]
+      }
     }
   }
 }

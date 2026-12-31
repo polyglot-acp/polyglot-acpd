@@ -17,13 +17,16 @@ pub mod telemetry;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::acp::{
     AvailableCommand, ConfigOption, GoalSnapshot, PlanEntry, StopReason, ToolCallContent,
 };
 use crate::hub::{
-    BranchHandleRecord, SessionHeader, SessionUsage, SideBranchRecord, TranscriptEntry,
+    BranchHandleRecord, SessionHeader, SessionUsage, SideBranchRecord, SubagentRecord,
+    TranscriptEntry,
 };
 
 pub use self::branch_landing::{
@@ -64,6 +67,9 @@ pub struct SessionState {
     /// Upstream ACP session handles recorded per side branch for resume and terminal disposal.
     #[serde(default)]
     pub branch_handles: Vec<BranchHandleRecord>,
+    /// Tracked in-session subagents observed via standard ACP `subagent_update` or provider adapters (`PLG-24`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentRecord>,
     /// Active canonical mainline task plan (side branches never mutate this).
     #[serde(default)]
     pub plan: Vec<PlanEntry>,
@@ -99,6 +105,10 @@ pub struct SessionState {
     /// Internal monotonic suffix counter used by `next_entry_id`.
     #[serde(skip)]
     pub(super) entry_counter: u64,
+    /// Subagent IDs whose lifecycle is driven explicitly by upstream `subagent_update` or
+    /// `subagent_spawned`/`subagent_finished` notifications (vs. provider-inferred flat streams).
+    #[serde(skip)]
+    pub(super) explicit_subagent_ids: BTreeSet<String>,
 }
 
 /// Returns the canonical entry ID for any [`TranscriptEntry`] variant.
@@ -140,6 +150,16 @@ pub fn entry_branch_id(entry: &TranscriptEntry) -> Option<&str> {
         | TranscriptEntry::ToolCall { branch_id, .. }
         | TranscriptEntry::Compaction { branch_id, .. }
         | TranscriptEntry::ChildCompletion { branch_id, .. } => branch_id.as_deref(),
+    }
+}
+
+/// Returns the owning in-session subagent ID if `entry` belongs to a subagent (`PLG-24`).
+pub fn entry_subagent_id(entry: &TranscriptEntry) -> Option<&str> {
+    match entry {
+        TranscriptEntry::Thought { subagent_id, .. }
+        | TranscriptEntry::AssistantMessage { subagent_id, .. }
+        | TranscriptEntry::ToolCall { subagent_id, .. } => subagent_id.as_deref(),
+        _ => None,
     }
 }
 
@@ -262,6 +282,7 @@ pub fn entry_searchable_text(entry: &TranscriptEntry) -> String {
                             out.push_str(o);
                         }
                     }
+                    ToolCallContent::Session { .. } => {}
                 }
             }
             out

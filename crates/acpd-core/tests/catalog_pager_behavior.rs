@@ -85,6 +85,7 @@ fn make_snapshot(session_id: &str, entries: Vec<TranscriptEntry>) -> SessionSnap
         steer_phase: SteerPhase::Idle,
         steer_buffer: Vec::new(),
         background_tasks: Vec::new(),
+        subagents: Vec::new(),
         bypass_permissions: false,
     }
 }
@@ -137,6 +138,7 @@ fn three_5mib_image_session_stays_under_256kib_per_frame_with_exact_raw_output_d
             })),
             agent_id: Some("agy".to_string()),
             branch_id: None,
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
         });
@@ -294,6 +296,7 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
             turn_usage: None,
             turn_duration_ms: Some(400),
             branch_id: None,
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
             summary_of_branch_id: None,
@@ -329,6 +332,7 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
             turn_usage: None,
             turn_duration_ms: Some(50),
             branch_id: None,
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
             summary_of_branch_id: None,
@@ -466,6 +470,7 @@ fn running_entry_prefix_append_vs_full_replacement_vs_restructure_and_not_modifi
         raw_output: Some(json!("line-1\n")),
         agent_id: Some("agy".to_string()),
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     };
@@ -822,6 +827,7 @@ fn portal_projection_and_multibyte_diff_detail_pagination_work_end_to_end() {
         })),
         agent_id: Some("agy".to_string()),
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     };
@@ -861,6 +867,7 @@ fn portal_projection_and_multibyte_diff_detail_pagination_work_end_to_end() {
         raw_output: None,
         agent_id: Some("agy".to_string()),
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     };
@@ -963,6 +970,7 @@ fn oversized_delta_compaction_summary_and_entry_update_stay_within_256kib() {
         turn_usage: None,
         turn_duration_ms: Some(120),
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
         summary_of_branch_id: None,

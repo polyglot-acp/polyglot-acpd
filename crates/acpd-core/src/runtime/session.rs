@@ -248,6 +248,15 @@ impl AcpdEngine {
         state.side_branches = req.side_branches;
         sanitize_cold_restored_branches(&mut state, &now);
         state.branch_handles = req.branch_handles;
+        state.subagents = req.subagents;
+        for sub in &mut state.subagents {
+            if sub.status == crate::hub::SubagentStatus::Running {
+                sub.status = crate::hub::SubagentStatus::Cancelled;
+                if sub.completed_at.is_none() {
+                    sub.completed_at = Some(now.clone());
+                }
+            }
+        }
         state.refresh_branch_header_fields();
         let hydrate_manifest = self.find_manifest(&req.agent_id).await;
         let hydrate_slots = hydrate_manifest
@@ -1666,6 +1675,7 @@ pub(super) fn build_session_snapshot(
         steer_phase: sess.steer_phase,
         steer_buffer: sess.steer_buffer_records(),
         background_tasks: sess.semantic.background_tasks_snapshot(),
+        subagents: sess.state.subagents.clone(),
     }
 }
 
@@ -1693,7 +1703,7 @@ pub(super) fn build_handoff_summary_for_branch(
     let mut touched_files: Vec<String> = Vec::new();
 
     for entry in entries {
-        if entry_is_detached(entry) {
+        if entry_is_detached(entry) || crate::reducer::entry_subagent_id(entry).is_some() {
             continue;
         }
         if let Some(bid) = entry_branch_id(entry) {
@@ -2099,6 +2109,7 @@ mod hydrate_sanitize_tests {
             merge_group_id: None,
             landed_trace: Vec::new(),
             branch_id: Some("br_orphan".to_string()),
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
         });

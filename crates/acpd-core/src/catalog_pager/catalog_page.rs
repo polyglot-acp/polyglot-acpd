@@ -2,9 +2,9 @@
 //! within the strict `<= 256 KiB` outer-envelope budget (`ADR 0007 §4.3, §4.4`).
 
 use crate::hub::{
-    CatalogEntry, CatalogPageCursor, CatalogSessionSnapshot, SessionEntriesPageResult,
-    SessionSnapshotEvent, TextByteSlice, TranscriptEntry, MAX_WIRE_PAGE_BYTES,
-    SNAPSHOT_MIN_ENTRIES_BUDGET_BYTES,
+    bound_catalog_subagents, CatalogEntry, CatalogPageCursor, CatalogSessionSnapshot,
+    SessionEntriesPageResult, SessionSnapshotEvent, TextByteSlice, TranscriptEntry,
+    MAX_CATALOG_SUBAGENTS, MAX_WIRE_PAGE_BYTES, SNAPSHOT_MIN_ENTRIES_BUDGET_BYTES,
 };
 
 use super::diff_summary::aggregate_touched_files;
@@ -72,10 +72,16 @@ impl CatalogProjectionState {
                 .map(project_queued_prompt)
                 .collect(),
             background_tasks: snapshot.background_tasks.clone(),
+            subagents: bound_catalog_subagents(&snapshot.subagents, MAX_CATALOG_SUBAGENTS),
             touched_files,
         };
 
-        let base_bytes = shell.encoded_len(&out);
+        let mut base_bytes = shell.encoded_len(&out);
+        while base_bytes > MAX_WIRE_PAGE_BYTES && !out.subagents.is_empty() {
+            let next_cap = out.subagents.len() / 2;
+            out.subagents = bound_catalog_subagents(&out.subagents, next_cap);
+            base_bytes = shell.encoded_len(&out);
+        }
         if base_bytes > MAX_WIRE_PAGE_BYTES {
             return Err(crate::hub::CatalogErrorCode::PayloadTooLarge);
         }

@@ -78,6 +78,7 @@ impl DeltaCoalescer {
                 | TranscriptDeltaOp::AffinitiesReplace { .. }
                 | TranscriptDeltaOp::SteerStateUpdate { .. }
                 | TranscriptDeltaOp::BackgroundTasksReplace { .. }
+                | TranscriptDeltaOp::SubagentsReplace { .. }
                 | TranscriptDeltaOp::MainlineReset { .. }
                 | TranscriptDeltaOp::MainlineUndoReset { .. }
                 | TranscriptDeltaOp::SideBranchesReplace { .. }

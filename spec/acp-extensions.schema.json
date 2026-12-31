@@ -116,6 +116,8 @@
       "additionalProperties": false,
       "properties": {
         "elicitation": { "$ref": "#/$defs/ElicitationCapabilities" },
+        "session": { "type": "object", "additionalProperties": true },
+        "subagents": { "type": ["object", "boolean"], "additionalProperties": true },
         "_meta": { "$ref": "#/$defs/ClientCapabilitiesMeta" }
       }
     },
@@ -162,6 +164,7 @@
         "close": { "type": ["object", "boolean"] },
         "delete": { "type": ["object", "boolean"] },
         "fork": { "type": ["object", "boolean"] },
+        "subagents": { "type": ["object", "boolean"], "additionalProperties": true },
         "additionalDirectories": { "type": ["object", "boolean"] },
         "systemPrompt": { "type": ["object", "boolean"] },
         "system_prompt": { "type": ["object", "boolean"] },
@@ -193,6 +196,7 @@
       "properties": {
         "loadSession": { "type": "boolean", "default": false },
         "load_session": { "type": "boolean", "default": false },
+        "subagents": { "type": ["object", "boolean"], "additionalProperties": true },
         "auth": {
           "type": "object",
           "additionalProperties": true,

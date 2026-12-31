@@ -180,6 +180,18 @@ fn estimate_op_bytes(op: &TranscriptDeltaOp) -> usize {
                 .map(|t| 64 + t.id.len() + t.title.len())
                 .sum::<usize>()
         }
+        TranscriptDeltaOp::SubagentsReplace { subagents } => {
+            32 + subagents
+                .iter()
+                .map(|s| {
+                    64 + s.id.len()
+                        + s.title.as_deref().map_or(0, str::len)
+                        + s.description.as_deref().map_or(0, str::len)
+                        + s.parent_tool_call_id.as_deref().map_or(0, str::len)
+                        + s.cwd.as_deref().map_or(0, str::len)
+                })
+                .sum::<usize>()
+        }
         TranscriptDeltaOp::MainlineReset {
             anchor_entry_id,
             detached_entry_ids,

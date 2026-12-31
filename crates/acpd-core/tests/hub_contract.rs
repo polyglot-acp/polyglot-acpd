@@ -834,6 +834,7 @@ fn tool_call_raw_input_satisfies_schema_and_enforces_4kib_memory_bound() {
                 "The output was large and was saved to: file:///tmp/out.txt"
             )),
             is_background_meta: false,
+            subagent_id: None,
         },
         "2026-12-26T00:00:01Z",
     );
@@ -873,6 +874,7 @@ fn tool_call_raw_input_satisfies_schema_and_enforces_4kib_memory_bound() {
                 raw_input: Some(payload),
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             "2026-12-26T00:00:02Z",
         );
@@ -920,6 +922,7 @@ fn tool_call_raw_input_satisfies_schema_and_enforces_4kib_memory_bound() {
             terminal_output_delta: None,
             terminal_exit_code: None,
             is_background_meta: false,
+            subagent_id: None,
         },
         "2026-12-26T00:00:03Z",
     );
@@ -1765,6 +1768,7 @@ fn detail_page_tool_output_distinguishes_content_text_and_raw_output_origin() {
         raw_output: Some(json!({"exit": 0})),
         agent_id: None,
         branch_id: None,
+        subagent_id: None,
         detached: false,
         detached_at_epoch: None,
     };
@@ -1813,4 +1817,347 @@ fn detail_page_tool_output_distinguishes_content_text_and_raw_output_origin() {
     let env_val = serde_json::to_value(shell.wrap(&res)).unwrap();
     validate_against_schema(&schema, &schema, &env_val, "detail.tool_output.origin")
         .expect("tool_output items with origin must validate against schema");
+}
+
+struct SubagentMultiplexMockFactory;
+
+impl AgentTransportFactory for SubagentMultiplexMockFactory {
+    fn connect<'a>(
+        &'a self,
+        _manifest: &'a ProviderManifest,
+        _workspace_path: &'a str,
+        _env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = acpd_core::error::Result<ConnectedTransport>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let (client_read, mut agent_write) = tokio::io::duplex(64 * 1024);
+            let (agent_read, client_write) = tokio::io::duplex(64 * 1024);
+
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(agent_read).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let Ok(frame) = serde_json::from_str::<JsonRpcFrame>(&line) else {
+                        continue;
+                    };
+                    let Some(id) = frame.id.clone() else { continue };
+                    let method = frame.method.as_deref().unwrap_or("");
+                    let resp = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "subagents": {},
+                                    "promptCapabilities": { "image": true }
+                                }
+                            }
+                        }),
+                        "session/new" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "acp-parent-main" }
+                        }),
+                        "session/prompt" => {
+                            let notifs = [
+                                // 1. Parent starts streaming reply.
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-parent-main",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "messageId": "step-1",
+                                            "content": { "type": "text", "text": "**Track summary** (`38" }
+                                        }
+                                    }
+                                }),
+                                // 2. Standard ACP `subagent_update` on parent sessionId.
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-parent-main",
+                                        "update": {
+                                            "sessionUpdate": "subagent_update",
+                                            "sessionId": "acp-child-std-1",
+                                            "title": "Standard Reviewer",
+                                            "state": "running"
+                                        }
+                                    }
+                                }),
+                                // 3. Standard ACP child stream on distinct `params.sessionId`:
+                                //    child usage_update + session_info_update MUST NOT pollute parent!
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-child-std-1",
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "used": 999999,
+                                            "size": 1000000
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-child-std-1",
+                                        "update": {
+                                            "sessionUpdate": "session_info_update",
+                                            "title": "WRONG CHILD TITLE"
+                                        }
+                                    }
+                                }),
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-child-std-1",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "std_child_tc_1",
+                                            "title": "Read lib.rs",
+                                            "kind": "read",
+                                            "status": "completed"
+                                        }
+                                    }
+                                }),
+                                // 4. AGY flat-stream `<uuid>:call_...` tool call on parent `sessionId`.
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-parent-main",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "4fe9b5d1-123e-4d54-b6f2-df6b3d67e931:call_1001",
+                                            "title": "File /workspace/demo-app/AGENTS.md",
+                                            "kind": "read",
+                                            "status": "completed"
+                                        }
+                                    }
+                                }),
+                                // 5. Parent finishes streaming reply -> must stay unbroken!
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "acp-parent-main",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "messageId": "step-1",
+                                            "content": { "type": "text", "text": "f345c`) ready." }
+                                        }
+                                    }
+                                }),
+                            ];
+                            for n in notifs {
+                                let _ = agent_write.write_all(format!("{n}\n").as_bytes()).await;
+                            }
+                            let _ = agent_write.flush().await;
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+                    let _ = agent_write.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = agent_write.flush().await;
+                }
+            });
+
+            let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+            Ok(ConnectedTransport {
+                peer,
+                events,
+                child: None,
+                stderr: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn engine_routes_standard_and_agy_subagents_without_splitting_parent_or_polluting_metadata() {
+    use acpd_core::catalog_pager::{CatalogProjectionState, EnvelopeShell};
+    use acpd_core::hub::{SessionSnapshotEvent, SubagentStatus, TranscriptEntry};
+
+    let (schema, _) = load_schema_and_golden();
+    let manifest = load_provider_manifest_str(AGY_MANIFEST_YAML, "antigravity.yaml")
+        .expect("load agy manifest");
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-desktop-1".to_string(),
+            node_name: "Subagent Contract Node".to_string(),
+            node_kind: NodeKind::Desktop,
+            providers_dir: None,
+            manifests: vec![manifest],
+            coalesce_window_ms: 1,
+            ..EngineConfig::default()
+        },
+        Arc::new(SubagentMultiplexMockFactory),
+    )
+    .await
+    .expect("create engine");
+
+    let mut rx = engine.subscribe_events();
+    engine
+        .handle_envelope(Envelope::new(
+            "create-sub-1",
+            "session.create",
+            "2026-12-31T16:30:00Z",
+            json!({
+                "sessionId": "sess-sub-e2e",
+                "title": "Parent Session",
+                "workspacePath": "/workspace/demo-app",
+                "agentId": "agy"
+            }),
+        ))
+        .await;
+    engine
+        .handle_envelope(Envelope::new(
+            "prompt-sub-1",
+            "prompt.send",
+            "2026-12-31T16:30:01Z",
+            json!({
+                "sessionId": "sess-sub-e2e",
+                "prompt": "Run both subagent paths"
+            }),
+        ))
+        .await;
+
+    let mut saw_idle = false;
+    let mut saw_subagents_replace = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(ev)) if ev.message_type == "session.delta" => {
+                if let Some(ops) = ev.payload.get("ops").and_then(Value::as_array) {
+                    for op in ops {
+                        if op.get("op").and_then(Value::as_str) == Some("subagents_replace") {
+                            saw_subagents_replace = true;
+                        }
+                        if op.get("op").and_then(Value::as_str) == Some("status_update")
+                            && op.get("status").and_then(Value::as_str) == Some("idle")
+                        {
+                            saw_idle = true;
+                        }
+                    }
+                }
+                if saw_idle {
+                    break;
+                }
+            }
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(saw_idle, "turn must settle to idle");
+    assert!(
+        saw_subagents_replace,
+        "engine must emit subagents_replace delta"
+    );
+
+    // Fetch authoritative snapshot via `session.subscribe` and verify invariants + catalog schema!
+    engine
+        .handle_envelope(Envelope::new(
+            "sub-snap-1",
+            "session.subscribe",
+            "2026-12-31T16:30:05Z",
+            json!({ "sessionId": "sess-sub-e2e" }),
+        ))
+        .await;
+    let mut snap_event: Option<SessionSnapshotEvent> = None;
+    let snap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < snap_deadline {
+        match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            Ok(Ok(ev)) if ev.message_type == "session.snapshot" => {
+                snap_event = Some(serde_json::from_value(ev.payload).expect("decode snapshot"));
+                break;
+            }
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    let snap = snap_event.expect("expected session.snapshot");
+    assert_eq!(
+        snap.header.title, "Parent Session",
+        "child session_info_update must not rename parent"
+    );
+    assert_eq!(
+        snap.usage.as_ref().map(|u| u.context_used),
+        Some(0),
+        "child usage_update must not clobber parent usage"
+    );
+
+    let parent_replies: Vec<&TranscriptEntry> = snap
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                TranscriptEntry::AssistantMessage {
+                    subagent_id: None,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        parent_replies.len(),
+        1,
+        "parent streaming reply must not be split"
+    );
+    assert!(matches!(
+        parent_replies[0],
+        TranscriptEntry::AssistantMessage { text, .. } if text == "**Track summary** (`38f345c`) ready."
+    ));
+
+    let sub_tools: Vec<&str> = snap
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::ToolCall {
+                subagent_id: Some(sid),
+                ..
+            } => Some(sid.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sub_tools,
+        vec!["acp-child-std-1", "4fe9b5d1-123e-4d54-b6f2-df6b3d67e931"]
+    );
+    assert_eq!(snap.subagents.len(), 2);
+    let agy_sub = snap
+        .subagents
+        .iter()
+        .find(|s| s.id == "4fe9b5d1-123e-4d54-b6f2-df6b3d67e931")
+        .expect("AGY subagent record");
+    assert_eq!(agy_sub.status, SubagentStatus::Completed);
+
+    // Project to strict CatalogSessionSnapshot and validate against Hub Protocol v1 JSON Schema!
+    let mut projector = CatalogProjectionState::with_boot_id("boot-sub");
+    let shell = EnvelopeShell {
+        id: "snap-cat-sub-1".to_string(),
+        message_type: "session.snapshot".to_string(),
+        timestamp: "2026-12-31T16:30:05Z".to_string(),
+        node_id: Some("node-desktop-1".to_string()),
+        correlation_id: Some("sub-snap-1".to_string()),
+    };
+    let cat_snap = projector
+        .build_catalog_snapshot(&snap, &shell)
+        .expect("build catalog snapshot");
+    assert_eq!(cat_snap.subagents.len(), 2);
+    let env_val = serde_json::to_value(shell.wrap(&cat_snap)).unwrap();
+    validate_against_schema(&schema, &schema, &env_val, "catalog.snapshot.subagents").expect(
+        "CatalogSessionSnapshot with subagents and subagentId must validate against schema",
+    );
 }

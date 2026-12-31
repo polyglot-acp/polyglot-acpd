@@ -3438,6 +3438,23 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "sessionId"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "session"
+            },
+            "sessionId": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       ]
     },
@@ -3868,6 +3885,12 @@
             "null"
           ],
           "minimum": 1
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -3980,7 +4003,7 @@
         },
         "landedTrace": {
           "type": "array",
-          "description": "Immutable frozen snapshot of Thought and ToolCall entries from a landed side branch (ADR 0003 \u00a72.3).",
+          "description": "Immutable frozen snapshot of Thought and ToolCall entries from a landed side branch (ADR 0003 §2.3).",
           "items": {
             "oneOf": [
               {
@@ -3991,6 +4014,12 @@
               }
             ]
           }
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -4067,6 +4096,12 @@
             "null"
           ],
           "minimum": 1
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -4820,6 +4855,12 @@
           "items": {
             "$ref": "#/$defs/ToolFileChangeSummary"
           }
+        },
+        "subagents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubagentRecord"
+          }
         }
       }
     },
@@ -5408,6 +5449,25 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/BranchHandleRecord"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "op",
+            "subagents"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "subagents_replace"
+            },
+            "subagents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SubagentRecord"
               }
             }
           }
@@ -10090,6 +10150,12 @@
               }
             ]
           }
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -10199,6 +10265,12 @@
             "null"
           ],
           "minimum": 1
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -10293,6 +10365,12 @@
             "null"
           ],
           "minimum": 1
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -11303,8 +11381,96 @@
               }
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "op",
+            "subagents"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "subagents_replace"
+            },
+            "subagents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SubagentRecord"
+              }
+            }
+          }
         }
       ]
+    },
+    "SubagentStatus": {
+      "type": "string",
+      "enum": [
+        "running",
+        "idle",
+        "completed",
+        "failed",
+        "cancelled"
+      ],
+      "description": "Normalized lifecycle status of an in-session subagent tracked by acpd-core (PLG-24)."
+    },
+    "SubagentRecord": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/SubagentStatus"
+        },
+        "parentToolCallId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "completedAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "entryCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
   }
 }

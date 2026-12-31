@@ -22,7 +22,7 @@ This top-level domain is the **sole authorized boundary** between `acpd-core` an
 
 - `manifest.rs` — Declarative `spec/providers/*.yaml` schema, loader, and config-slot matcher.
 - `acp/` — Generic ACP v1 wire schema, JSON-RPC NDJSON transport, typed `AcpClient`, and OS process-tree manager.
-- `agy/` — Antigravity ACP adapter (PascalCase MCP `rawInput` extraction, HTTP MCP quirk, empirical capabilities).
+- `agy/` — Antigravity ACP adapter (PascalCase MCP `rawInput` extraction, flat-stream `<uuid>:call_...` subagent normalization, HTTP MCP quirk, empirical capabilities).
 - `codex/` — Codex ACP adapter (legacy goal-control RPC fallback, `session/delete` lifecycle notes, HTTP MCP quirk).
 - `grok/` — Grok Build adapter (`_x.ai/ask_user_question` bidirectional normalization, `_x.ai/*` notification aliases).
 - `deepseek/` — DeepSeek Harness (`dsh --profile acp`) capability profile.
