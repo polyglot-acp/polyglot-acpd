@@ -6,7 +6,7 @@ Secondary responsibility index for mainline prompt orchestration (`AGENTS.md §2
 
 Modules are organized in strict top-down dependency order so lower layers never depend on upper layers:
 
-- `mod.rs` — Module root and thin `pub(super)` facade re-exporting cross-module helpers (`build_blocks_from_attachments`, `try_reserve_turn_status`). *(Remaining layers 4–6 are extracted incrementally into sibling submodules.)*
+- `mod.rs` — Module root and thin `pub(super)` facade re-exporting cross-module helpers (`build_blocks_from_attachments`, `try_reserve_turn_status`). *(Layer 6 dispatch handlers are extracted in the final commit.)*
 - **Layer 0 (Pure Helpers & Atomic Reservation):**
   - `attachments.rs` — Converts Hub Protocol v1 `PromptAttachmentInput` payloads into ACP `ContentBlock` arrays (`build_blocks_from_attachments`).
   - `reservation.rs` — Atomic generation-stamped reservation helpers (`try_reserve_compaction`, `try_reserve_turn_status`) and `before_prompt` hook rewrite normalization (`apply_before_prompt_rewrite`).
@@ -17,6 +17,12 @@ Modules are organized in strict top-down dependency order so lower layers never 
   - `compaction.rs` — `CompactionExit`, `execute_session_compaction`, `finish_compaction_settlement`, and `pop_next_after_compaction` (strictly Layer 2 with zero reverse imports to `settlement`/`turn`/`cancel`/`dispatch`).
 - **Layer 3 (Turn Settlement):**
   - `settlement.rs` — Shared turn settlement state machine (`settle_turn_result`) and early-interrupt settlement (`settle_early_turn_interrupt`).
+- **Layer 4 (Turn Execution):**
+  - `turn.rs` — Mainline turn loop (`run_prompt_turn`) and detached background waiter (`spawn_detached_background_waiter`).
+- **Layer 5 (Cancellation, Delegation & Steering):**
+  - `cancel.rs` — `handle_prompt_cancel`, `cancel_session_turn_inner`, and universal cancel safety watchdog (`force_settle_cancelled_if_unchanged*`).
+  - `delegation.rs` — Cross-session delegation (`handle_send_to_session`) with cycle/depth and permission-escalation guards.
+  - `steer.rs` — Tier-1 native steering and Tier-2 tool-boundary / hard-interrupt escalation (`handle_prompt_steer`).
 
 ## Concurrency & Lock-Ordering Invariants
 
