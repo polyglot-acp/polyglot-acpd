@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -697,6 +697,8 @@ pub(super) struct EngineInner {
     pub(super) transfers: FileTransferManager,
     pub(in crate::runtime) reaper: Mutex<reaper::ReaperState>,
     pub(super) shutdown_tx: tokio::sync::watch::Sender<bool>,
+    pub(super) in_flight_teardowns: AtomicUsize,
+    pub(super) teardowns_drained: Notify,
     pub(super) flush_notify: Arc<Notify>,
     pub(super) flush_pending: AtomicBool,
     pub(super) summary_fork_timeout_ms: AtomicU64,
@@ -707,6 +709,47 @@ impl Drop for EngineInner {
     fn drop(&mut self) {
         self.flush_notify.notify_one();
         let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// RAII token tracking an in-flight child process-tree teardown that has already been detached
+/// from `EngineInner.sessions`, so [`AcpdEngine::shutdown`] waits for it to finish before
+/// returning and tearing down the host Tokio runtime.
+pub(super) struct InFlightTeardownGuard {
+    inner: Arc<EngineInner>,
+}
+
+impl Drop for InFlightTeardownGuard {
+    fn drop(&mut self) {
+        if self
+            .inner
+            .in_flight_teardowns
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.inner.teardowns_drained.notify_waiters();
+        }
+    }
+}
+
+/// Detached live agent handles paired with their already-registered [`InFlightTeardownGuard`].
+/// Construct while still holding `sessions` via [`AcpdEngine::track_detached_live`] or
+/// [`AcpdEngine::track_detached_handles`], then await [`Self::finish`] after dropping the lock.
+pub(super) struct DetachedTeardown {
+    handles: Vec<LiveAgentHandle>,
+    _guard: Option<InFlightTeardownGuard>,
+}
+
+impl DetachedTeardown {
+    pub(super) fn empty() -> Self {
+        Self {
+            handles: Vec::new(),
+            _guard: None,
+        }
+    }
+
+    pub(super) async fn finish(self) {
+        AcpdEngine::finish_teardown_handles(self.handles, self._guard).await;
     }
 }
 
@@ -763,6 +806,8 @@ impl AcpdEngine {
                 transfers,
                 reaper: Mutex::new(reaper::ReaperState::default()),
                 shutdown_tx: shutdown_tx.clone(),
+                in_flight_teardowns: AtomicUsize::new(0),
+                teardowns_drained: Notify::new(),
                 flush_notify: Arc::clone(&flush_notify),
                 flush_pending: AtomicBool::new(false),
                 summary_fork_timeout_ms: AtomicU64::new(summary_fork_timeout_ms),
@@ -1124,12 +1169,87 @@ impl AcpdEngine {
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
         }
-        for mut live in to_close {
+        Self::finish_teardown_handles(to_close, None).await;
+        // Bounded join of any concurrent disconnect/delete/reap teardowns that detached their
+        // handles from `sessions` before `shutdown()` acquired the `sessions` lock.
+        let join_timeout = self.inner.config.runtime.timeouts.shutdown_teardown_join;
+        let _ = tokio::time::timeout(join_timeout, async {
+            loop {
+                let notified = self.inner.teardowns_drained.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.in_flight_teardowns.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    /// Registers an in-flight teardown while still holding `sessions` (or before detaching a
+    /// live subprocess handle) so concurrent [`AcpdEngine::shutdown`] waits for it to finish.
+    pub(super) fn begin_in_flight_teardown(&self) -> InFlightTeardownGuard {
+        self.inner
+            .in_flight_teardowns
+            .fetch_add(1, Ordering::AcqRel);
+        InFlightTeardownGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Bundles a single optional detached live handle with an [`InFlightTeardownGuard`] acquired
+    /// while still holding the `sessions` lock.
+    pub(super) fn track_detached_live(&self, live: Option<LiveAgentHandle>) -> DetachedTeardown {
+        match live {
+            Some(handle) => DetachedTeardown {
+                handles: vec![handle],
+                _guard: Some(self.begin_in_flight_teardown()),
+            },
+            None => DetachedTeardown::empty(),
+        }
+    }
+
+    /// Bundles multiple detached live handles with a single [`InFlightTeardownGuard`] acquired
+    /// while still holding the `sessions` lock.
+    pub(super) fn track_detached_handles(&self, handles: Vec<LiveAgentHandle>) -> DetachedTeardown {
+        if handles.is_empty() {
+            DetachedTeardown::empty()
+        } else {
+            DetachedTeardown {
+                handles,
+                _guard: Some(self.begin_in_flight_teardown()),
+            }
+        }
+    }
+
+    /// Closes and terminates detached live handles concurrently while holding an already-registered
+    /// [`InFlightTeardownGuard`], releasing the guard only after every process tree exits.
+    pub(super) async fn finish_teardown_handles(
+        mut handles: Vec<LiveAgentHandle>,
+        _guard: Option<InFlightTeardownGuard>,
+    ) {
+        if handles.is_empty() {
+            return;
+        }
+        if handles.len() == 1 {
+            let mut live = handles.pop().unwrap();
             live.client.close().await;
             if let Some(mut child) = live.child.take() {
                 child.kill_tree().await;
             }
+            return;
         }
+        let mut join_set = tokio::task::JoinSet::new();
+        for mut live in handles {
+            join_set.spawn(async move {
+                live.client.close().await;
+                if let Some(mut child) = live.child.take() {
+                    child.kill_tree().await;
+                }
+            });
+        }
+        while join_set.join_next().await.is_some() {}
     }
 
     pub(super) fn push_ops_and_maybe_flush(

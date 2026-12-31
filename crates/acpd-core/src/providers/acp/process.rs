@@ -1,8 +1,10 @@
 //! Cross-platform OS subprocess management with deterministic process-tree cleanup.
 //!
 //! - **Windows:** Assigns each child process to an anonymous Win32 Job Object configured with
-//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and spawns with `CREATE_NO_WINDOW`, guaranteeing zero
-//!   orphan grandchildren (`npx` -> `node` -> agent CLI) on disconnect or host crash.
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and an associated I/O Completion Port (IOCP), spawns
+//!   with `CREATE_NO_WINDOW`, and on `kill_tree()` explicitly calls `TerminateJobObject` and waits
+//!   (bounded) for `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` / `ActiveProcesses == 0` so grandchildren
+//!   (`dart.bat`/`npx` -> `cmd.exe` -> child) release CWD and file handles before return.
 //! - **Unix:** Places each child into its own process group (`setpgid(0, 0)`) and tears down the
 //!   entire process group via `killpg` on kill/drop.
 
@@ -147,9 +149,19 @@ fn resolve_candidate_file(candidate: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Bounded wall-clock wait for Win32 Job Object descendant termination (`ActiveProcesses == 0`).
+/// Combined with [`CHILD_WAIT_TIMEOUT`] (`1s`), keeps total `kill_tree()` <= `4s`, strictly
+/// below the client teardown RPC timeout (`5s`) and engine `shutdown_teardown_join` (`6s`).
+#[cfg(windows)]
+const WIN32_JOB_TERMINATE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Bounded wall-clock wait for direct child exit after kill signal / job termination.
+const CHILD_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(windows)]
 struct JobObjectGuard {
     handle: windows_sys::Win32::Foundation::HANDLE,
+    iocp: windows_sys::Win32::Foundation::HANDLE,
 }
 
 #[cfg(windows)]
@@ -162,12 +174,14 @@ unsafe impl Sync for JobObjectGuard {}
 impl JobObjectGuard {
     fn create_and_assign(child: &Child) -> Option<Self> {
         use std::mem::{size_of, zeroed};
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW,
+            JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
+        use windows_sys::Win32::System::IO::CreateIoCompletionPort;
 
         let raw_proc = child.raw_handle()?;
         // SAFETY: Win32 CreateJobObjectW with null security attributes & name creates a valid anonymous job handle.
@@ -191,26 +205,153 @@ impl JobObjectGuard {
             unsafe { CloseHandle(job) };
             return None;
         }
+
+        // Create and associate an anonymous IOCP BEFORE assigning the process so no
+        // `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` notification can be missed.
+        // SAFETY: Creating a standalone anonymous I/O completion port with INVALID_HANDLE_VALUE.
+        let mut iocp =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if !iocp.is_null() {
+            let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: job,
+                CompletionPort: iocp,
+            };
+            // SAFETY: Valid job handle and matching POD struct pointer/size.
+            let assoc_ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectAssociateCompletionPortInformation,
+                    (&assoc as *const JOBOBJECT_ASSOCIATE_COMPLETION_PORT).cast(),
+                    size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+                )
+            };
+            if assoc_ok == 0 {
+                unsafe { CloseHandle(iocp) };
+                iocp = std::ptr::null_mut();
+            }
+        }
+
         // SAFETY: Valid job handle and live child process handle.
         let assign_ok = unsafe { AssignProcessToJobObject(job, raw_proc) };
         if assign_ok == 0 {
-            // May fail if process already exited or is inside a nested non-breakaway job; drop handle cleanly.
-            unsafe { CloseHandle(job) };
+            // May fail if process already exited or is inside a nested non-breakaway job; drop handles cleanly.
+            unsafe {
+                CloseHandle(job);
+                if !iocp.is_null() {
+                    CloseHandle(iocp);
+                }
+            }
             return None;
         }
-        Some(Self { handle: job })
+        Some(Self { handle: job, iocp })
+    }
+
+    fn active_processes(&self) -> Option<u32> {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+
+        if self.handle.is_null() {
+            return Some(0);
+        }
+        // SAFETY: Zero-initializing POD Win32 struct.
+        let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        // SAFETY: Valid job handle and matching output struct pointer/size.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&mut acct as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(acct.ActiveProcesses)
+        } else {
+            None
+        }
+    }
+
+    /// Explicitly terminates all processes in the Job Object and waits (bounded by `timeout`)
+    /// until the kernel reports `ActiveProcesses == 0` via IOCP / accounting query.
+    fn terminate_and_wait(self, timeout: std::time::Duration) {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO;
+        use windows_sys::Win32::System::IO::GetQueuedCompletionStatus;
+
+        if self.handle.is_null() {
+            return;
+        }
+        // SAFETY: Valid job handle; terminates every direct and descendant process in the job.
+        let _ = unsafe { TerminateJobObject(self.handle, 1) };
+
+        if self.active_processes() == Some(0) {
+            return;
+        }
+
+        let deadline = Instant::now() + timeout;
+        if !self.iocp.is_null() {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let timeout_ms = remaining.as_millis().min(u32::MAX as u128).max(1) as u32;
+                let mut msg_id: u32 = 0;
+                let mut key: usize = 0;
+                let mut overlapped: *mut windows_sys::Win32::System::IO::OVERLAPPED =
+                    std::ptr::null_mut();
+                // SAFETY: Valid IOCP handle and stack-allocated output pointers.
+                let ok = unsafe {
+                    GetQueuedCompletionStatus(
+                        self.iocp,
+                        &mut msg_id,
+                        &mut key,
+                        &mut overlapped,
+                        timeout_ms,
+                    )
+                };
+                if ok == 0 {
+                    // Timeout or IOCP error; exit bounded.
+                    break;
+                }
+                if (msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && key == self.handle as usize)
+                    || self.active_processes() == Some(0)
+                {
+                    break;
+                }
+            }
+        } else {
+            // Fallback only if IOCP creation/association failed.
+            while Instant::now() < deadline {
+                if self.active_processes() == Some(0) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // `self` drops here, closing both `handle` and `iocp`.
     }
 }
 
 #[cfg(windows)]
 impl Drop for JobObjectGuard {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            // SAFETY: Closing the job object handle triggers KILL_ON_JOB_CLOSE for the child tree.
-            unsafe {
+        // SAFETY: Closing the job object handle triggers KILL_ON_JOB_CLOSE for the child tree;
+        // closing the associated IOCP afterward releases the kernel completion port cleanly.
+        unsafe {
+            if !self.handle.is_null() {
                 windows_sys::Win32::Foundation::CloseHandle(self.handle);
+                self.handle = std::ptr::null_mut();
             }
-            self.handle = std::ptr::null_mut();
+            if !self.iocp.is_null() {
+                windows_sys::Win32::Foundation::CloseHandle(self.iocp);
+                self.iocp = std::ptr::null_mut();
+            }
         }
     }
 }
@@ -325,12 +466,17 @@ impl ManagedChild {
         Ok(status.code().unwrap_or(-1))
     }
 
-    /// Terminates the child process and its entire descendant tree.
+    /// Terminates the child process and its entire descendant tree, waiting (bounded)
+    /// for OS process-tree teardown before returning.
     pub async fn kill_tree(&mut self) {
         #[cfg(windows)]
         {
-            // Dropping the JobObject guard invokes KILL_ON_JOB_CLOSE across the whole process tree.
-            self.job.take();
+            if let Some(job) = self.job.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    job.terminate_and_wait(WIN32_JOB_TERMINATE_WAIT_TIMEOUT);
+                })
+                .await;
+            }
         }
         #[cfg(unix)]
         {
@@ -345,7 +491,7 @@ impl ManagedChild {
             }
         }
         let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
+        let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, self.child.wait()).await;
     }
 }
 
@@ -433,6 +579,70 @@ unsafe fn mark_inherited_fds_cloexec() {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }
+}
+
+/// Spawns a cross-platform wrapper -> grandchild process tree holding `dir` as its CWD
+/// and waits deterministically for the grandchild itself to emit stdout readiness.
+#[cfg(test)]
+pub(crate) async fn spawn_test_grandchild(dir: &Path) -> Result<ManagedChild> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[cfg(windows)]
+    let config = {
+        // Simulate a `.cmd` wrapper (`dart.bat` / `npx.cmd`) -> `cmd.exe` -> grandchild
+        // executable (`ping.exe`) holding `dir` as its CWD.
+        let wrapper = dir.join("launch_grandchild.cmd");
+        std::fs::write(&wrapper, "@echo off\r\nping -n 60 127.0.0.1\r\n")
+            .map_err(|err| AcpdError::Transport(format!("write cmd failed: {err}")))?;
+        SpawnConfig {
+            command: wrapper.to_string_lossy().into_owned(),
+            args: vec![],
+            working_dir: Some(dir.to_path_buf()),
+            env: BTreeMap::new(),
+            fallback_search_paths: vec![],
+        }
+    };
+
+    #[cfg(not(windows))]
+    let config = SpawnConfig {
+        command: "sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            "sh -c 'echo GRANDCHILD_READY; exec sleep 60'".to_string(),
+        ],
+        working_dir: Some(dir.to_path_buf()),
+        env: BTreeMap::new(),
+        fallback_search_paths: vec![],
+    };
+
+    let mut child = ManagedChild::spawn(&config)?;
+    let stdout = child.take_stdout().expect("grandchild stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    // Use raw byte reads + lossy UTF-8 conversion because localized Windows `ping.exe`
+    // writes using the active OEM codepage (e.g. GBK/CP936).
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .await
+                .expect("read stdout");
+            assert!(n > 0, "grandchild exited before signaling ready");
+            let text = String::from_utf8_lossy(&buf);
+            #[cfg(windows)]
+            let ready = text.contains("127.0.0.1");
+            #[cfg(not(windows))]
+            let ready = text.contains("GRANDCHILD_READY");
+            if ready {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for grandchild ready");
+    drop(reader);
+    Ok(child)
 }
 
 #[cfg(test)]
@@ -575,5 +785,30 @@ mod tests {
 
         assert_eq!(code, 0);
         assert_eq!(output.trim(), "CLOSED");
+    }
+
+    #[tokio::test]
+    async fn kill_tree_releases_grandchild_cwd_30_of_30_without_retry() {
+        for round in 0..30 {
+            let tmp = std::env::temp_dir().join(format!(
+                "acpd_kill_tree_cwd_round_{round}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+            let mut child = spawn_test_grandchild(&tmp)
+                .await
+                .expect("spawn grandchild tree");
+            child.kill_tree().await;
+
+            // Immediate deletion with zero retries and zero sleeps: fails with errno 32 on
+            // Windows if any grandchild process still holds `tmp` as its CWD.
+            std::fs::remove_dir_all(&tmp).unwrap_or_else(|err| {
+                panic!(
+                    "round {round}: immediate remove_dir_all failed after kill_tree: {err} (raw_os_error={:?})",
+                    err.raw_os_error()
+                )
+            });
+        }
     }
 }

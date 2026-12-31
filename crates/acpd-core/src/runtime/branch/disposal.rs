@@ -12,7 +12,7 @@ use crate::hub::{
 };
 use crate::now_rfc3339;
 
-use crate::runtime::{AcpdEngine, LiveAgentHandle};
+use crate::runtime::AcpdEngine;
 
 impl AcpdEngine {
     /// Cancels an in-flight side branch turn without touching canonical `main` (`session.branch.cancel`).
@@ -170,7 +170,7 @@ impl AcpdEngine {
         reason: BranchDisposalReason,
         corr_id: Option<String>,
     ) -> Option<SessionBranchDisposedEvent> {
-        let (target_agent, target_acp_sid, branch_live, fallback_live_caps) = {
+        let (target_agent, target_acp_sid, branch_live, teardown_guard, fallback_live_caps) = {
             let mut map = self.inner.sessions.lock().await;
             let sess = map.get_mut(session_id)?;
             // Target the LATEST active handle for this branch (cold reconnect pushes a newer
@@ -222,30 +222,40 @@ impl AcpdEngine {
             } else {
                 None
             };
-            (agent_id, acp_sid, branch_live, fallback_pair)
+            let teardown_guard = branch_live
+                .as_ref()
+                .map(|_| self.begin_in_flight_teardown());
+            (
+                agent_id,
+                acp_sid,
+                branch_live,
+                teardown_guard,
+                fallback_pair,
+            )
         };
 
         let (closed_upstream, delete_outcome) = match (target_acp_sid.as_deref(), branch_live) {
-            (Some(acp_sid), Some(mut live)) => {
-                let res = live
-                    .client
-                    .dispose_session(
-                        acp_sid,
-                        live.init_result.supports_close_session(),
-                        live.init_result.supports_delete_session(),
-                    )
-                    .await;
-                live.client.close().await;
-                if let Some(mut child) = live.child.take() {
-                    child.kill_tree().await;
-                }
+            (Some(acp_sid), Some(live)) => {
+                let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+                let res = if *shutdown_rx.borrow() {
+                    (false, BranchDisposalOutcome::SkippedUnsupported)
+                } else {
+                    tokio::select! {
+                        r = live.client.dispose_session(
+                            acp_sid,
+                            live.init_result.supports_close_session(),
+                            live.init_result.supports_delete_session(),
+                        ) => r,
+                        _ = shutdown_rx.changed() => {
+                            (false, BranchDisposalOutcome::SkippedUnsupported)
+                        }
+                    }
+                };
+                Self::finish_teardown_handles(vec![live], teardown_guard).await;
                 res
             }
-            (None, Some(mut live)) => {
-                live.client.close().await;
-                if let Some(mut child) = live.child.take() {
-                    child.kill_tree().await;
-                }
+            (None, Some(live)) => {
+                Self::finish_teardown_handles(vec![live], teardown_guard).await;
                 (false, BranchDisposalOutcome::SkippedUnsupported)
             }
             (Some(acp_sid), None) => match fallback_live_caps {
@@ -292,14 +302,5 @@ impl AcpdEngine {
         };
         self.emit_typed("session.branch.disposed", corr_id, &event);
         Some(event)
-    }
-}
-
-pub(super) async fn close_live_handle(handle: Option<LiveAgentHandle>) {
-    if let Some(mut live) = handle {
-        live.client.close().await;
-        if let Some(mut child) = live.child.take() {
-            child.kill_tree().await;
-        }
     }
 }

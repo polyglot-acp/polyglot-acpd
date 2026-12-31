@@ -209,3 +209,229 @@ async fn backstop_reaper_reaps_idle_and_error_sessions_and_shutdown_clears_appro
     // Clean shutdown tears down remaining live sessions AND clears pending approvals/hooks.
     shutdown_and_assert_paired(&engine, &factory, "backstop_reaper_shutdown").await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_joins_in_flight_teardowns_and_respects_join_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/antigravity.yaml"),
+        "antigravity.yaml",
+    )
+    .expect("load antigravity manifest");
+
+    // 1. Shutdown blocks until an in-flight teardown guard drops, then completes immediately.
+    let (factory, _) = ChaosTransportFactory::new(vec![], true);
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-teardown-join".to_string(),
+            node_name: "TeardownJoinNode".to_string(),
+            node_kind: NodeKind::AcpdDaemon,
+            manifests: vec![manifest.clone()],
+            coalesce_window_ms: 4,
+            runtime: RuntimeConfig {
+                timeouts: TimeoutBudget {
+                    shutdown_teardown_join: Duration::from_secs(5),
+                    ..TimeoutBudget::default()
+                },
+                idle_reaper: IdleReaperConfig {
+                    enabled: false,
+                    ..IdleReaperConfig::default()
+                },
+                ..RuntimeConfig::default()
+            },
+            ..EngineConfig::default()
+        },
+        factory,
+    )
+    .await
+    .unwrap();
+
+    let guard = engine.begin_in_flight_teardown();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_task = Arc::clone(&done);
+    let engine_task = engine.clone();
+    let shutdown_handle = tokio::spawn(async move {
+        engine_task.shutdown().await;
+        done_task.store(true, Ordering::Release);
+    });
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !done.load(Ordering::Acquire),
+        "shutdown() must wait while an in-flight teardown guard is still active"
+    );
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_millis(50), shutdown_handle)
+        .await
+        .expect("shutdown should finish immediately once teardown guard drops")
+        .expect("shutdown task panicked");
+    assert!(done.load(Ordering::Acquire));
+
+    // 2. Shutdown never hangs forever if an in-flight teardown exceeds `shutdown_teardown_join`.
+    let (factory2, _) = ChaosTransportFactory::new(vec![], true);
+    let engine2 = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            node_id: "node-teardown-timeout".to_string(),
+            node_name: "TeardownTimeoutNode".to_string(),
+            node_kind: NodeKind::AcpdDaemon,
+            manifests: vec![manifest],
+            coalesce_window_ms: 4,
+            runtime: RuntimeConfig {
+                timeouts: TimeoutBudget {
+                    shutdown_teardown_join: Duration::from_millis(200),
+                    ..TimeoutBudget::default()
+                },
+                idle_reaper: IdleReaperConfig {
+                    enabled: false,
+                    ..IdleReaperConfig::default()
+                },
+                ..RuntimeConfig::default()
+            },
+            ..EngineConfig::default()
+        },
+        factory2,
+    )
+    .await
+    .unwrap();
+
+    let _leaked_guard = engine2.begin_in_flight_teardown();
+    let start = tokio::time::Instant::now();
+    engine2.shutdown().await;
+    assert!(
+        start.elapsed() >= Duration::from_millis(200),
+        "shutdown should wait up to the bounded join budget"
+    );
+}
+
+struct GrandchildProcessTransportFactory {
+    inner: Arc<ChaosTransportFactory>,
+}
+
+impl AgentTransportFactory for GrandchildProcessTransportFactory {
+    fn connect<'a>(
+        &'a self,
+        manifest: &'a ProviderManifest,
+        working_dir: &'a str,
+        env_overrides: &'a BTreeMap<String, String>,
+    ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>> {
+        let inner = Arc::clone(&self.inner);
+        let dir = PathBuf::from(working_dir);
+        Box::pin(async move {
+            let mut connected = inner.connect(manifest, working_dir, env_overrides).await?;
+            let child = crate::process::spawn_test_grandchild(&dir).await?;
+            connected.child = Some(child);
+            Ok(connected)
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_disconnect_and_shutdown_releases_grandchild_cwd_30_of_30() {
+    let manifest = load_provider_manifest_str(
+        include_str!("../../../../../spec/providers/antigravity.yaml"),
+        "antigravity.yaml",
+    )
+    .expect("load antigravity manifest");
+
+    for round in 0..30 {
+        let tmp = std::env::temp_dir().join(format!(
+            "acpd_concurrent_teardown_round_{round}_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let (chaos, _) = ChaosTransportFactory::new(
+            vec![ChaosBehavior::Healthy {
+                advertise_compact_rpc: false,
+            }],
+            true,
+        );
+        let factory = Arc::new(GrandchildProcessTransportFactory { inner: chaos });
+        let engine = AcpdEngine::with_transport_factory(
+            EngineConfig {
+                node_id: format!("node-concurrent-{round}"),
+                node_name: "ConcurrentTeardownNode".to_string(),
+                node_kind: NodeKind::Desktop,
+                manifests: vec![manifest.clone()],
+                coalesce_window_ms: 4,
+                runtime: RuntimeConfig {
+                    idle_reaper: IdleReaperConfig {
+                        enabled: false,
+                        ..IdleReaperConfig::default()
+                    },
+                    ..RuntimeConfig::default()
+                },
+                ..EngineConfig::default()
+            },
+            factory,
+        )
+        .await
+        .expect("create engine");
+        let mut rx = engine.subscribe_events();
+
+        let sid = format!("sess-teardown-{round}");
+        send_cmd(
+            &engine,
+            &format!("create-{round}"),
+            "session.create",
+            json!({
+                "sessionId": sid,
+                "agentId": "agy",
+                "workspacePath": tmp.to_string_lossy(),
+            }),
+        )
+        .await;
+        send_cmd(
+            &engine,
+            &format!("prompt-{round}"),
+            "prompt.send",
+            json!({
+                "sessionId": sid,
+                "prompt": "spawn grandchild",
+            }),
+        )
+        .await;
+        wait_for_status(&mut rx, &sid, SessionStatus::Idle).await;
+
+        // Race `session.disconnect(evict: true)` directly against `engine.shutdown()`.
+        let disc_engine = engine.clone();
+        let disc_sid = sid.clone();
+        let disc_id = format!("disc-{round}");
+        let disc_task = tokio::spawn(async move {
+            send_cmd(
+                &disc_engine,
+                &disc_id,
+                "session.disconnect",
+                json!({ "sessionId": disc_sid, "evict": true }),
+            )
+            .await;
+        });
+        if round % 2 == 0 {
+            // Yield once so disconnect has a strong chance to remove the session from `sessions`
+            // and enter lock-free `kill_tree()` right as `shutdown()` starts.
+            tokio::task::yield_now().await;
+        }
+        engine.shutdown().await;
+        // Verify Layer 2 directly BEFORE awaiting `disc_task`: `engine.shutdown()` itself must
+        // have waited for all in-flight teardowns to release the grandchild CWD.
+        assert_eq!(
+            engine
+                .inner
+                .in_flight_teardowns
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "round {round}: shutdown returned with in_flight_teardowns > 0"
+        );
+        // Immediate directory deletion with zero retries and zero sleeps.
+        std::fs::remove_dir_all(&tmp).unwrap_or_else(|err| {
+            panic!(
+                "round {round}: immediate remove_dir_all failed after concurrent disconnect+shutdown: {err} (raw_os_error={:?})",
+                err.raw_os_error()
+            )
+        });
+        disc_task.await.expect("disconnect task panicked");
+    }
+}

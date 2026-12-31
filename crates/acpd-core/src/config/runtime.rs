@@ -15,6 +15,8 @@ pub struct TimeoutBudget {
     pub summary_ephemeral: Duration,
     /// Grace window for `session/close` + `session/delete` during terminal branch or fork disposal.
     pub upstream_disposal: Duration,
+    /// Bounded wait for in-flight child process-tree teardowns during [`AcpdEngine::shutdown`].
+    pub shutdown_teardown_join: Duration,
     /// Post-prompt channel drain window allowing buffered fork/ephemeral chunks to flush cleanly.
     pub stream_drain_grace: Duration,
     /// Minimum floor applied to provider manifest `connect_timeout_secs` during ACP `initialize`.
@@ -65,6 +67,7 @@ impl Default for TimeoutBudget {
             summary_fork: Duration::from_secs(20),
             summary_ephemeral: Duration::from_secs(25),
             upstream_disposal: Duration::from_secs(3),
+            shutdown_teardown_join: Duration::from_secs(6),
             stream_drain_grace: Duration::from_millis(120),
             min_connect_init: Duration::from_secs(5),
             session_setup: Duration::from_secs(30),
