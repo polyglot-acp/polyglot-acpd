@@ -2199,8 +2199,8 @@ fn host_maintenance_turn_contract_schema_and_catalog_projection() {
     });
     validate_against_schema(&schema, &schema, &prompt_env, "prompt.send.turnMeta")
         .expect("prompt.send with turnMeta must validate against schema");
-    let parsed_req: PromptSendRequest =
-        serde_json::from_value(prompt_env["payload"].clone()).expect("deserialize PromptSendRequest");
+    let parsed_req: PromptSendRequest = serde_json::from_value(prompt_env["payload"].clone())
+        .expect("deserialize PromptSendRequest");
     assert_eq!(
         parsed_req.turn_meta.as_ref().map(|m| m.origin),
         Some(TurnOrigin::Host)
@@ -2222,9 +2222,9 @@ fn host_maintenance_turn_contract_schema_and_catalog_projection() {
 
     let host_meta = HostTurnMeta {
         origin: TurnOrigin::Host,
-        presentation: None, // resolves to Pill
+        presentation: None,             // resolves to Pill
         touch_activity_timestamp: None, // resolves to false
-        host_turn_id: None, // resolves to UserPrompt.id
+        host_turn_id: None,             // resolves to UserPrompt.id
         pill_meta: Some(HostTurnPillMeta {
             label: "Distilled knowledge".to_string(),
             icon: Some("sparkle".to_string()),
@@ -2345,12 +2345,10 @@ fn host_maintenance_turn_contract_schema_and_catalog_projection() {
     }
     .sanitize_bounds();
     assert!(unsanitized.pill_meta.is_none());
-    assert!(
-        unsanitized
-            .host_turn_id
-            .as_deref()
-            .is_some_and(|s| s.len() <= acpd_core::hub::MAX_HOST_TURN_ID_BYTES)
-    );
+    assert!(unsanitized
+        .host_turn_id
+        .as_deref()
+        .is_some_and(|s| s.len() <= acpd_core::hub::MAX_HOST_TURN_ID_BYTES));
     assert_eq!(state.entries.len(), 4);
     let expected_host_turn_id = match &state.entries[0] {
         TranscriptEntry::UserPrompt { id, .. } => id.clone(),

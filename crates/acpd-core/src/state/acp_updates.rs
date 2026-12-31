@@ -211,10 +211,11 @@ impl SessionState {
                         })
                         .count();
                     let first_prompt_fallback = self.entries.iter().find_map(|e| match e {
-                        TranscriptEntry::UserPrompt { text, turn_meta, .. }
-                            if !turn_meta
-                                .as_ref()
-                                .is_some_and(crate::hub::HostTurnMeta::is_host) =>
+                        TranscriptEntry::UserPrompt {
+                            text, turn_meta, ..
+                        } if !turn_meta
+                            .as_ref()
+                            .is_some_and(crate::hub::HostTurnMeta::is_host) =>
                         {
                             derive_prompt_fallback_title(text)
                         }
