@@ -4,10 +4,19 @@
 //! `acpd-ffi` persistence events (`TranscriptEntry`, `SessionSnapshotEvent`, `SessionDelta`)
 //! completely untouched.
 
-use std::collections::{BTreeMap, HashMap};
+mod assets;
+mod diff_summary;
+mod portal;
+mod wire_budget;
 
-use serde::Serialize;
-use serde_json::{json, Map, Value};
+pub use assets::{dedup_raw_output_exact_images, resolve_entry_asset, ResolvedEntryAsset};
+pub use wire_budget::{
+    EnvelopeShell, DEFAULT_CATALOG_PAGE_MAX_ENTRIES, HARD_CATALOG_PAGE_MAX_ENTRIES,
+};
+
+use std::collections::HashMap;
+
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::acp::{ContentBlock, ToolCallContent, ToolCallStatus};
@@ -15,77 +24,21 @@ use crate::hub::{
     ApprovalKind, ApprovalRequestedEvent, CatalogDeltaOp, CatalogEntry, CatalogPageCursor,
     CatalogQueuedPromptItem, CatalogSessionBranchPeekResult, CatalogSessionDelta,
     CatalogSessionSnapshot, DetailKind, DetailPageCursor, DetailPageItem, DetailPartSummary,
-    DetailTarget, DetailTextEncoding, DiffTextSection, DiffTextSlice, EntryAssetSource, Envelope,
+    DetailTarget, DetailTextEncoding, DiffTextSection, DiffTextSlice, EntryAssetSource,
     LandedTraceCatalogEntry, PaginatedApprovalRequestedEvent, PaginatedPendingPermissionPayload,
     PendingPermissionPayload, QueuedPromptRecord, SessionDelta, SessionEntriesPageResult,
-    SessionEntryDetailResult, SessionPortalAction, SessionPortalBranchRef, SessionPortalMeta,
-    SessionPortalOutcome, SessionSnapshotEvent, TextByteSlice, ToolCallKind, ToolFileChangeSummary,
-    ToolOutputOrigin, TranscriptDeltaOp, TranscriptEntry, MAX_WIRE_PAGE_BYTES,
-    SNAPSHOT_MIN_ENTRIES_BUDGET_BYTES,
+    SessionEntryDetailResult, SessionSnapshotEvent, TextByteSlice, ToolCallKind,
+    ToolFileChangeSummary, ToolOutputOrigin, TranscriptDeltaOp, TranscriptEntry,
+    MAX_WIRE_PAGE_BYTES, SNAPSHOT_MIN_ENTRIES_BUDGET_BYTES,
 };
 use crate::transfer::{base64_decoded_byte_size, sha256_base64_hex_and_size, Sha256};
 
+use diff_summary::{aggregate_touched_files, count_diff_lines, extract_changed_files};
+use portal::{extract_canonical_tool_name, project_session_portal};
+use wire_budget::{align_char_boundary_up, binary_search_forward_end};
+
 /// Maximum number of running/settled entries tracked in [`CatalogProjectionState`] memory.
 const MAX_TRACKED_ENTRIES: usize = 4_096;
-
-/// Default maximum catalog entries returned per `session.entries.page` response.
-pub const DEFAULT_CATALOG_PAGE_MAX_ENTRIES: u32 = 80;
-
-/// Hard ceiling on `maxEntries` per `session.entries.page` response.
-pub const HARD_CATALOG_PAGE_MAX_ENTRIES: u32 = 200;
-
-/// Envelope metadata shell used to compute exact outer `Envelope` UTF-8 wire byte sizes.
-#[derive(Debug, Clone)]
-pub struct EnvelopeShell {
-    /// Envelope `id` string.
-    pub id: String,
-    /// Envelope `type` string (e.g. `"session.snapshot"`, `"session.entries.page.result"`).
-    pub message_type: String,
-    /// Envelope UTC RFC 3339 `timestamp`.
-    pub timestamp: String,
-    /// Optional owning `nodeId`.
-    pub node_id: Option<String>,
-    /// Optional request `correlationId`.
-    pub correlation_id: Option<String>,
-}
-
-impl EnvelopeShell {
-    /// Wraps `payload` in an [`Envelope`] matching this shell's header fields.
-    pub fn wrap<P: Serialize>(&self, payload: &P) -> Envelope {
-        let mut env = Envelope::new(
-            self.id.clone(),
-            self.message_type.clone(),
-            self.timestamp.clone(),
-            serde_json::to_value(payload).unwrap_or(Value::Null),
-        );
-        env.node_id = self.node_id.clone();
-        env.correlation_id = self.correlation_id.clone();
-        env
-    }
-
-    /// Returns the exact serialized UTF-8 byte length of the outer [`Envelope`] wrapping `payload`.
-    pub fn encoded_len<P: Serialize>(&self, payload: &P) -> usize {
-        let env = self.wrap(payload);
-        serde_json::to_vec(&env)
-            .map(|v| v.len())
-            .unwrap_or(usize::MAX)
-    }
-}
-
-/// Extracted binary image metadata and source base64 located inside a transcript entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedEntryAsset {
-    /// Deterministic per-entry asset identifier (e.g. `"img-0"`).
-    pub asset_id: String,
-    /// Image MIME type (e.g. `"image/png"`).
-    pub mime_type: String,
-    /// Raw RFC 4648 base64 string stored in memory.
-    pub base64_data: String,
-    /// Exact decoded binary byte length.
-    pub byte_size: u64,
-    /// 64-hex lowercase SHA-256 digest of the decoded binary bytes (used as HTTP `ETag`).
-    pub sha256: String,
-}
 
 #[derive(Debug, Clone)]
 struct TrackedPart {
@@ -1783,42 +1736,6 @@ pub enum DetailSourceRef<'a> {
     Approval(&'a ApprovalRequestedEvent),
 }
 
-/// Locates a binary image asset (`asset_id` such as `"img-0"`) inside a [`TranscriptEntry`]
-/// (or nested `landedTrace` item) and computes its decoded byte size & SHA-256 ETag using
-/// constant `64 KiB` RAM (`ADR 0007 §4.6`).
-pub fn resolve_entry_asset(
-    entry: &TranscriptEntry,
-    asset_id: &str,
-) -> Result<ResolvedEntryAsset, crate::hub::CatalogErrorCode> {
-    let TranscriptEntry::ToolCall { content, .. } = entry else {
-        return Err(crate::hub::CatalogErrorCode::AssetNotFound);
-    };
-    let mut img_idx = 0usize;
-    for block in content {
-        if let ToolCallContent::Content {
-            content: ContentBlock::Image {
-                data, mime_type, ..
-            },
-        } = block
-        {
-            let cur_id = format!("img-{img_idx}");
-            img_idx += 1;
-            if cur_id == asset_id {
-                let (sha256, byte_size) = sha256_base64_hex_and_size(data)
-                    .map_err(|_| crate::hub::CatalogErrorCode::InvalidPayload)?;
-                return Ok(ResolvedEntryAsset {
-                    asset_id: cur_id,
-                    mime_type: sanitize_http_mime_type(mime_type),
-                    base64_data: data.clone(),
-                    byte_size,
-                    sha256,
-                });
-            }
-        }
-    }
-    Err(crate::hub::CatalogErrorCode::AssetNotFound)
-}
-
 // ============================================================================
 // Internal Part Extraction, Deduplication, Portal Projection & UTF-8 Slicing
 // ============================================================================
@@ -2681,21 +2598,6 @@ fn extract_approval_parts(
     }
 }
 
-fn sanitize_http_mime_type(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty()
-        && trimmed.len() <= 128
-        && !trimmed
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
-        && trimmed.contains('/')
-    {
-        trimmed.to_string()
-    } else {
-        "application/octet-stream".to_string()
-    }
-}
-
 fn slice_text_part_forward<F, B>(
     text: &str,
     offset: usize,
@@ -2894,35 +2796,6 @@ fn extract_permission_changed_files(perm: &PendingPermissionPayload) -> Vec<Tool
     extract_changed_files(&content)
 }
 
-/// Replaces any `Value::String(s)` inside `raw_output` that byte-matches an extracted
-/// `ContentBlock::Image.data` with `{"$polyglotAssetRef": "<assetId>"}` (`ADR 0007 §2.1`).
-/// Strictly exact byte equality — zero heuristic sniffing.
-pub fn dedup_raw_output_exact_images(value: &Value, exact_map: &HashMap<&str, String>) -> Value {
-    match value {
-        Value::String(s) => {
-            if let Some(asset_id) = exact_map.get(s.as_str()) {
-                json!({ "$polyglotAssetRef": asset_id })
-            } else {
-                Value::String(s.clone())
-            }
-        }
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| dedup_raw_output_exact_images(item, exact_map))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), dedup_raw_output_exact_images(v, exact_map));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 fn encode_detail_value(val: &Value) -> (DetailTextEncoding, String) {
     match val {
         Value::String(s) => (DetailTextEncoding::Text, s.clone()),
@@ -2958,92 +2831,6 @@ fn summarize_parts(parts: &[RawDetailPart]) -> Vec<DetailPartSummary> {
         .collect()
 }
 
-fn extract_changed_files(content: &[ToolCallContent]) -> Vec<ToolFileChangeSummary> {
-    let mut out = Vec::new();
-    for block in content {
-        if let ToolCallContent::Diff {
-            path,
-            old_text,
-            new_text,
-        } = block
-        {
-            let (added_lines, removed_lines) = count_diff_lines(old_text.as_deref(), new_text);
-            let is_deleted = old_text.is_some() && new_text.is_empty();
-            out.push(ToolFileChangeSummary {
-                path: path.clone(),
-                added_lines,
-                removed_lines,
-                is_deleted,
-            });
-        }
-    }
-    out
-}
-
-fn aggregate_touched_files(entries: &[TranscriptEntry]) -> Vec<ToolFileChangeSummary> {
-    let mut by_path: BTreeMap<String, ToolFileChangeSummary> = BTreeMap::new();
-    for entry in entries {
-        if let TranscriptEntry::ToolCall { content, .. } = entry {
-            for change in extract_changed_files(content) {
-                let agg =
-                    by_path
-                        .entry(change.path.clone())
-                        .or_insert_with(|| ToolFileChangeSummary {
-                            path: change.path.clone(),
-                            added_lines: 0,
-                            removed_lines: 0,
-                            is_deleted: false,
-                        });
-                agg.added_lines = agg.added_lines.saturating_add(change.added_lines);
-                agg.removed_lines = agg.removed_lines.saturating_add(change.removed_lines);
-                agg.is_deleted = change.is_deleted;
-            }
-        }
-    }
-    by_path.into_values().collect()
-}
-
-fn count_diff_lines(old_text: Option<&str>, new_text: &str) -> (u32, u32) {
-    let old_lines: Vec<&str> = old_text.map(|s| s.lines().collect()).unwrap_or_default();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-    if old_lines.is_empty() {
-        return (new_lines.len() as u32, 0);
-    }
-    if new_lines.is_empty() {
-        return (0, old_lines.len() as u32);
-    }
-    // Strip common prefix and suffix for O(N) accurate added/removed line estimation.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut old_end = old_lines.len();
-    let mut new_end = new_lines.len();
-    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
-        old_end -= 1;
-        new_end -= 1;
-    }
-    let mut old_counts: HashMap<&str, usize> = HashMap::new();
-    for line in &old_lines[prefix..old_end] {
-        *old_counts.entry(*line).or_insert(0) += 1;
-    }
-    let mut added = 0u32;
-    for line in &new_lines[prefix..new_end] {
-        if let Some(cnt) = old_counts.get_mut(*line) {
-            if *cnt > 0 {
-                *cnt -= 1;
-                continue;
-            }
-        }
-        added = added.saturating_add(1);
-    }
-    let removed: u32 = old_counts.values().map(|&c| c as u32).sum();
-    (added, removed)
-}
-
 fn project_queued_prompt(rec: &QueuedPromptRecord) -> CatalogQueuedPromptItem {
     let created_at_ms = rec.created_at_ms.unwrap_or_else(|| {
         rec.created_at
@@ -3075,136 +2862,6 @@ fn compute_duration_ms(started_at: &str, completed_at: Option<&str>) -> Option<u
     let end_dt = chrono::DateTime::parse_from_rfc3339(end).ok()?;
     let diff = end_dt.signed_duration_since(start_dt).num_milliseconds();
     u64::try_from(diff.max(0)).ok()
-}
-
-/// Extracts canonical tool name from Polyglot's first-party MCP contract (`call_mcp_tool`
-/// wrapper `ToolName`, MCP `tools/call` `name`, or exact canonical `polyglot_*` tool title).
-fn extract_canonical_tool_name(raw_input: Option<&Value>, title: &str) -> Option<String> {
-    if let Some(obj) = raw_input.and_then(Value::as_object) {
-        if let Some(name) = obj
-            .get("ToolName")
-            .or_else(|| obj.get("name"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(name.to_string());
-        }
-    }
-    let trimmed = title.trim();
-    if trimmed.starts_with("polyglot_") && !trimmed.contains(char::is_whitespace) {
-        return Some(trimmed.to_string());
-    }
-    None
-}
-
-/// Projects strongly-typed [`SessionPortalMeta`] from Polyglot's first-party `polyglot_app`
-/// MCP contract (`ADR 0007 §3.1, §4.2`).
-fn project_session_portal(
-    tool_name: Option<&str>,
-    status: ToolCallStatus,
-    raw_input: Option<&Value>,
-    raw_output: Option<&Value>,
-) -> Option<SessionPortalMeta> {
-    let name = tool_name?;
-    let action = match name {
-        "polyglot_create_session" => SessionPortalAction::CreateSession,
-        "polyglot_send_to_session" => SessionPortalAction::SendToSession,
-        "polyglot_read_session" => SessionPortalAction::ReadSession,
-        "polyglot_read_session_diffs" => SessionPortalAction::ReadSessionDiffs,
-        "polyglot_branch_fanout" => SessionPortalAction::BranchFanout,
-        "polyglot_branch_peek" => SessionPortalAction::BranchPeek,
-        "polyglot_branch_return" => SessionPortalAction::BranchReturn,
-        _ => return None,
-    };
-
-    // Unwrap `call_mcp_tool` `{ Arguments: { ... } }` if present.
-    let args = raw_input.and_then(Value::as_object).and_then(|obj| {
-        obj.get("Arguments")
-            .and_then(Value::as_object)
-            .or(Some(obj))
-    });
-    let out_obj = raw_output.and_then(Value::as_object);
-
-    let outcome = match status {
-        ToolCallStatus::Pending | ToolCallStatus::InProgress => SessionPortalOutcome::Pending,
-        ToolCallStatus::Failed => SessionPortalOutcome::Failed,
-        ToolCallStatus::Completed => {
-            let status_str = out_obj
-                .and_then(|o| {
-                    o.get("outcome")
-                        .or_else(|| o.get("status"))
-                        .and_then(Value::as_str)
-                })
-                .map(|s| s.trim().to_ascii_lowercase());
-            match status_str.as_deref() {
-                Some("dispatched") => SessionPortalOutcome::Dispatched,
-                Some("queued") => SessionPortalOutcome::Queued,
-                Some("denied") => SessionPortalOutcome::Denied,
-                Some("failed" | "error") => SessionPortalOutcome::Failed,
-                _ => SessionPortalOutcome::Ok,
-            }
-        }
-    };
-
-    let str_field = |obj: Option<&Map<String, Value>>, key: &str| -> Option<String> {
-        obj?.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-    };
-
-    let target_session_id =
-        str_field(out_obj, "sessionId").or_else(|| str_field(args, "sessionId"));
-    let target_node_id = str_field(out_obj, "nodeId").or_else(|| str_field(args, "nodeId"));
-    let target_node_name = str_field(out_obj, "nodeName").or_else(|| str_field(args, "nodeName"));
-    let target_title = str_field(out_obj, "title").or_else(|| str_field(args, "title"));
-    let branch_id = str_field(out_obj, "branchId")
-        .or_else(|| str_field(args, "branchId"))
-        .or_else(|| str_field(args, "readBranchId"));
-
-    let mut branches = Vec::new();
-    if let Some(arr) = out_obj
-        .and_then(|o| o.get("branches"))
-        .and_then(Value::as_array)
-    {
-        for b in arr {
-            if let Some(bo) = b.as_object() {
-                if let Some(bid) = bo
-                    .get("branchId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    branches.push(SessionPortalBranchRef {
-                        branch_id: bid.to_string(),
-                        agent_profile_id: bo
-                            .get("agentProfileId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        title: bo.get("title").and_then(Value::as_str).map(str::to_string),
-                    });
-                }
-            }
-        }
-    }
-
-    let diff_count = out_obj
-        .and_then(|o| o.get("diffCount").and_then(Value::as_u64))
-        .and_then(|n| u32::try_from(n).ok());
-
-    Some(SessionPortalMeta {
-        action,
-        outcome,
-        target_session_id,
-        target_node_id,
-        target_node_name,
-        target_title,
-        branch_id,
-        branches,
-        diff_count,
-    })
 }
 
 fn entry_id(entry: &TranscriptEntry) -> &str {
@@ -3522,61 +3179,4 @@ fn expand_oversized_delta_op(
         }
         other => out.push(other),
     }
-}
-
-/// Binary-searches the largest valid UTF-8 `end > start` in `text` for which `fits(end, end == text.len())` holds.
-fn binary_search_forward_end<F>(text: &str, start: usize, fits: F) -> Option<(usize, bool)>
-where
-    F: Fn(usize, bool) -> bool,
-{
-    if start >= text.len() {
-        return fits(start, true).then_some((start, true));
-    }
-    let mut lo = start;
-    let mut hi = text.len();
-    let mut best: Option<usize> = None;
-
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let aligned = align_char_boundary_down(text, mid, lo);
-        if aligned <= lo {
-            // `mid` fell inside the UTF-8 scalar immediately following `lo`.
-            // Probe that single scalar; if it fits, advance `lo`, otherwise we found the exact maximum.
-            let next_char = text[lo..]
-                .chars()
-                .next()
-                .map(|c| lo + c.len_utf8())
-                .unwrap_or(text.len());
-            if next_char <= hi && fits(next_char, next_char == text.len()) {
-                best = Some(next_char);
-                lo = next_char;
-                continue;
-            }
-            break;
-        }
-        if fits(aligned, aligned == text.len()) {
-            best = Some(aligned);
-            lo = aligned;
-        } else {
-            hi = aligned.saturating_sub(1);
-        }
-    }
-
-    best.map(|end| (end, end == text.len()))
-}
-
-fn align_char_boundary_down(s: &str, mut idx: usize, floor: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > floor && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn align_char_boundary_up(s: &str, mut idx: usize, ceil: usize) -> usize {
-    let cap = ceil.min(s.len());
-    while idx < cap && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
