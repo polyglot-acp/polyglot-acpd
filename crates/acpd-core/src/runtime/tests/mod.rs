@@ -3,6 +3,7 @@ mod child_async_completion;
 mod compaction_and_estop;
 mod hook;
 mod liveness_invariants;
+mod prompt_contracts;
 mod protocol_ownership;
 mod resource_invariants;
 mod steering;
