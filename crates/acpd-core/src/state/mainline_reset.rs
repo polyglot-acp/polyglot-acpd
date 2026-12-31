@@ -15,7 +15,7 @@ use crate::hub::{
 
 use super::{
     derive_prompt_fallback_title, entry_branch_id, entry_id_of, entry_is_detached,
-    is_placeholder_title, set_entry_detached, SessionState,
+    entry_subagent_id, is_placeholder_title, set_entry_detached, SessionState,
 };
 
 /// Failure modes when resetting canonical `main` back to an anchor entry (`ADR 0007 v2`).
@@ -164,7 +164,11 @@ impl SessionState {
         let active_main: Vec<&TranscriptEntry> = self
             .entries
             .iter()
-            .filter(|e| !entry_is_detached(e) && entry_branch_id(e).is_none())
+            .filter(|e| {
+                !entry_is_detached(e)
+                    && entry_branch_id(e).is_none()
+                    && entry_subagent_id(e).is_none()
+            })
             .collect();
         let Some(pos) = active_main
             .iter()
@@ -208,13 +212,16 @@ impl SessionState {
                 entry_id_of(e) == anchor_entry_id
                     && !entry_is_detached(e)
                     && entry_branch_id(e).is_none()
+                    && entry_subagent_id(e).is_none()
             })
             .ok_or_else(|| MainlineResetError::AnchorNotFound(anchor_entry_id.to_string()))?;
 
         if include_anchor {
-            let has_prior_active_mainline = self.entries[..anchor_pos]
-                .iter()
-                .any(|e| !entry_is_detached(e) && entry_branch_id(e).is_none());
+            let has_prior_active_mainline = self.entries[..anchor_pos].iter().any(|e| {
+                !entry_is_detached(e)
+                    && entry_branch_id(e).is_none()
+                    && entry_subagent_id(e).is_none()
+            });
             if !has_prior_active_mainline {
                 return Err(MainlineResetError::CannotResetFirstTurn(
                     anchor_entry_id.to_string(),
@@ -361,6 +368,7 @@ impl SessionState {
             detached_branch_previous_statuses: detached_branch_prev,
             unlanded_branches,
         });
+        self.reconcile_subagents_from_entries(false);
         self.refresh_branch_header_fields();
 
         Ok(MainlineResetOutcome {
@@ -429,6 +437,7 @@ impl SessionState {
         }
         self.mainline_epoch = new_epoch;
         self.header.updated_at = Some(now.to_string());
+        self.reconcile_subagents_from_entries(false);
         self.refresh_branch_header_fields();
 
         Some(MainlineUndoOutcome {

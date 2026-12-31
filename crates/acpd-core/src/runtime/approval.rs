@@ -546,7 +546,7 @@ impl AcpdEngine {
         kind: ApprovalResponderKind,
     ) {
         let event_for_emit = event.clone();
-        let registered = {
+        let rejected = {
             let mut map = self.inner.sessions.lock().await;
             let mut approvals = self.inner.approvals.lock().await;
             let can_register = if let Some(expected_cid) = expected_conn_id {
@@ -565,7 +565,11 @@ impl AcpdEngine {
                 true
             };
             if !can_register {
-                false
+                Some(PendingApprovalEntry {
+                    event,
+                    responder,
+                    kind,
+                })
             } else {
                 if let Some(sess) = map.get_mut(session_id) {
                     match event.kind {
@@ -593,10 +597,11 @@ impl AcpdEngine {
                         kind,
                     },
                 );
-                true
+                None
             }
         };
-        if !registered {
+        if let Some(stale) = rejected {
+            self.finish_cancelled_approvals(vec![stale]).await;
             return;
         }
         self.emit_approval_requested(&event_for_emit);

@@ -260,6 +260,8 @@ pub struct SemanticEventAggregator {
     background_tasks: BTreeMap<String, BackgroundTaskRecord>,
     background_tool_call_ids: BTreeSet<String>,
     orchestrated_task_ids: BTreeSet<String>,
+    inferred_subagent_task_ids: BTreeSet<String>,
+    explicit_subagent_task_ids: BTreeSet<String>,
     cancelled_background_ids: BTreeSet<String>,
     spoke_after_detach: BTreeSet<String>,
     saw_assistant_output_in_step: bool,
@@ -299,16 +301,18 @@ impl SemanticEventAggregator {
     }
 
     /// Number of currently running in-agent detached background tasks (excluding externally
-    /// orchestrated child sessions tracked via `upsert_background_task`).
+    /// orchestrated child sessions and provider-inferred in-turn subagents).
     ///
-    /// Foreground soft-yield must only consider in-agent background tools so running child
-    /// sessions never prematurely soft-yield the parent's own foreground turns.
+    /// Foreground soft-yield must only consider genuinely detached in-agent background work so
+    /// orchestrated child sessions and synchronous in-turn AGY subagents never prematurely
+    /// soft-yield the parent's own foreground turns (`P0-1`).
     pub fn active_agent_background_count(&self) -> usize {
         self.background_tasks
             .iter()
             .filter(|(id, t)| {
                 t.status == BackgroundTaskStatus::Running
                     && !self.orchestrated_task_ids.contains(*id)
+                    && !self.inferred_subagent_task_ids.contains(*id)
             })
             .count()
     }
@@ -402,18 +406,24 @@ impl SemanticEventAggregator {
                 content,
                 raw_input,
                 is_background_meta,
+                subagent_id,
                 ..
-            } => self.handle_tool_call(
-                tool_call_id,
-                title,
-                kind.as_deref(),
-                *status,
-                locations,
-                content,
-                raw_input.as_ref(),
-                *is_background_meta,
-                now,
-            ),
+            } => {
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    return self.handle_subagent_tool_event(sub_id, now);
+                }
+                self.handle_tool_call(
+                    tool_call_id,
+                    title,
+                    kind.as_deref(),
+                    *status,
+                    locations,
+                    content,
+                    raw_input.as_ref(),
+                    *is_background_meta,
+                    now,
+                )
+            }
             ParsedSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 title,
@@ -423,18 +433,42 @@ impl SemanticEventAggregator {
                 content,
                 raw_input,
                 is_background_meta,
+                subagent_id,
                 ..
-            } => self.handle_tool_call_update(
-                tool_call_id,
-                title.as_deref(),
-                kind.as_deref(),
-                *status,
-                locations.as_deref(),
-                content.as_deref(),
-                raw_input.as_ref(),
-                *is_background_meta,
-                now,
-            ),
+            } => {
+                if let Some(sub_id) = subagent_id.as_deref() {
+                    return self.handle_subagent_tool_event(sub_id, now);
+                }
+                self.handle_tool_call_update(
+                    tool_call_id,
+                    title.as_deref(),
+                    kind.as_deref(),
+                    *status,
+                    locations.as_deref(),
+                    content.as_deref(),
+                    raw_input.as_ref(),
+                    *is_background_meta,
+                    now,
+                )
+            }
+            ParsedSessionUpdate::SubagentUpdate {
+                session_id,
+                title,
+                description,
+                state,
+                ..
+            } => {
+                let status = state
+                    .as_deref()
+                    .map(crate::hub::SubagentStatus::from_wire)
+                    .unwrap_or(crate::hub::SubagentStatus::Running);
+                let is_active = !status.is_terminal() && status != crate::hub::SubagentStatus::Idle;
+                let id = format!("subagent:{session_id}");
+                self.inferred_subagent_task_ids.remove(&id);
+                self.explicit_subagent_task_ids.insert(id);
+                let label = title.as_deref().or(description.as_deref());
+                self.handle_subagent_activity(session_id, label, is_active, state.as_deref(), now)
+            }
             ParsedSessionUpdate::StateUpdate { state, background } => {
                 let mut events = if let Some(items) = background {
                     self.reconcile_v2_background(items, now)
@@ -478,8 +512,10 @@ impl SemanticEventAggregator {
                 status.as_deref(),
                 now,
             ),
-            ParsedSessionUpdate::AgentMessageChunk { text, .. } => {
-                if !text.is_empty() {
+            ParsedSessionUpdate::AgentMessageChunk {
+                text, subagent_id, ..
+            } => {
+                if !text.is_empty() && subagent_id.is_none() {
                     self.saw_assistant_output_in_step = true;
                     for (id, task) in &self.background_tasks {
                         if task.status == BackgroundTaskStatus::Running
@@ -813,6 +849,47 @@ impl SemanticEventAggregator {
         events
     }
 
+    fn handle_subagent_tool_event(&mut self, subagent_id: &str, now: &str) -> Vec<SemanticEvent> {
+        let mut events = Vec::new();
+        if subagent_id.trim().is_empty() {
+            return events;
+        }
+        let task_id = format!("subagent:{subagent_id}");
+        if self.cancelled_background_ids.contains(&task_id) {
+            return events;
+        }
+        let is_explicit = self.explicit_subagent_task_ids.contains(&task_id);
+        if let Some(existing) = self.background_tasks.get_mut(&task_id) {
+            if existing.status != BackgroundTaskStatus::Running {
+                existing.status = BackgroundTaskStatus::Running;
+                if !is_explicit {
+                    self.inferred_subagent_task_ids.insert(task_id.clone());
+                }
+                self.background_dirty = true;
+                events.push(SemanticEvent::BackgroundTaskDetached {
+                    task: existing.clone(),
+                });
+            }
+        } else {
+            let task = BackgroundTaskRecord {
+                id: task_id.clone(),
+                tool_call_id: None,
+                title: subagent_id.to_string(),
+                kind: BackgroundTaskKind::Subagent,
+                status: BackgroundTaskStatus::Running,
+                started_at: Some(now.to_string()),
+                detail: None,
+            };
+            self.background_tasks.insert(task_id.clone(), task.clone());
+            if !is_explicit {
+                self.inferred_subagent_task_ids.insert(task_id);
+            }
+            self.background_dirty = true;
+            events.push(SemanticEvent::BackgroundTaskDetached { task });
+        }
+        events
+    }
+
     fn handle_subagent_activity(
         &mut self,
         subagent_id: &str,
@@ -826,6 +903,8 @@ impl SemanticEventAggregator {
             return events;
         }
         let id = format!("subagent:{subagent_id}");
+        self.inferred_subagent_task_ids.remove(&id);
+        self.explicit_subagent_task_ids.insert(id.clone());
         if is_active {
             if self.cancelled_background_ids.contains(&id) {
                 return events;
@@ -874,6 +953,16 @@ impl SemanticEventAggregator {
     /// Settles any lingering foreground tools on turn completion/cancellation while
     /// preserving detached background/scheduled/monitoring tasks across turns.
     pub fn on_turn_settled(&mut self, stop_reason: StopReason) -> Vec<SemanticEvent> {
+        self.on_turn_settled_with_yield(stop_reason, false)
+    }
+
+    /// Settles lingering foreground tools on turn settlement; preserves inferred subagent tasks
+    /// when `yielded_to_background == true` so soft-yield never marks active AGY subagents done (`P0-1`).
+    pub fn on_turn_settled_with_yield(
+        &mut self,
+        stop_reason: StopReason,
+        yielded_to_background: bool,
+    ) -> Vec<SemanticEvent> {
         self.saw_assistant_output_in_step = false;
         let mut events = Vec::new();
         if !self.active_foreground.is_empty() {
@@ -902,6 +991,31 @@ impl SemanticEventAggregator {
             self.batch_touched_paths.clear();
             self.batch_has_diffs = false;
         }
+        // Settle provider-inferred subagent background tasks (e.g. AGY flat-stream subagents)
+        // when the enclosing `session/prompt` turn completes or is cancelled so they never leak
+        // as phantom running tasks after `end_turn` (but preserve across soft background yields).
+        if !yielded_to_background {
+            let sub_terminal = if stop_reason == StopReason::Cancelled {
+                BackgroundTaskStatus::Stopped
+            } else {
+                BackgroundTaskStatus::Completed
+            };
+            let inferred_ids: Vec<String> =
+                self.inferred_subagent_task_ids.iter().cloned().collect();
+            for task_id in inferred_ids {
+                if let Some(task) = self.background_tasks.get_mut(&task_id) {
+                    if task.status == BackgroundTaskStatus::Running {
+                        task.status = sub_terminal;
+                        self.background_dirty = true;
+                        events.push(SemanticEvent::BackgroundTaskSettled {
+                            task_id: task_id.clone(),
+                            status: sub_terminal,
+                        });
+                    }
+                }
+                self.inferred_subagent_task_ids.remove(&task_id);
+            }
+        }
         events
     }
 
@@ -912,6 +1026,7 @@ impl SemanticEventAggregator {
         let mut events = self.on_turn_settled(StopReason::Cancelled);
         self.spoke_after_detach.clear();
         self.cancelled_background_ids.clear();
+        self.explicit_subagent_task_ids.clear();
         for (id, task) in &mut self.background_tasks {
             if task.status == BackgroundTaskStatus::Running
                 && !self.orchestrated_task_ids.contains(id)
@@ -1018,6 +1133,7 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1040,6 +1156,7 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1066,6 +1183,7 @@ mod tests {
                 terminal_output_delta: None,
                 terminal_exit_code: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1089,6 +1207,7 @@ mod tests {
                 terminal_output_delta: None,
                 terminal_exit_code: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1122,6 +1241,7 @@ mod tests {
                 raw_input: Some(json!({ "CronExpression": "*/5 * * * *", "Prompt": "check CI" })),
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1136,6 +1256,7 @@ mod tests {
                 raw_input: Some(json!({ "CommandLine": "npm run dev", "IsDaemon": true })),
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1150,6 +1271,7 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1203,6 +1325,7 @@ mod tests {
                 raw_input: None,
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1345,6 +1468,7 @@ mod tests {
                 text: "Parent reply".into(),
                 message_id: None,
                 phase: None,
+                subagent_id: None,
             },
             now,
         );
@@ -1392,6 +1516,7 @@ mod tests {
                 raw_input: Some(serde_json::json!({ "tool": "schedule", "cron": "*/5 * * * *" })),
                 raw_output: None,
                 is_background_meta: false,
+                subagent_id: None,
             },
             now,
         );
@@ -1404,5 +1529,106 @@ mod tests {
         )));
         assert_eq!(agg.active_background_count(), 1);
         assert_eq!(agg.background_tasks_snapshot()[0].id, "sess-child-1");
+    }
+
+    #[test]
+    fn subagent_tool_calls_never_pollute_foreground_or_spam_background_tasks() {
+        let now = "2026-12-31T16:30:00Z";
+        let mut agg = SemanticEventAggregator::default();
+
+        // Explicit standard ACP subagent announced via `subagent_update`.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::SubagentUpdate {
+                session_id: "std-sub-1".into(),
+                title: Some("Standard Worker".into()),
+                description: None,
+                state: Some("running".into()),
+                cwd: None,
+            },
+            now,
+        );
+
+        // 5 tool calls from an inferred AGY subagent + 3 from the explicit standard subagent.
+        for i in 0..5 {
+            let _ = agg.observe_update(
+                &ParsedSessionUpdate::ToolCall {
+                    tool_call_id: format!("4fe9b5d1-123e-4d54-b6f2-df6b3d67e931:call_{i}"),
+                    title: format!("Read file {i}"),
+                    kind: Some("read".into()),
+                    status: ToolCallStatus::InProgress,
+                    locations: vec![],
+                    content: vec![],
+                    raw_input: None,
+                    raw_output: None,
+                    is_background_meta: true,
+                    subagent_id: Some("4fe9b5d1-123e-4d54-b6f2-df6b3d67e931".into()),
+                },
+                now,
+            );
+        }
+        for i in 0..3 {
+            let _ = agg.observe_update(
+                &ParsedSessionUpdate::ToolCall {
+                    tool_call_id: format!("std_tc_{i}"),
+                    title: format!("Inspect {i}"),
+                    kind: Some("read".into()),
+                    status: ToolCallStatus::InProgress,
+                    locations: vec![],
+                    content: vec![],
+                    raw_input: None,
+                    raw_output: None,
+                    is_background_meta: true,
+                    subagent_id: Some("std-sub-1".into()),
+                },
+                now,
+            );
+        }
+
+        // Foreground must stay completely clean, background_tasks consolidates to 1 per subagent,
+        // and inferred AGY subagents MUST NOT count toward `active_agent_background_count()`
+        // so they never trigger premature foreground soft-yield (`P0-1`).
+        assert!(!agg.has_active_foreground_tools());
+        assert_eq!(agg.active_background_count(), 2);
+        assert_eq!(agg.active_agent_background_count(), 1);
+        assert!(agg.background_tool_call_ids().is_empty());
+
+        // Soft background yield preserves inferred subagent tasks (`P0-1`).
+        let soft = agg.on_turn_settled_with_yield(StopReason::EndTurn, true);
+        assert!(soft.is_empty());
+        assert_eq!(agg.active_background_count(), 2);
+
+        // On normal EndTurn, the inferred AGY subagent settles while the explicit ACP subagent stays Running.
+        let settled = agg.on_turn_settled(StopReason::EndTurn);
+        assert!(settled.iter().any(|e| matches!(
+            e,
+            SemanticEvent::BackgroundTaskSettled {
+                task_id,
+                status: BackgroundTaskStatus::Completed
+            } if task_id == "subagent:4fe9b5d1-123e-4d54-b6f2-df6b3d67e931"
+        )));
+        assert_eq!(agg.active_background_count(), 1);
+        assert_eq!(agg.background_tasks_snapshot()[0].id, "subagent:std-sub-1");
+
+        // Subsequent turn activity from the same inferred AGY subagent cleanly reactivates it (`P0-1`).
+        let reactivated = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "4fe9b5d1-123e-4d54-b6f2-df6b3d67e931:call_99".into(),
+                title: "Read follow-up".into(),
+                kind: Some("read".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: true,
+                subagent_id: Some("4fe9b5d1-123e-4d54-b6f2-df6b3d67e931".into()),
+            },
+            now,
+        );
+        assert!(reactivated
+            .iter()
+            .any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
+        assert_eq!(agg.active_background_count(), 2);
+        assert_eq!(agg.active_agent_background_count(), 1);
     }
 }

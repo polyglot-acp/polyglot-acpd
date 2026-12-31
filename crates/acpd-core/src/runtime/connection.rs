@@ -91,6 +91,7 @@ impl AcpdEngine {
                 .filter(|e| {
                     !crate::reducer::entry_is_detached(e)
                         && crate::reducer::entry_branch_id(e).is_none()
+                        && crate::reducer::entry_subagent_id(e).is_none()
                 })
                 .cloned()
                 .collect();
@@ -726,7 +727,13 @@ impl AcpdEngine {
                             else {
                                 continue;
                             };
-                            let parsed = parse_session_update(&notif.update);
+                            let mut parsed = parse_session_update(&notif.update);
+                            // Normalize Antigravity's flat-stream `<uuid>:call_...` subagent
+                            // tool calls inside the provider boundary (`PLG-25`).
+                            if manifest.provider_kind == crate::hub::AgentProviderKind::Antigravity
+                            {
+                                crate::providers::agy::normalize_flat_subagent_update(&mut parsed);
+                            }
                             type BoundaryCancelTarget = (
                                 AcpClient,
                                 String,
@@ -750,8 +757,47 @@ impl AcpdEngine {
                                             continue;
                                         }
                                     }
-                                    // During Tier-2 `session/load`, suppress replayed chat entries that
-                                    // are already hydrated while still accepting metadata/config.
+                                    // Standard ACP Subagent Sessions routing (`PLG-24`):
+                                    // Isolate updates carrying a child `sessionId` distinct from
+                                    // the live mainline `acp_session_id` so child thoughts, prose,
+                                    // usage, plans, and turn boundaries never pollute parent state.
+                                    // Gated on `sess.live.is_some()` so early notifications during
+                                    // Tier-3 `session/new` reconnect before `apply_session_new`
+                                    // are never misrouted against a stale `acp_session_id` (`P1-2`).
+                                    let notif_sid = notif.session_id.trim();
+                                    let is_child_subagent_stream = sess.live.is_some()
+                                        && !notif_sid.is_empty()
+                                        && sess.state.acp_session_id.as_deref().is_some_and(
+                                            |main_sid| {
+                                                let main_sid = main_sid.trim();
+                                                !main_sid.is_empty() && main_sid != notif_sid
+                                            },
+                                        );
+                                    if is_child_subagent_stream {
+                                        match &mut parsed {
+                                            crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
+                                            | crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
+                                            | crate::acp::ParsedSessionUpdate::ToolCall { .. }
+                                            | crate::acp::ParsedSessionUpdate::ToolCallUpdate { .. } => {
+                                                parsed.attach_child_subagent_id(notif_sid);
+                                            }
+                                            crate::acp::ParsedSessionUpdate::SubagentUpdate {
+                                                session_id: inner_sid,
+                                                ..
+                                            } => {
+                                                if inner_sid.trim().is_empty() {
+                                                    *inner_sid = notif_sid.to_string();
+                                                }
+                                            }
+                                            crate::acp::ParsedSessionUpdate::SessionMessage { .. }
+                                            | crate::acp::ParsedSessionUpdate::SessionMessageChunk { .. } => {}
+                                            _ => {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    // During Tier-2 `session/load`, suppress replayed chat entries and
+                                    // subagent lifecycle replays while still accepting metadata/config.
                                     if sess.replaying_load
                                         && matches!(
                                             parsed,
@@ -759,6 +805,8 @@ impl AcpdEngine {
                                                 | crate::acp::ParsedSessionUpdate::AgentThoughtChunk { .. }
                                                 | crate::acp::ParsedSessionUpdate::ToolCall { .. }
                                                 | crate::acp::ParsedSessionUpdate::ToolCallUpdate { .. }
+                                                | crate::acp::ParsedSessionUpdate::SubagentUpdate { .. }
+                                                | crate::acp::ParsedSessionUpdate::SubagentActivity { .. }
                                         )
                                     {
                                         continue;
@@ -779,10 +827,12 @@ impl AcpdEngine {
                                     match &parsed {
                                         crate::acp::ParsedSessionUpdate::AgentThoughtChunk {
                                             text,
+                                            subagent_id: None,
                                             ..
                                         }
                                         | crate::acp::ParsedSessionUpdate::AgentMessageChunk {
                                             text,
+                                            subagent_id: None,
                                             ..
                                         } if !sess.compacting => {
                                             if let Some(live_tps) = sess.telemetry.on_stream_chunk(
@@ -800,6 +850,7 @@ impl AcpdEngine {
                                             tool_call_id,
                                             status,
                                             is_background_meta,
+                                            subagent_id: None,
                                             ..
                                         } if !sess.compacting => {
                                             if !*is_background_meta {
@@ -821,6 +872,7 @@ impl AcpdEngine {
                                             tool_call_id,
                                             status: Some(status),
                                             is_background_meta,
+                                            subagent_id: None,
                                             ..
                                         } if !sess.compacting => {
                                             if !*is_background_meta {
@@ -853,6 +905,7 @@ impl AcpdEngine {
                                     if !sess.compacting
                                         && sess.state.header.status == SessionStatus::Idle
                                         && sess.detached_bg_wait_gen.is_some()
+                                        && parsed.subagent_id().is_none()
                                         && matches!(
                                             parsed,
                                             crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
@@ -892,6 +945,7 @@ impl AcpdEngine {
                                             }
                                         );
                                     let is_compaction_fallback_stream = sess.compacting
+                                        && parsed.subagent_id().is_none()
                                         && matches!(
                                             &parsed,
                                             crate::acp::ParsedSessionUpdate::AgentMessageChunk { .. }
@@ -1350,6 +1404,7 @@ impl AcpdEngine {
                                 let had_detached_bg_wait = sess.detached_bg_wait_gen.is_some();
                                 sess.foreground_yield_tx = None;
                                 sess.detached_bg_wait_gen = None;
+                                sess.state.acp_session_id = None;
                                 let _ = sess.semantic.on_agent_disconnected();
                                 let bg_dirty = sess.semantic.take_background_dirty();
                                 let steer_was_active = sess.steer_phase != SteerPhase::Idle
@@ -1420,20 +1475,31 @@ impl AcpdEngine {
                                         sess.delta_ring.push(batch.clone());
                                         engine.emit_delta(batch);
                                     }
-                                } else if bg_dirty || steer_was_active {
-                                    let mut ops = Vec::new();
-                                    if bg_dirty {
-                                        ops.push(sess.background_tasks_replace_op());
-                                    }
-                                    if steer_was_active {
-                                        ops.push(sess.steer_state_update_op());
-                                    }
-                                    engine.push_ops_and_maybe_flush(sess, ops);
-                                    if let Some(batch) =
-                                        sess.coalescer.flush(&session_id, sess.state.next_seq())
-                                    {
-                                        sess.delta_ring.push(batch.clone());
-                                        engine.emit_delta(batch);
+                                } else {
+                                    let now = now_rfc3339();
+                                    let sub_op = sess.state.settle_all_running_subagents(
+                                        crate::hub::SubagentStatus::Failed,
+                                        true,
+                                        &now,
+                                    );
+                                    if bg_dirty || steer_was_active || sub_op.is_some() {
+                                        let mut ops = Vec::new();
+                                        if let Some(op) = sub_op {
+                                            ops.push(op);
+                                        }
+                                        if bg_dirty {
+                                            ops.push(sess.background_tasks_replace_op());
+                                        }
+                                        if steer_was_active {
+                                            ops.push(sess.steer_state_update_op());
+                                        }
+                                        engine.push_ops_and_maybe_flush(sess, ops);
+                                        if let Some(batch) =
+                                            sess.coalescer.flush(&session_id, sess.state.next_seq())
+                                        {
+                                            sess.delta_ring.push(batch.clone());
+                                            engine.emit_delta(batch);
+                                        }
                                     }
                                 }
                             }

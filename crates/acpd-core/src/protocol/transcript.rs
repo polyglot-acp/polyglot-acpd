@@ -582,6 +582,9 @@ pub enum TranscriptEntry {
         /// Engine sets the owning side-branch ID when emitted inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine sets the owning in-session subagent ID when emitted by a subagent (`PLG-24`); clients group by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
         /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
@@ -620,6 +623,9 @@ pub enum TranscriptEntry {
         /// Engine sets the owning side-branch ID when emitted inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine sets the owning in-session subagent ID when emitted by a subagent (`PLG-24`); clients group by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
         /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
@@ -674,6 +680,9 @@ pub enum TranscriptEntry {
         /// Engine sets the owning side-branch ID when invoked inside a branch; clients filter by it read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Engine sets the owning in-session subagent ID when invoked by a subagent (`PLG-24`, `PLG-25`); clients group by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
         /// Engine marks this true when a mainline reset detached the entry; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
@@ -934,6 +943,11 @@ pub enum TranscriptDeltaOp {
         /// Engine emits the full list of detached background tasks; clients replace their cached list read-only.
         tasks: Vec<BackgroundTaskRecord>,
     },
+    /// Replaces the session's tracked in-session subagent records (`PLG-24`).
+    SubagentsReplace {
+        /// Engine emits the full list of in-session subagent metadata records; clients replace their cached list read-only.
+        subagents: Vec<SubagentRecord>,
+    },
     /// Records a mainline reset/rewind transition advancing `mainline_epoch`.
     MainlineReset {
         /// Engine identifies the anchor transcript entry preserved as the new mainline tip; clients apply it read-only.
@@ -1035,6 +1049,83 @@ pub enum BackgroundTaskStatus {
     Stopped,
 }
 
+/// Lifecycle status of an in-session subagent tracked by `acpd-core` (`PLG-24`).
+///
+/// Origin: Hub Protocol v1 (`spec/hub-protocol-v1.schema.json`, `PLG-24`).
+/// Invariant: Normalized across standard ACP Subagent Sessions (`subagent_update`) and
+/// provider-adapted subagent streams (`providers/agy`) so clients never parse vendor states.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    /// Subagent is actively executing delegated work.
+    #[default]
+    Running,
+    /// Subagent is idle and ready for further inter-session messages.
+    Idle,
+    /// Subagent finished its delegated work normally.
+    Completed,
+    /// Subagent terminated with an error.
+    Failed,
+    /// Subagent was explicitly cancelled or stopped.
+    Cancelled,
+}
+
+impl SubagentStatus {
+    /// Parses an upstream ACP `subagent_update.state` or status string into a canonical [`SubagentStatus`].
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle" | "waiting" | "ready" => Self::Idle,
+            "completed" | "complete" | "done" | "finished" | "succeeded" | "success" => {
+                Self::Completed
+            }
+            "failed" | "fail" | "error" | "errored" => Self::Failed,
+            "cancelled" | "canceled" | "stopped" | "aborted" => Self::Cancelled,
+            _ => Self::Running,
+        }
+    }
+
+    /// Returns `true` when the subagent has reached a terminal status.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Normalized metadata record for an in-session subagent tracked by `acpd-core` (`PLG-24`).
+///
+/// Origin: Hub Protocol v1 (`spec/hub-protocol-v1.schema.json`, `PLG-24`).
+/// Invariant: Engine is the sole authoritative writer; clients use `id` to group
+/// `TranscriptEntry` / `CatalogEntry` items tagged with `subagentId` without provider awareness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentRecord {
+    /// Engine records the normalized upstream subagent session ID; clients group entries by it read-only.
+    pub id: String,
+    /// Engine records the human-readable subagent title when advertised; clients display it read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Engine records an optional concise task description when advertised; clients display it read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Engine updates this lifecycle status across subagent notifications and turn settlement; clients render it read-only.
+    #[serde(default)]
+    pub status: SubagentStatus,
+    /// Engine optionally links the parent `ToolCall.tool_call_id` that spawned this subagent when known; clients read it read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_call_id: Option<String>,
+    /// Engine optionally records the subagent's working directory when advertised; clients display it read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Engine stamps the UTC RFC 3339 timestamp when this subagent was first observed; clients treat it as read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// Engine stamps the UTC RFC 3339 timestamp when this subagent reached a terminal status; clients treat it as read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    /// Engine maintains the count of active transcript entries attributed to this subagent; clients render badges read-only.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub entry_count: u32,
+}
+
 /// Detached background / scheduled / monitoring task tracked outside foreground turn settlement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1107,6 +1198,80 @@ pub struct QueuedPromptRecord {
     /// Engine marks this true for synthetic child-completion wakeups so cold hydration restores `suppress_user_entry` and anti-loop guards; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_child_completion_notification: bool,
+}
+
+/// Hard UTF-8 byte ceiling on [`SubagentRecord::title`] to protect the 256 KiB catalog wire budget (`PLG-24`).
+pub const MAX_SUBAGENT_TITLE_BYTES: usize = 256;
+
+/// Hard UTF-8 byte ceiling on [`SubagentRecord::description`] to protect the 256 KiB catalog wire budget (`PLG-24`).
+pub const MAX_SUBAGENT_DESCRIPTION_BYTES: usize = 512;
+
+/// Hard UTF-8 byte ceiling on [`SubagentRecord::cwd`] to protect the 256 KiB catalog wire budget (`PLG-24`).
+pub const MAX_SUBAGENT_CWD_BYTES: usize = 512;
+
+/// Maximum number of [`SubagentRecord`] items serialized into a single catalog snapshot or delta (`PLG-24`).
+pub const MAX_CATALOG_SUBAGENTS: usize = 64;
+
+/// Bounds an optional subagent metadata string field to `max_bytes` at a valid UTF-8 boundary (`PLG-24`).
+pub fn bound_subagent_text(raw: Option<&str>, max_bytes: usize) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8_with_ellipsis(trimmed, max_bytes))
+}
+
+/// Bounds a [`SubagentRecord`] metadata fields in place so wire snapshots and deltas stay within budget (`PLG-24`).
+pub fn sanitize_subagent_record(rec: &mut SubagentRecord) {
+    rec.title = bound_subagent_text(rec.title.as_deref(), MAX_SUBAGENT_TITLE_BYTES);
+    rec.description =
+        bound_subagent_text(rec.description.as_deref(), MAX_SUBAGENT_DESCRIPTION_BYTES);
+    rec.cwd = bound_subagent_text(rec.cwd.as_deref(), MAX_SUBAGENT_CWD_BYTES);
+}
+
+/// Bounds a slice of [`SubagentRecord`] items for strict `<= 256 KiB` catalog wire projection (`PLG-24`).
+///
+/// Retains all currently running/idle subagents first, then the most recent settled records up
+/// to `max_items`, sanitizing every string field.
+pub fn bound_catalog_subagents(
+    records: &[SubagentRecord],
+    max_items: usize,
+) -> Vec<SubagentRecord> {
+    if records.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<SubagentRecord> = if records.len() <= max_items {
+        records.to_vec()
+    } else {
+        let mut active: Vec<SubagentRecord> = records
+            .iter()
+            .filter(|r| !r.status.is_terminal())
+            .cloned()
+            .collect();
+        if active.len() >= max_items {
+            active.truncate(max_items);
+            active
+        } else {
+            let remaining = max_items - active.len();
+            let settled: Vec<SubagentRecord> = records
+                .iter()
+                .filter(|r| r.status.is_terminal())
+                .rev()
+                .take(remaining)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let mut combined = settled;
+            combined.extend(active);
+            combined
+        }
+    };
+    for rec in &mut selected {
+        sanitize_subagent_record(rec);
+    }
+    selected
 }
 
 /// Hard ceiling (4 KiB serialized UTF-8 JSON) on `TranscriptEntry::ToolCall.raw_input` and

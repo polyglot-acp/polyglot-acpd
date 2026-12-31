@@ -183,6 +183,14 @@ impl InitializeResult {
         self.has_session_capability("resume")
     }
 
+    /// Returns `true` when the agent advertises standard ACP `subagents` session support.
+    pub fn supports_subagents(&self) -> bool {
+        self.agent_capabilities
+            .get("subagents")
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+            || self.has_session_capability("subagents")
+    }
+
     pub fn supports_logout(&self) -> bool {
         self.agent_capabilities
             .get("auth")
@@ -646,6 +654,8 @@ pub enum ParsedSessionUpdate {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     AgentMessageChunk {
         text: String,
@@ -653,6 +663,8 @@ pub enum ParsedSessionUpdate {
         message_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     ToolCall {
         tool_call_id: String,
@@ -670,6 +682,8 @@ pub enum ParsedSessionUpdate {
         raw_output: Option<Value>,
         #[serde(default)]
         is_background_meta: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     ToolCallUpdate {
         tool_call_id: String,
@@ -695,6 +709,8 @@ pub enum ParsedSessionUpdate {
         terminal_exit_code: Option<i32>,
         #[serde(default)]
         is_background_meta: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_id: Option<String>,
     },
     StateUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -713,6 +729,36 @@ pub enum ParsedSessionUpdate {
     },
     GoalUpdate {
         goal: GoalSnapshot,
+    },
+    /// Standard ACP Subagent Sessions upsert notification (`subagent_update`, `PLG-24`).
+    SubagentUpdate {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Standard ACP inter-session directed message upsert (`session_message`, `PLG-24`).
+    SessionMessage {
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default)]
+        text: String,
+    },
+    /// Standard ACP inter-session directed message streaming chunk (`session_message_chunk`, `PLG-24`).
+    SessionMessageChunk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        text: String,
     },
     SubagentActivity {
         subagent_id: String,
@@ -737,6 +783,46 @@ pub enum ParsedSessionUpdate {
         update_type: String,
         raw: Value,
     },
+}
+
+impl ParsedSessionUpdate {
+    /// Returns the subagent identifier attributed to this update, if any (`PLG-24` / `PLG-25`).
+    pub fn subagent_id(&self) -> Option<&str> {
+        match self {
+            Self::AgentThoughtChunk { subagent_id, .. }
+            | Self::AgentMessageChunk { subagent_id, .. }
+            | Self::ToolCall { subagent_id, .. }
+            | Self::ToolCallUpdate { subagent_id, .. } => subagent_id.as_deref(),
+            Self::SubagentUpdate { session_id, .. } => Some(session_id.as_str()),
+            Self::SubagentActivity { subagent_id, .. } => Some(subagent_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Stamps a normalized child subagent identifier onto content/tool updates routed from an
+    /// isolated ACP child `sessionId` (`PLG-24`).
+    pub fn attach_child_subagent_id(&mut self, child_session_id: &str) {
+        match self {
+            Self::AgentThoughtChunk { subagent_id, .. }
+            | Self::AgentMessageChunk { subagent_id, .. } => {
+                *subagent_id = Some(child_session_id.to_string());
+            }
+            Self::ToolCall {
+                subagent_id,
+                is_background_meta,
+                ..
+            }
+            | Self::ToolCallUpdate {
+                subagent_id,
+                is_background_meta,
+                ..
+            } => {
+                *subagent_id = Some(child_session_id.to_string());
+                *is_background_meta = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Parses a `GoalSnapshot` from either camelCase (`jetbrains.air.goal`) or snake_case (`_x.ai` `goal_updated`).
@@ -1004,7 +1090,11 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .get("messageId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            ParsedSessionUpdate::AgentThoughtChunk { text, message_id }
+            ParsedSessionUpdate::AgentThoughtChunk {
+                text,
+                message_id,
+                subagent_id: extract_meta_subagent_id(update.get("_meta")),
+            }
         }
         "agent_message_chunk" => {
             let text = extract_chunk_text(update);
@@ -1023,6 +1113,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 text,
                 message_id,
                 phase,
+                subagent_id: extract_meta_subagent_id(update.get("_meta")),
             }
         }
         "tool_call" => {
@@ -1052,7 +1143,9 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             let content = parse_tool_call_content_vec(update.get("content"));
             let raw_input = update.get("rawInput").cloned();
             let raw_output = update.get("rawOutput").cloned();
-            let is_background_meta = has_background_tool_meta(update.get("_meta"));
+            let subagent_id = extract_meta_subagent_id(update.get("_meta"));
+            let is_background_meta =
+                has_background_tool_meta(update.get("_meta")) || subagent_id.is_some();
             ParsedSessionUpdate::ToolCall {
                 tool_call_id,
                 title,
@@ -1063,6 +1156,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 raw_input,
                 raw_output,
                 is_background_meta,
+                subagent_id,
             }
         }
         "tool_call_update" => {
@@ -1121,7 +1215,8 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 })
             });
 
-            let is_background_meta = has_background_tool_meta(meta);
+            let subagent_id = extract_meta_subagent_id(meta);
+            let is_background_meta = has_background_tool_meta(meta) || subagent_id.is_some();
             ParsedSessionUpdate::ToolCallUpdate {
                 tool_call_id,
                 title,
@@ -1135,6 +1230,7 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 terminal_output_delta,
                 terminal_exit_code,
                 is_background_meta,
+                subagent_id,
             }
         }
         "state_update" => {
@@ -1211,6 +1307,101 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
         "goal_updated" | "goal_update" => ParsedSessionUpdate::GoalUpdate {
             goal: parse_goal_snapshot(update),
         },
+        "subagent_update" => {
+            let session_id = update
+                .get("sessionId")
+                .or_else(|| update.get("session_id"))
+                .or_else(|| update.get("subagentId"))
+                .or_else(|| update.get("subagent_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let description = update
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let state = update
+                .get("state")
+                .and_then(|v| {
+                    v.as_str().or_else(|| {
+                        v.get("state")
+                            .or_else(|| v.get("status"))
+                            .and_then(Value::as_str)
+                    })
+                })
+                .or_else(|| update.get("status").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let cwd = update
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            ParsedSessionUpdate::SubagentUpdate {
+                session_id,
+                title,
+                description,
+                state,
+                cwd,
+            }
+        }
+        "session_message" => {
+            let message_id = update
+                .get("messageId")
+                .or_else(|| update.get("message_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let sender_session_id = update
+                .get("senderSessionId")
+                .or_else(|| update.get("sender_session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let recipient_session_id = update
+                .get("recipientSessionId")
+                .or_else(|| update.get("recipient_session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let parent_tool_call_id = update
+                .get("parentToolCallId")
+                .or_else(|| update.get("parent_tool_call_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let text = extract_session_message_text(update);
+            ParsedSessionUpdate::SessionMessage {
+                message_id,
+                sender_session_id,
+                recipient_session_id,
+                parent_tool_call_id,
+                text,
+            }
+        }
+        "session_message_chunk" => {
+            let message_id = update
+                .get("messageId")
+                .or_else(|| update.get("message_id"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let text = extract_chunk_text(update);
+            ParsedSessionUpdate::SessionMessageChunk { message_id, text }
+        }
         "subagent_spawned" => ParsedSessionUpdate::SubagentActivity {
             subagent_id: update
                 .get("subagent_id")
@@ -1277,6 +1468,32 @@ pub fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
             raw: update.clone(),
         },
     }
+}
+
+fn extract_meta_subagent_id(meta: Option<&Value>) -> Option<String> {
+    let meta = meta?;
+    meta.get("subagentId")
+        .or_else(|| meta.get("subagent_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_session_message_text(update: &Value) -> String {
+    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+        let mut out = String::new();
+        for block in arr {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    extract_chunk_text(update)
 }
 
 fn has_background_tool_meta(meta: Option<&Value>) -> bool {
@@ -1560,6 +1777,11 @@ pub enum ToolCallContent {
         output: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+    },
+    /// Standard ACP reference linking a tool call to a child subagent session (`PLG-24`).
+    Session {
+        #[serde(alias = "session_id")]
+        session_id: String,
     },
 }
 

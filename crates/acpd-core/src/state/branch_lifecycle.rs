@@ -343,6 +343,7 @@ impl SessionState {
             turn_usage: None,
             turn_duration_ms: None,
             branch_id: Some(branch_id.to_string()),
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
             summary_of_branch_id: None,
@@ -412,6 +413,7 @@ impl SessionState {
             model_id,
             model_label,
             branch_id: Some(branch_id.to_string()),
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
         };
@@ -498,6 +500,7 @@ impl SessionState {
             raw_output: raw_output.clone(),
             agent_id: Some(agent_id.to_string()),
             branch_id: Some(branch_id.to_string()),
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
         };
@@ -607,6 +610,7 @@ impl SessionState {
             raw_output: raw_output.clone(),
             agent_id: Some(agent_id.to_string()),
             branch_id: Some(branch_id.to_string()),
+            subagent_id: None,
             detached: false,
             detached_at_epoch: None,
         };

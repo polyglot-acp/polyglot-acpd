@@ -28,7 +28,7 @@ This top-level domain is the **sole authorized home** for Polyglot Node/Hub Prot
 - `node.rs` — Node/agent descriptors, capability summaries, provider upsert/probe/auth/query, projects, and approvals.
 - `session.rs` — Session lifecycle, hydration, snapshots, prompt dispatch/attachments, queue/steer control, and search.
 - `branch.rs` — Linear mainline reset/undo and parallel side-branch request/result/event schemas (`ADR 0007`).
-- `transcript.rs` — Canonical `TranscriptEntry` enum (`UserPrompt`, `LocalShell`, `ProviderHandoff`, `Thought`, `AssistantMessage` + `landedTrace`, `ToolCall`, `Compaction`, `ChildCompletion`) and `TranscriptDeltaOp` patch algebra.
+- `transcript.rs` — Canonical `TranscriptEntry` enum (`UserPrompt`, `LocalShell`, `ProviderHandoff`, `Thought`, `AssistantMessage` + `landedTrace`, `ToolCall`, `Compaction`, `ChildCompletion`), `SubagentRecord` / `SubagentStatus`, and `TranscriptDeltaOp` patch algebra.
 
 ## Upstream / Downstream Map
 

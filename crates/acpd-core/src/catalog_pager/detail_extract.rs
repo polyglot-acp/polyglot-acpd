@@ -136,6 +136,7 @@ pub(super) fn extract_tool_call_parts(
                     });
                 }
             },
+            ToolCallContent::Session { .. } => {}
         }
     }
 

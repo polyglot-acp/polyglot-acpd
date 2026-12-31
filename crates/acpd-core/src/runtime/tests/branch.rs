@@ -1497,6 +1497,7 @@ fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and
             text: "Main part 1 ".to_string(),
             message_id: None,
             phase: None,
+            subagent_id: None,
         },
         "2026-12-16T00:00:02Z",
     );
@@ -1539,6 +1540,7 @@ fn p0_03_p0_05_p2_01_p2_03_reducer_concurrent_isolation_multi_switch_orphans_and
             text: "Main part 2".to_string(),
             message_id: None,
             phase: None,
+            subagent_id: None,
         },
         "2026-12-16T00:00:04Z",
     );

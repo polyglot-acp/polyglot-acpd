@@ -68,6 +68,7 @@ impl CatalogProjectionState {
                 turn_usage,
                 turn_duration_ms,
                 branch_id,
+                subagent_id,
                 detached,
                 detached_at_epoch,
                 summary_of_branch_id,
@@ -96,6 +97,7 @@ impl CatalogProjectionState {
                     turn_usage: turn_usage.clone(),
                     turn_duration_ms: *turn_duration_ms,
                     branch_id: branch_id.clone(),
+                    subagent_id: subagent_id.clone(),
                     detached: *detached,
                     detached_at_epoch: *detached_at_epoch,
                     summary_of_branch_id: summary_of_branch_id.clone(),
@@ -116,6 +118,7 @@ impl CatalogProjectionState {
                 raw_output,
                 agent_id,
                 branch_id,
+                subagent_id,
                 detached,
                 detached_at_epoch,
                 ..
@@ -157,6 +160,7 @@ impl CatalogProjectionState {
                     tool_name,
                     portal,
                     branch_id: branch_id.clone(),
+                    subagent_id: subagent_id.clone(),
                     detached: *detached,
                     detached_at_epoch: *detached_at_epoch,
                 }
@@ -171,6 +175,7 @@ impl CatalogProjectionState {
                 model_id,
                 model_label,
                 branch_id,
+                subagent_id,
                 detached,
                 detached_at_epoch,
             } => {
@@ -193,6 +198,7 @@ impl CatalogProjectionState {
                     model_id: model_id.clone(),
                     model_label: model_label.clone(),
                     branch_id: branch_id.clone(),
+                    subagent_id: subagent_id.clone(),
                     detached: *detached,
                     detached_at_epoch: *detached_at_epoch,
                 }
@@ -336,6 +342,7 @@ impl CatalogProjectionState {
                 branch_id,
                 detached,
                 detached_at_epoch,
+                ..
             } => {
                 let key = format!("{session_id}/{parent_entry_id}/{id}");
                 let extracted = extract_thought_parts(text);

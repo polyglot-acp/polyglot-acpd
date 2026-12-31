@@ -178,6 +178,7 @@ mod tests {
                         turn_usage: None,
                         turn_duration_ms: None,
                         branch_id: None,
+                        subagent_id: None,
                         detached: false,
                         detached_at_epoch: None,
                         summary_of_branch_id: None,

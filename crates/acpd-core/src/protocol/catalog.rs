@@ -19,7 +19,7 @@ use super::{
     is_false, is_zero_u64, AgentActivityState, BackgroundTaskRecord, BranchHandleRecord,
     BranchLandedBy, ChildCompletionStatus, PromptAttachmentSummary, ProviderAffinityRecord,
     SessionHeader, SessionStatus, SessionUsage, SideBranchRecord, SideBranchSummaryIndex,
-    SteerPhase,
+    SteerPhase, SubagentRecord,
 };
 
 /// Structured agent error payload matching `AgentError` in `spec/hub-protocol-v1.schema.json`.
@@ -928,6 +928,13 @@ pub enum CatalogEntry {
         /// Optional side-branch ID.
         #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Optional owning in-session subagent ID (`PLG-24`).
+        #[serde(
+            rename = "subagentId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        subagent_id: Option<String>,
         /// `true` when detached by a mainline reset.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
@@ -999,6 +1006,13 @@ pub enum CatalogEntry {
         /// Optional side-branch ID.
         #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Optional owning in-session subagent ID (`PLG-24`, `PLG-25`).
+        #[serde(
+            rename = "subagentId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        subagent_id: Option<String>,
         /// `true` when detached by a mainline reset.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
@@ -1048,6 +1062,13 @@ pub enum CatalogEntry {
         /// Optional side-branch ID.
         #[serde(rename = "branchId", default, skip_serializing_if = "Option::is_none")]
         branch_id: Option<String>,
+        /// Optional owning in-session subagent ID (`PLG-24`).
+        #[serde(
+            rename = "subagentId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        subagent_id: Option<String>,
         /// `true` when detached by a mainline reset.
         #[serde(default, skip_serializing_if = "is_false")]
         detached: bool,
@@ -1368,6 +1389,9 @@ pub struct CatalogSessionSnapshot {
     /// Detached background tasks tracked outside foreground turns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_tasks: Vec<BackgroundTaskRecord>,
+    /// Tracked in-session subagent records (`PLG-24`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<SubagentRecord>,
     /// Aggregated file-change summaries across the session (without diff text).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touched_files: Vec<ToolFileChangeSummary>,
@@ -1744,6 +1768,11 @@ pub enum CatalogDeltaOp {
     BackgroundTasksReplace {
         /// Updated background task records.
         tasks: Vec<BackgroundTaskRecord>,
+    },
+    /// Replaces tracked in-session subagent records (`PLG-24`).
+    SubagentsReplace {
+        /// Updated in-session subagent metadata records.
+        subagents: Vec<SubagentRecord>,
     },
     /// Records a mainline reset epoch transition.
     MainlineReset {

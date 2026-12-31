@@ -183,6 +183,11 @@ impl AcpdEngine {
                 sess.pending_handoff_context = None;
                 sess.last_auto_compacted_context_used = None;
                 sess.auto_compact_halted = false;
+                let _ = sess.state.settle_all_running_subagents(
+                    crate::hub::SubagentStatus::Cancelled,
+                    true,
+                    &now,
+                );
 
                 let mut ops = vec![
                     TranscriptDeltaOp::MainlineReset {
@@ -201,6 +206,11 @@ impl AcpdEngine {
                     },
                     sess.affinities_replace_op(),
                 ];
+                if !sess.state.subagents.is_empty() {
+                    ops.push(TranscriptDeltaOp::SubagentsReplace {
+                        subagents: sess.state.subagents.clone(),
+                    });
+                }
                 if sess.semantic.take_background_dirty() {
                     ops.push(sess.background_tasks_replace_op());
                 }
@@ -296,6 +306,11 @@ impl AcpdEngine {
                 },
                 sess.affinities_replace_op(),
             ];
+            if !sess.state.subagents.is_empty() {
+                ops.push(TranscriptDeltaOp::SubagentsReplace {
+                    subagents: sess.state.subagents.clone(),
+                });
+            }
             if sess.semantic.take_background_dirty() {
                 ops.push(sess.background_tasks_replace_op());
             }

@@ -6,14 +6,16 @@
 //! - **Upstream callers:** `crate::engine::{session,prompt,branch}` (`runtime`), `crate::state::tests`.
 //! - **Downstream callees:** `crate::hub` wire types and `crate::state` entry helpers.
 
+use std::collections::BTreeSet;
+
 use crate::acp::ToolCallContent;
 use crate::hub::{
     sanitize_entry_raw_input, AgentActivityState, ChildCompletionStatus, PromptAttachmentSummary,
-    SessionDiffRecord, SessionHeader, SessionStatus, SessionUsage, TranscriptDeltaOp,
-    TranscriptEntry,
+    SessionDiffRecord, SessionHeader, SessionStatus, SessionUsage, SubagentRecord, SubagentStatus,
+    TranscriptDeltaOp, TranscriptEntry,
 };
 
-use super::{entry_branch_id, entry_id_of, entry_is_detached, SessionState};
+use super::{entry_branch_id, entry_id_of, entry_is_detached, entry_subagent_id, SessionState};
 
 impl SessionState {
     /// Creates a new idle session state.
@@ -68,6 +70,7 @@ impl SessionState {
             mainline_epoch: 0,
             side_branches: Vec::new(),
             branch_handles: Vec::new(),
+            subagents: Vec::new(),
             plan: Vec::new(),
             usage: SessionUsage::default(),
             goal: None,
@@ -79,6 +82,7 @@ impl SessionState {
             last_reset_undo: None,
             last_turn_completed_assistant_id: None,
             entry_counter: 0,
+            explicit_subagent_ids: BTreeSet::new(),
         }
     }
 
@@ -283,13 +287,55 @@ impl SessionState {
         out
     }
 
-    /// Synchronizes internal entry ID counter after hydrating historical entries from external storage.
+    /// Synchronizes internal entry ID counter and subagent attribution summaries after hydrating
+    /// historical entries from external storage.
     pub fn sync_entry_counter_from_hydrated(&mut self) {
         for entry in &mut self.entries {
             sanitize_entry_raw_input(entry);
         }
         self.entry_counter = self.entries.len() as u64;
+        self.reconcile_subagents_from_entries(true);
         self.refresh_branch_header_fields();
+    }
+
+    /// Recomputes `entry_count` on every tracked [`SubagentRecord`] from active entries, strips
+    /// malformed records with empty IDs, bounds string fields, and optionally synthesizes settled
+    /// records for hydrated entries carrying a `subagent_id` without a matching metadata record.
+    pub(crate) fn reconcile_subagents_from_entries(
+        &mut self,
+        synthesize_missing_as_completed: bool,
+    ) {
+        self.subagents.retain(|r| !r.id.trim().is_empty());
+        let mut counts: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for entry in &self.entries {
+            if entry_is_detached(entry) || entry_branch_id(entry).is_some() {
+                continue;
+            }
+            if let Some(sid) = entry_subagent_id(entry).filter(|s| !s.trim().is_empty()) {
+                *counts.entry(sid.to_string()).or_insert(0) += 1;
+            }
+        }
+        for rec in &mut self.subagents {
+            crate::hub::sanitize_subagent_record(rec);
+            rec.entry_count = counts.get(&rec.id).copied().unwrap_or(0);
+        }
+        if synthesize_missing_as_completed {
+            for (sid, count) in counts {
+                if !self.subagents.iter().any(|r| r.id == sid) {
+                    self.subagents.push(SubagentRecord {
+                        id: sid,
+                        title: None,
+                        description: None,
+                        status: SubagentStatus::Completed,
+                        parent_tool_call_id: None,
+                        cwd: None,
+                        started_at: None,
+                        completed_at: None,
+                        entry_count: count,
+                    });
+                }
+            }
+        }
     }
 }
 

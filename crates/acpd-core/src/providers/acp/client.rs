@@ -49,7 +49,8 @@ impl AcpClient {
     ) -> Result<InitializeResult> {
         let mut caps = json!({
             "elicitation": { "form": {}, "url": {} },
-            "session": { "compaction": {} }
+            "session": { "compaction": {} },
+            "subagents": {}
         });
         if let Some(meta) = client_meta {
             if !meta.is_null() {
