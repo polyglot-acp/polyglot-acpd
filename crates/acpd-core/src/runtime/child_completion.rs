@@ -8,15 +8,16 @@
 //!   E-Stop / paused queues (`is_queue_paused`) and FIFO ordering, and carries an anti-loop
 //!   guard (`is_child_completion_notification`) preventing wakeup turns from re-emitting.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::hub::{
     BackgroundTaskKind, BackgroundTaskRecord, BackgroundTaskStatus, ChildCompletedEvent,
-    ChildCompletionStatus, Envelope, SessionBackgroundTaskCancelRequest, SessionStatus, SteerPhase,
-    TranscriptDeltaOp, TranscriptEntry,
+    ChildCompletionStatus, Envelope, OrchestrationWakeupControlAction,
+    OrchestrationWakeupControlRequest, SessionBackgroundTaskCancelRequest, SessionStatus,
+    SteerPhase, TranscriptDeltaOp, TranscriptEntry,
 };
 
 use super::prompt::try_reserve_turn_status;
@@ -24,6 +25,241 @@ use super::{
     new_msg_id, now_rfc3339, AcpdEngine, ActiveChildParentTarget, CompactionInterrupt,
     ManagedSession, QueuedPrompt,
 };
+
+/// Memory bound for per-session tracked `dispatchId` entries (`PLG-44`).
+/// Sized so a long-lived orchestrator session retains recent dedup state without unbounded growth.
+const MAX_TRACKED_WAKEUP_DISPATCHES: usize = 256;
+
+/// Memory bound for per-session `(childNodeId, childSessionId)` observed-turn watermarks (`PLG-44`).
+const MAX_TRACKED_CHILD_WATERMARKS: usize = 128;
+
+#[derive(Debug, Clone)]
+enum DispatchWakeupState {
+    /// A synchronous `waitForTurn=true` call is still awaiting its direct reply; any racing
+    /// asynchronous `orchestration.child_completed` is parked here instead of double-waking.
+    SyncWaiting {
+        parked: Option<Box<ChildCompletedEvent>>,
+    },
+    /// Asynchronous wakeup is eligible to fire once (either `waitForTurn=false` or sync timed out).
+    AsyncHandover,
+    /// This `dispatchId` has already been delivered (sync or async); all later copies are dropped.
+    Consumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WakeupGateDecision {
+    Deliver,
+    Park,
+    Suppress,
+}
+
+/// Caller-side First-Wins `dispatchId` + monotonic `(mainline_epoch, child_turn_index)` watermark dedup gate (`PLG-44`).
+///
+/// Stored per parent [`ManagedSession`] so eviction/deletion frees all dedup memory automatically.
+#[derive(Debug, Default)]
+pub(crate) struct ParentWakeupGate {
+    dispatches: HashMap<String, DispatchWakeupState>,
+    dispatch_order: VecDeque<String>,
+    max_observed_turn: HashMap<(String, String), (u64, u32)>,
+    watermark_order: VecDeque<(String, String)>,
+}
+
+impl ParentWakeupGate {
+    fn insert_dispatch(&mut self, dispatch_id: String, state: DispatchWakeupState) {
+        if !self.dispatches.contains_key(&dispatch_id) {
+            self.dispatch_order.push_back(dispatch_id.clone());
+        }
+        self.dispatches.insert(dispatch_id, state);
+        while self.dispatches.len() > MAX_TRACKED_WAKEUP_DISPATCHES {
+            if let Some(oldest) = self.dispatch_order.pop_front() {
+                self.dispatches.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn register_dispatch(&mut self, dispatch_id: &str, wait_for_turn: bool) {
+        let trimmed = dispatch_id.trim();
+        if trimmed.is_empty() || self.dispatches.contains_key(trimmed) {
+            return;
+        }
+        let state = if wait_for_turn {
+            DispatchWakeupState::SyncWaiting { parked: None }
+        } else {
+            DispatchWakeupState::AsyncHandover
+        };
+        self.insert_dispatch(trimmed.to_string(), state);
+    }
+
+    pub(super) fn record_observation(
+        &mut self,
+        child_node_id: &str,
+        child_session_id: &str,
+        observed_mainline_epoch: u64,
+        observed_turn_index: u32,
+    ) {
+        let child_sid = child_session_id.trim();
+        if child_sid.is_empty() || observed_turn_index == 0 {
+            return;
+        }
+        let key = (child_node_id.trim().to_string(), child_sid.to_string());
+        let candidate = (observed_mainline_epoch, observed_turn_index);
+        if let Some(existing) = self.max_observed_turn.get_mut(&key) {
+            if candidate > *existing {
+                *existing = candidate;
+            }
+            return;
+        }
+        self.watermark_order.push_back(key.clone());
+        self.max_observed_turn.insert(key, candidate);
+        while self.max_observed_turn.len() > MAX_TRACKED_CHILD_WATERMARKS {
+            if let Some(oldest) = self.watermark_order.pop_front() {
+                self.max_observed_turn.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn complete_sync(
+        &mut self,
+        dispatch_id: &str,
+        completed: bool,
+        local_node_id: &str,
+        child_node_id: Option<&str>,
+        child_session_id: Option<&str>,
+        observed_mainline_epoch: Option<u64>,
+        observed_turn_index: Option<u32>,
+    ) -> Option<ChildCompletedEvent> {
+        let trimmed = dispatch_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if completed {
+            let (parked_source_node, parked_epoch) = match self.dispatches.get(trimmed) {
+                Some(DispatchWakeupState::SyncWaiting { parked: Some(ev) }) => {
+                    let src = ev.source_node_id.trim();
+                    (
+                        (!src.is_empty()).then(|| src.to_string()),
+                        ev.child_mainline_epoch,
+                    )
+                }
+                _ => (None, None),
+            };
+            self.insert_dispatch(trimmed.to_string(), DispatchWakeupState::Consumed);
+            if let (Some(child_sid), Some(turn_idx)) = (child_session_id, observed_turn_index) {
+                let watermark_node = child_node_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(parked_source_node.as_deref())
+                    .unwrap_or_else(|| local_node_id.trim());
+                let epoch = observed_mainline_epoch.or(parked_epoch).unwrap_or(0);
+                self.record_observation(watermark_node, child_sid, epoch, turn_idx);
+            }
+            return None;
+        }
+        let parked = match self.dispatches.get_mut(trimmed) {
+            Some(DispatchWakeupState::SyncWaiting { parked }) => {
+                let taken = parked.take();
+                self.dispatches
+                    .insert(trimmed.to_string(), DispatchWakeupState::AsyncHandover);
+                taken
+            }
+            Some(DispatchWakeupState::Consumed) => return None,
+            Some(DispatchWakeupState::AsyncHandover) | None => {
+                self.insert_dispatch(trimmed.to_string(), DispatchWakeupState::AsyncHandover);
+                return None;
+            }
+        };
+        if let Some(ev) = parked {
+            if self.evaluate_incoming(&ev, local_node_id) == WakeupGateDecision::Deliver {
+                return Some(*ev);
+            }
+        }
+        None
+    }
+
+    pub(super) fn evaluate_incoming(
+        &mut self,
+        ev: &ChildCompletedEvent,
+        local_node_id: &str,
+    ) -> WakeupGateDecision {
+        let dispatch_id = ev
+            .dispatch_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(did) = dispatch_id {
+            match self.dispatches.get_mut(did) {
+                Some(DispatchWakeupState::SyncWaiting { parked }) => {
+                    *parked = Some(Box::new(ev.clone()));
+                    return WakeupGateDecision::Park;
+                }
+                Some(DispatchWakeupState::Consumed) => {
+                    return WakeupGateDecision::Suppress;
+                }
+                Some(DispatchWakeupState::AsyncHandover) | None => {}
+            }
+        }
+
+        let effective_node = {
+            let trimmed = ev.source_node_id.trim();
+            if trimmed.is_empty() {
+                local_node_id.trim()
+            } else {
+                trimmed
+            }
+        };
+        let ev_epoch = ev.child_mainline_epoch.unwrap_or(0);
+        if let Some(turn_idx) = ev.child_turn_index.filter(|&t| t > 0) {
+            let key = (
+                effective_node.to_string(),
+                ev.child_session_id.trim().to_string(),
+            );
+            if self
+                .max_observed_turn
+                .get(&key)
+                .is_some_and(|&seen| (ev_epoch, turn_idx) <= seen)
+            {
+                if let Some(did) = dispatch_id {
+                    self.insert_dispatch(did.to_string(), DispatchWakeupState::Consumed);
+                }
+                return WakeupGateDecision::Suppress;
+            }
+        }
+
+        if let Some(did) = dispatch_id {
+            self.insert_dispatch(did.to_string(), DispatchWakeupState::Consumed);
+        }
+        if let Some(turn_idx) = ev.child_turn_index.filter(|&t| t > 0) {
+            self.record_observation(effective_node, &ev.child_session_id, ev_epoch, turn_idx);
+        }
+        WakeupGateDecision::Deliver
+    }
+}
+
+/// Counts active mainline non-host `UserPrompt` turns in `sess` for monotonic watermark stamping (`PLG-44`).
+pub(super) fn active_mainline_turn_count(sess: &ManagedSession) -> u32 {
+    sess.state
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::UserPrompt {
+                    detached: false,
+                    branch_id: None,
+                    turn_meta,
+                    ..
+                } if !turn_meta
+                    .as_ref()
+                    .is_some_and(crate::hub::HostTurnMeta::is_host)
+            )
+        })
+        .count() as u32
+}
 
 /// Deferred parent-side effects captured atomically when reserving a turn on a session,
 /// applied under the same `sessions` lock once the mutable borrow on the child session ends.
@@ -380,6 +616,78 @@ impl AcpdEngine {
         self.deliver_child_completion_locked(&mut map, &ev);
     }
 
+    /// Handles host-local `orchestration.wakeup.control` (`register`, `complete_sync`, `observe`)
+    /// so caller-side First-Wins `dispatchId` and monotonic child-turn watermarks stay atomic
+    /// with same-node and cross-node `orchestration.child_completed` delivery (`PLG-44`).
+    pub(super) async fn handle_orchestration_wakeup_control(
+        &self,
+        corr_id: String,
+        req: OrchestrationWakeupControlRequest,
+    ) {
+        let parent_sid = req.parent_session_id.trim();
+        if parent_sid.is_empty() {
+            self.emit_error(
+                corr_id,
+                "invalid_payload",
+                "parentSessionId must not be empty".to_string(),
+            );
+            return;
+        }
+        let mut map = self.inner.sessions.lock().await;
+        let released = {
+            let Some(parent) = map.get_mut(parent_sid) else {
+                self.emit_ack(corr_id, Some("wakeup_control_ignored".to_string()), None);
+                return;
+            };
+            let effective_node = req
+                .child_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.node_id());
+            match req.action {
+                OrchestrationWakeupControlAction::Register => {
+                    if let Some(did) = req.dispatch_id.as_deref() {
+                        parent.wakeup_gate.register_dispatch(did, req.wait_for_turn);
+                    }
+                    None
+                }
+                OrchestrationWakeupControlAction::CompleteSync => {
+                    if let Some(did) = req.dispatch_id.as_deref() {
+                        parent.wakeup_gate.complete_sync(
+                            did,
+                            req.completed,
+                            self.node_id(),
+                            req.child_node_id.as_deref(),
+                            req.child_session_id.as_deref(),
+                            req.observed_mainline_epoch,
+                            req.observed_turn_index,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                OrchestrationWakeupControlAction::Observe => {
+                    if let (Some(child_sid), Some(turn_idx)) =
+                        (req.child_session_id.as_deref(), req.observed_turn_index)
+                    {
+                        parent.wakeup_gate.record_observation(
+                            effective_node,
+                            child_sid,
+                            req.observed_mainline_epoch.unwrap_or(0),
+                            turn_idx,
+                        );
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(parked_ev) = released {
+            self.deliver_child_completion_locked_inner(&mut map, &parked_ev, true);
+        }
+        self.emit_ack(corr_id, Some("wakeup_control_ok".to_string()), None);
+    }
+
     /// Emits `orchestration.child_completed` onto the outbound event stream and, when the parent
     /// session resides on this node, delivers settlement / opt-in wakeup under the already-held
     /// `sessions` lock (preserving strict causal ordering before any follow-up turn reserves).
@@ -422,6 +730,15 @@ impl AcpdEngine {
         map: &mut HashMap<String, ManagedSession>,
         ev: &ChildCompletedEvent,
     ) {
+        self.deliver_child_completion_locked_inner(map, ev, false);
+    }
+
+    pub(super) fn deliver_child_completion_locked_inner(
+        &self,
+        map: &mut HashMap<String, ManagedSession>,
+        ev: &ChildCompletedEvent,
+        gate_already_approved: bool,
+    ) {
         if ev.parent_session_id.trim().is_empty()
             || ev.child_session_id.trim().is_empty()
             || ev.parent_session_id == ev.child_session_id
@@ -455,7 +772,15 @@ impl AcpdEngine {
             ops.push(parent.background_tasks_replace_op());
         }
 
-        let dispatch_turn = if ev.notify_parent_on_complete {
+        let should_wake_parent = if !ev.notify_parent_on_complete {
+            false
+        } else if gate_already_approved {
+            true
+        } else {
+            parent.wakeup_gate.evaluate_incoming(ev, self.node_id()) == WakeupGateDecision::Deliver
+        };
+
+        let dispatch_turn = if should_wake_parent {
             let status_label = match ev.status {
                 ChildCompletionStatus::Completed => "completed",
                 ChildCompletionStatus::Failed => "failed",
@@ -537,6 +862,7 @@ impl AcpdEngine {
                 delegation_depth: None,
                 delegation_chain: Vec::new(),
                 notify_parent_on_complete: Some(false),
+                dispatch_id: None,
                 is_child_completion_notification: true,
                 is_compaction_auto_continue: false,
                 child_completion_entry_id,
@@ -608,6 +934,8 @@ fn install_turn_parent_target_with_limits(
                 parent_node_id: next.parent_node_id,
                 notify_parent_on_complete: prev.notify_parent_on_complete
                     || next.notify_parent_on_complete,
+                dispatch_id: next.dispatch_id.or(prev.dispatch_id),
+                base_turn_count: prev.base_turn_count.min(next.base_turn_count),
             })
         }
         (Some(prev), next) => {
@@ -685,10 +1013,19 @@ pub(super) fn resolve_turn_parent_target(
     let notify_parent_on_complete = item
         .notify_parent_on_complete
         .unwrap_or(sess.notify_parent_on_complete);
+    let dispatch_id = item
+        .dispatch_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let base_turn_count = active_mainline_turn_count(sess);
     Some(ActiveChildParentTarget {
         parent_node_id,
         parent_session_id,
         notify_parent_on_complete,
+        dispatch_id,
+        base_turn_count,
     })
 }
 
@@ -709,6 +1046,12 @@ pub(super) fn build_child_completed_event(
     let summary = truncate_compact_summary(&raw_summary, max_summary_chars);
     let child_id = sess.state.header.id.clone();
     let child_title = resolve_session_title(sess);
+    let current_turn_count = active_mainline_turn_count(sess);
+    // Only stamp `child_turn_index` / `child_mainline_epoch` when this turn actually appended a
+    // mainline `UserPrompt`. Pre-start failures/cancels omit them so they never collide with Turn N-1's watermark.
+    let child_turn_index =
+        (current_turn_count > target.base_turn_count).then_some(current_turn_count);
+    let child_mainline_epoch = child_turn_index.map(|_| sess.state.mainline_epoch);
     ChildCompletedEvent {
         parent_node_id: target.parent_node_id,
         parent_session_id: target.parent_session_id,
@@ -720,6 +1063,9 @@ pub(super) fn build_child_completed_event(
         summary,
         completed_at: completed_at.to_string(),
         notify_parent_on_complete: target.notify_parent_on_complete,
+        dispatch_id: target.dispatch_id,
+        child_turn_index,
+        child_mainline_epoch,
     }
 }
 
@@ -740,7 +1086,7 @@ fn resolve_session_title(sess: &ManagedSession) -> Option<String> {
 /// Returns the latest non-empty mainline assistant message produced within the CURRENT turn
 /// (stopping at the most recent mainline `UserPrompt` so a tool-only Turn N never leaks
 /// Turn N-1's stale reply as its completion summary).
-fn latest_mainline_assistant_text(sess: &ManagedSession) -> Option<String> {
+pub(super) fn latest_mainline_assistant_text(sess: &ManagedSession) -> Option<String> {
     for entry in sess.state.entries.iter().rev() {
         match entry {
             TranscriptEntry::AssistantMessage {
@@ -927,6 +1273,8 @@ mod tests {
             parent_node_id: Some("node-1".to_string()),
             parent_session_id: "parent-a".to_string(),
             notify_parent_on_complete: false,
+            dispatch_id: None,
+            base_turn_count: 0,
         });
         let (eff, superseded) = install_turn_parent_target_with_limits(
             &mut sess,
@@ -946,6 +1294,8 @@ mod tests {
             parent_node_id: Some("node-1".to_string()),
             parent_session_id: "parent-a".to_string(),
             notify_parent_on_complete: false,
+            dispatch_id: None,
+            base_turn_count: 0,
         });
         let (merged, superseded2) = install_turn_parent_target_with_limits(
             &mut sess,
@@ -996,5 +1346,238 @@ mod tests {
         );
         assert!(no_target_eff.is_none());
         assert!(no_target_sup.is_none());
+    }
+
+    #[test]
+    fn parent_wakeup_gate_enforces_first_wins_sync_parking_timeout_handover_and_watermark() {
+        let mut gate = ParentWakeupGate::default();
+        let make_ev = |dispatch_id: Option<&str>,
+                       child_turn_index: Option<u32>,
+                       child_mainline_epoch: Option<u64>,
+                       source_node: &str| ChildCompletedEvent {
+            parent_node_id: Some("node-parent".to_string()),
+            parent_session_id: "parent-1".to_string(),
+            child_session_id: "child-1".to_string(),
+            child_title: Some("Worker".to_string()),
+            source_node_id: source_node.to_string(),
+            source_session_id: "child-1".to_string(),
+            status: ChildCompletionStatus::Completed,
+            summary: "Done".to_string(),
+            completed_at: "2027-01-01T00:00:00Z".to_string(),
+            notify_parent_on_complete: true,
+            dispatch_id: dispatch_id.map(str::to_string),
+            child_turn_index,
+            child_mainline_epoch,
+        };
+
+        // 1. SyncWaiting parks racing child_completed; sync completion consumes dispatchId,
+        //    drops parked event, and preserves parked `source_node_id` when child_node_id is omitted.
+        gate.register_dispatch("disp-sync-ok", true);
+        let ev1 = make_ev(Some("disp-sync-ok"), Some(1), Some(0), "node-child");
+        assert_eq!(
+            gate.evaluate_incoming(&ev1, "node-parent"),
+            WakeupGateDecision::Park
+        );
+        let released = gate.complete_sync(
+            "disp-sync-ok",
+            true,
+            "node-parent",
+            None,
+            Some("child-1"),
+            None,
+            Some(1),
+        );
+        assert!(released.is_none());
+        // Late duplicate with same dispatchId is suppressed.
+        assert_eq!(
+            gate.evaluate_incoming(&ev1, "node-parent"),
+            WakeupGateDecision::Suppress
+        );
+        // Watermark was recorded under parked `node-child` (not `node-parent`).
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-after-sync-1"), Some(1), Some(0), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Suppress
+        );
+
+        // 2. SyncWaiting timeout (completed=false) releases parked event once, using local_node_id
+        //    to normalize empty source_node_id without mis-attributing to a remote child_node_id.
+        gate.register_dispatch("disp-sync-timeout", true);
+        let ev2 = make_ev(Some("disp-sync-timeout"), Some(2), Some(0), "");
+        assert_eq!(
+            gate.evaluate_incoming(&ev2, "node-parent"),
+            WakeupGateDecision::Park
+        );
+        let released2 = gate.complete_sync(
+            "disp-sync-timeout",
+            false,
+            "node-parent",
+            Some("node-other"),
+            Some("child-1"),
+            None,
+            None,
+        );
+        assert_eq!(released2, Some(ev2.clone()));
+        assert_eq!(
+            gate.evaluate_incoming(&ev2, "node-parent"),
+            WakeupGateDecision::Suppress
+        );
+
+        // 3. Monotonic High-Water Mark: read_session observed settled Turn 4 (epoch 0) ->
+        //    delayed Turn 3 & 4 suppressed, Turn 5 delivered.
+        gate.record_observation("node-child", "child-1", 0, 4);
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-stale-3"), Some(3), Some(0), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Suppress
+        );
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-stale-4"), Some(4), Some(0), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Suppress
+        );
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-fresh-5"), Some(5), Some(0), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Deliver
+        );
+        // Re-delivering Turn 5 even without dispatchId is suppressed by the advanced watermark.
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(None, Some(5), Some(0), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Suppress
+        );
+
+        // 4. Mainline reset advances `child_mainline_epoch` (0 -> 1): post-reset Turn 2 is NOT
+        //    suppressed by epoch-0 Turn 5, while late epoch-0 Turn 6 IS suppressed by epoch-1 Turn 2.
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-reset-e1-t2"), Some(2), Some(1), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Deliver
+        );
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-late-e0-t6"), Some(6), Some(0), "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Suppress
+        );
+
+        // 5. Pre-UserPrompt failure omits `child_turn_index` (`None`): never collides with Turn N-1 watermark.
+        assert_eq!(
+            gate.evaluate_incoming(
+                &make_ev(Some("disp-prestart-fail"), None, None, "node-child"),
+                "node-parent",
+            ),
+            WakeupGateDecision::Deliver
+        );
+    }
+
+    #[test]
+    fn build_child_completed_event_omits_turn_index_when_turn_failed_before_user_prompt() {
+        let u1: TranscriptEntry = serde_json::from_value(json!({
+            "type": "user_prompt",
+            "id": "u1",
+            "timestamp": "2027-01-01T00:00:01Z",
+            "text": "Turn 1"
+        }))
+        .expect("u1");
+        let mut sess = make_session_with_entries(Some("parent-1"), vec![u1]);
+        sess.state.mainline_epoch = 2;
+        let target_pre_prompt = ActiveChildParentTarget {
+            parent_node_id: Some("node-1".to_string()),
+            parent_session_id: "parent-1".to_string(),
+            notify_parent_on_complete: true,
+            dispatch_id: Some("disp-fail".to_string()),
+            base_turn_count: 1,
+        };
+        let ev_fail = build_child_completed_event(
+            &sess,
+            target_pre_prompt,
+            ChildCompletionStatus::Failed,
+            Some("before_prompt hook rejected"),
+            "2027-01-01T00:00:02Z",
+            500,
+            "node-1",
+        );
+        assert_eq!(ev_fail.child_turn_index, None);
+        assert_eq!(ev_fail.child_mainline_epoch, None);
+
+        let target_after_prompt = ActiveChildParentTarget {
+            parent_node_id: Some("node-1".to_string()),
+            parent_session_id: "parent-1".to_string(),
+            notify_parent_on_complete: true,
+            dispatch_id: Some("disp-ok".to_string()),
+            base_turn_count: 0,
+        };
+        let ev_ok = build_child_completed_event(
+            &sess,
+            target_after_prompt,
+            ChildCompletionStatus::Completed,
+            Some("done"),
+            "2027-01-01T00:00:03Z",
+            500,
+            "node-1",
+        );
+        assert_eq!(ev_ok.child_turn_index, Some(1));
+        assert_eq!(ev_ok.child_mainline_epoch, Some(2));
+    }
+
+    #[test]
+    fn active_mainline_turn_count_excludes_detached_branch_and_host_turns() {
+        let u1: TranscriptEntry = serde_json::from_value(json!({
+            "type": "user_prompt",
+            "id": "u1",
+            "timestamp": "2027-01-01T00:00:01Z",
+            "text": "Turn 1"
+        }))
+        .expect("u1");
+        let u_detached: TranscriptEntry = serde_json::from_value(json!({
+            "type": "user_prompt",
+            "id": "u_det",
+            "timestamp": "2027-01-01T00:00:02Z",
+            "text": "Detached",
+            "detached": true
+        }))
+        .expect("u_det");
+        let u_branch: TranscriptEntry = serde_json::from_value(json!({
+            "type": "user_prompt",
+            "id": "u_br",
+            "timestamp": "2027-01-01T00:00:03Z",
+            "text": "Branch",
+            "branchId": "br-1"
+        }))
+        .expect("u_br");
+        let u_host: TranscriptEntry = serde_json::from_value(json!({
+            "type": "user_prompt",
+            "id": "u_host",
+            "timestamp": "2027-01-01T00:00:04Z",
+            "text": "Maintenance",
+            "turnMeta": { "origin": "host", "hostTurnId": "ht-1" }
+        }))
+        .expect("u_host");
+        let u2: TranscriptEntry = serde_json::from_value(json!({
+            "type": "user_prompt",
+            "id": "u2",
+            "timestamp": "2027-01-01T00:00:05Z",
+            "text": "Turn 2"
+        }))
+        .expect("u2");
+
+        let sess =
+            make_session_with_entries(Some("parent-1"), vec![u1, u_detached, u_branch, u_host, u2]);
+        assert_eq!(active_mainline_turn_count(&sess), 2);
     }
 }

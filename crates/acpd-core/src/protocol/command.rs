@@ -5,15 +5,16 @@ use serde_json::Value;
 use super::{
     ApprovalDecideRequest, ChildCompletedEvent, HostHookResultRequest,
     NodeFileTransferAbortRequest, NodeFileTransferChunkRequest, NodeFileTransferCommitRequest,
-    NodeFileTransferInitRequest, ProjectAddRequest, ProjectRemoveRequest, ProjectUpdateRequest,
-    PromptCancelRequest, PromptQueueControlAction, PromptQueueControlRequest, PromptSendRequest,
-    ProviderAuthCancelRequest, ProviderAuthRequest, ProviderLogoutRequest, ProviderProbeRequest,
-    ProviderQueryRequest, ProviderRemoveRequest, ProviderUpsertRequest, SendToSessionRequest,
-    SessionBackgroundTaskCancelRequest, SessionBranchBroadcastRequest, SessionBranchCancelRequest,
-    SessionBranchDisposeRequest, SessionBranchForkRequest, SessionBranchLandBatchRequest,
-    SessionBranchLandRequest, SessionBranchPeekRequest, SessionBranchPruneRequest,
-    SessionBranchRestoreRequest, SessionBranchSendRequest, SessionBranchUpdateRequest,
-    SessionCompactRequest, SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
+    NodeFileTransferInitRequest, OrchestrationWakeupControlRequest, ProjectAddRequest,
+    ProjectRemoveRequest, ProjectUpdateRequest, PromptCancelRequest, PromptQueueControlAction,
+    PromptQueueControlRequest, PromptSendRequest, ProviderAuthCancelRequest, ProviderAuthRequest,
+    ProviderLogoutRequest, ProviderProbeRequest, ProviderQueryRequest, ProviderRemoveRequest,
+    ProviderUpsertRequest, SendToSessionRequest, SessionBackgroundTaskCancelRequest,
+    SessionBranchBroadcastRequest, SessionBranchCancelRequest, SessionBranchDisposeRequest,
+    SessionBranchForkRequest, SessionBranchLandBatchRequest, SessionBranchLandRequest,
+    SessionBranchPeekRequest, SessionBranchPruneRequest, SessionBranchRestoreRequest,
+    SessionBranchSendRequest, SessionBranchUpdateRequest, SessionCompactRequest,
+    SessionConfigSetRequest, SessionCreateRequest, SessionDiffsReadRequest,
     SessionDisconnectRequest, SessionEntryAppendRequest, SessionForkRequest,
     SessionGoalControlRequest, SessionHydrateRequest, SessionIdRequest,
     SessionMainlineResetRequest, SessionMainlineUndoResetRequest, SessionSearchRequest,
@@ -119,6 +120,8 @@ pub enum InboundCommand {
     SendToSession(SendToSessionRequest),
     /// Engine or Hub delivers an asynchronous child completion event (`orchestration.child_completed`).
     ChildCompleted(ChildCompletedEvent),
+    /// Host synchronizes caller-side First-Wins `dispatchId` and child-turn watermarks (`orchestration.wakeup.control`, `PLG-44`).
+    OrchestrationWakeupControl(OrchestrationWakeupControlRequest),
     /// Host registers or overrides a runtime provider manifest (`providers.upsert`).
     ProvidersUpsert(ProviderUpsertRequest),
     /// Host removes a runtime provider manifest (`providers.remove`).
@@ -207,6 +210,7 @@ impl InboundCommand {
             | Self::ApprovalDecide(_)
             | Self::HostHookResult(_)
             | Self::ChildCompleted(_)
+            | Self::OrchestrationWakeupControl(_)
             | Self::SessionDisconnect(_)
             | Self::SessionDelete(_) => CompactionLockPolicy::Allow,
 
@@ -443,6 +447,9 @@ impl InboundCommand {
                 .map_err(decode),
             "orchestration.child_completed" => serde_json::from_value(payload)
                 .map(Self::ChildCompleted)
+                .map_err(decode),
+            "orchestration.wakeup.control" => serde_json::from_value(payload)
+                .map(Self::OrchestrationWakeupControl)
                 .map_err(decode),
             "providers.upsert" => serde_json::from_value(payload)
                 .map(Self::ProvidersUpsert)

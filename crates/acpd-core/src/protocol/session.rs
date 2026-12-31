@@ -79,6 +79,9 @@ pub struct PromptSendRequest {
     /// Caller optionally authorizes parent LLM auto-wakeup on `orchestration.child_completed` (`TD-002a`); engine inherits the session default when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_parent_on_complete: Option<bool>,
+    /// Caller optionally supplies a unique per-dispatch ID echoed back on `orchestration.child_completed` for First-Wins dedup (`PLG-44`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
     /// Host optionally refreshes per-session MCP server definitions before this turn; engine applies them on next spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<Value>>,
@@ -169,6 +172,9 @@ pub struct SendToSessionRequest {
     /// Caller explicitly opts into parent LLM auto-wakeup on child completion (`TD-002a`); engine defaults to `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify_parent_on_complete: bool,
+    /// Caller optionally supplies a unique per-dispatch ID for First-Wins dedup across synchronous `waitForTurn` and asynchronous `orchestration.child_completed` (`PLG-44`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
 }
 
 /// `session.create` request payload.
@@ -843,6 +849,58 @@ pub struct ChildCompletedEvent {
     /// Explicit opt-in authorizing parent LLM auto-wakeup. Defaults to `false`.
     #[serde(default)]
     pub notify_parent_on_complete: bool,
+    /// Optional per-dispatch ID echoed from `send_to_session` / `prompt.send` for caller-host First-Wins dedup (`PLG-44`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
+    /// Monotonic 1-based mainline turn count of the child session when this turn settled, used by caller hosts for stale-wakeup watermark filtering (`PLG-44`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_turn_index: Option<u32>,
+    /// Child session's `mainline_epoch` when this turn settled, paired lexicographically with `child_turn_index` so mainline resets do not suppress post-reset wakeups (`PLG-44`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_mainline_epoch: Option<u64>,
+}
+
+/// Action kind for host-local `orchestration.wakeup.control` synchronization (`PLG-44`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationWakeupControlAction {
+    /// Registers an outbound cross-session `dispatchId` before sending (`wait_for_turn=true` enters `SyncWaiting`, `false` enters `AsyncHandover`).
+    Register,
+    /// Settles a synchronous `wait_for_turn` dispatch: consumes `dispatchId` when `completed=true`, or hands over to async delivery (flushing any parked event) when `completed=false`.
+    CompleteSync,
+    /// Advances a parent session's monotonic observed child-turn watermark after `read_session` or synchronous reply inspection.
+    Observe,
+}
+
+/// Host-local control request synchronizing caller-side First-Wins `dispatchId` and child-turn watermark state (`PLG-44`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationWakeupControlRequest {
+    /// Operation to apply to the parent session's wakeup gate.
+    pub action: OrchestrationWakeupControlAction,
+    /// Parent session ID owning the wakeup dedup gate.
+    pub parent_session_id: String,
+    /// Unique dispatch identifier for `register` / `complete_sync`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
+    /// Whether `register` should hold incoming `child_completed` in `SyncWaiting` until `complete_sync`.
+    #[serde(default)]
+    pub wait_for_turn: bool,
+    /// Whether `complete_sync` delivered a completed synchronous result (`true` -> consume & suppress async; `false` -> transition to `AsyncHandover`).
+    #[serde(default)]
+    pub completed: bool,
+    /// Originating node ID of the child session (empty/omitted defaults to this engine's `node_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_node_id: Option<String>,
+    /// Child session ID whose turn watermark is being updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
+    /// Monotonic completed mainline turn index observed by the parent session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_turn_index: Option<u32>,
+    /// Child session `mainline_epoch` paired with `observed_turn_index` (defaults to `0` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_mainline_epoch: Option<u64>,
 }
 
 /// Transcript scope filter for `session.search` (ADR 0007 §5.2).
