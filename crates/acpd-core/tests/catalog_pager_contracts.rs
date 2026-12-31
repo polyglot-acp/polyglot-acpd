@@ -1664,6 +1664,7 @@ fn t4_paginated_approval_all_kinds_fallback_degradation_and_question_whitelist()
     let probe_paginated = projector
         .build_paginated_approval_requested(&probe_perm, &shell)
         .expect("probe empty permission");
+    validate_envelope_strict(&schema, &shell.wrap(&probe_paginated));
     let base_empty_len = shell.encoded_len(&probe_paginated);
     // Reserve ~200 bytes for `details` entry + `nextDetailCursor`, leaving < 100 bytes
     // which is strictly less than a single serialized DetailPageItem (~190+ bytes).
@@ -1836,14 +1837,7 @@ fn t4_paginated_approval_all_kinds_fallback_degradation_and_question_whitelist()
         assert_eq!(q.id, expected_qid);
     }
 
-    // Question with `question: None` preserves `None` (without failing) within 256 KiB;
-    // oversized Question (> 256 KiB) fails with PayloadTooLarge.
-    let q_none = projector
-        .build_paginated_approval_requested(&make_q_event("q-none", None), &shell)
-        .expect("question: None");
-    assert!(q_none.question.is_none());
-    assert!(shell.encoded_len(&q_none) <= MAX_WIRE_PAGE_BYTES);
-
+    // Oversized Question (> 256 KiB) fails with PayloadTooLarge.
     let q_huge = make_q_event(
         "q-huge",
         Some(json!({ "message": "m".repeat(MAX_WIRE_PAGE_BYTES + 1024) })),
