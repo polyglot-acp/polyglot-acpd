@@ -127,6 +127,7 @@ impl AcpdEngine {
             }
             let full_disconnect_settle = forced_disconnect
                 || (is_detached_completion && res.stop_reason == StopReason::Cancelled);
+            let was_host_turn = sess.state.is_host_maintenance_turn_active();
             let now = now_rfc3339();
             let mut ops = if full_disconnect_settle {
                 // Live peer was detached & killed (suppressing `PeerEvent::Closed`) or a detached
@@ -272,6 +273,7 @@ impl AcpdEngine {
                 }
             } else {
                 let post_turn_auto = popped.is_none()
+                    && !was_host_turn
                     && !yielded_to_background
                     && res.stop_reason == crate::acp::StopReason::EndTurn
                     && !sess.compacting

@@ -1035,6 +1035,7 @@ impl AcpdEngine {
                                                 sess.mid_turn_auto_compact_streak = 0;
                                             } else if sess.state.header.status
                                                 == SessionStatus::Running
+                                                && !sess.state.is_host_maintenance_turn_active()
                                                 && !sess.compacting
                                                 && !sess.auto_compact_halted
                                                 && sess.pending_compaction.is_none()
@@ -1437,13 +1438,17 @@ impl AcpdEngine {
                                 }
                                 if was_busy || was_compacting {
                                     let now = now_rfc3339();
+                                    let touch_updated_at =
+                                        sess.state.should_touch_activity_timestamp();
                                     let mut ops = sess.state.finalize_all_open_entries(
                                         &now,
                                         crate::acp::ToolCallStatus::Failed,
                                     );
                                     sess.state.header.status = SessionStatus::Error;
                                     sess.state.header.activity_state = AgentActivityState::Error;
-                                    sess.state.header.updated_at = Some(now);
+                                    if touch_updated_at {
+                                        sess.state.header.updated_at = Some(now);
+                                    }
                                     ops.push(TranscriptDeltaOp::StatusUpdate {
                                         status: SessionStatus::Error,
                                         activity_state: AgentActivityState::Error,
@@ -1476,6 +1481,7 @@ impl AcpdEngine {
                                         engine.emit_delta(batch);
                                     }
                                 } else {
+                                    sess.state.clear_active_turn_meta();
                                     let now = now_rfc3339();
                                     let sub_op = sess.state.settle_all_running_subagents(
                                         crate::hub::SubagentStatus::Failed,

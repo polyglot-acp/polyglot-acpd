@@ -118,6 +118,7 @@ fn make_user_prompt(id: &str, text: &str) -> TranscriptEntry {
         branch_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     }
 }
 
@@ -141,6 +142,7 @@ fn make_assistant(id: &str, text: &str, is_streaming: bool) -> TranscriptEntry {
         landed_by: None,
         merge_group_id: None,
         landed_trace: Vec::new(),
+        turn_meta: None,
     }
 }
 
@@ -168,6 +170,7 @@ fn make_tool_call(
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     }
 }
 
@@ -193,6 +196,7 @@ fn make_queued_prompt(
         created_at_ms,
         created_at: created_at.map(ToOwned::to_owned),
         is_child_completion_notification: false,
+        turn_meta: None,
     }
 }
 
@@ -976,6 +980,7 @@ fn t3_detail_five_part_order_kinds_filter_thought_shell_landed_trace_and_unavail
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     };
     let th_target = DetailTarget::Entry {
         entry_id: "th-1".to_string(),
@@ -1986,6 +1991,7 @@ fn t5_project_catalog_delta_all_ops_expansion_and_multi_frame_splitting() {
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     };
     let live_shell = TranscriptEntry::LocalShell {
         id: "sh-live".to_string(),

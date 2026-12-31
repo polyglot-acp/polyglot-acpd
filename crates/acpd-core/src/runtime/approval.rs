@@ -135,7 +135,7 @@ impl AcpdEngine {
                         };
                         sess.state.header.status = next_status;
                         sess.state.header.activity_state = next_activity;
-                        sess.state.header.updated_at = Some(now_rfc3339());
+                        sess.state.touch_updated_at_if_allowed(&now_rfc3339());
                         self.push_ops_and_maybe_flush(
                             sess,
                             vec![TranscriptDeltaOp::StatusUpdate {

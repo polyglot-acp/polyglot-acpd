@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 
 use crate::acp::ToolCallContent;
 use crate::hub::{
-    sanitize_entry_raw_input, AgentActivityState, ChildCompletionStatus, PromptAttachmentSummary,
-    SessionDiffRecord, SessionHeader, SessionStatus, SessionUsage, SubagentRecord, SubagentStatus,
-    TranscriptDeltaOp, TranscriptEntry,
+    sanitize_entry_raw_input, AgentActivityState, ChildCompletionStatus, HostTurnMeta,
+    PromptAttachmentSummary, SessionDiffRecord, SessionHeader, SessionStatus, SessionUsage,
+    SubagentRecord, SubagentStatus, TranscriptDeltaOp, TranscriptEntry,
 };
 
 use super::{entry_branch_id, entry_id_of, entry_is_detached, entry_subagent_id, SessionState};
@@ -83,7 +83,45 @@ impl SessionState {
             last_turn_completed_assistant_id: None,
             entry_counter: 0,
             explicit_subagent_ids: BTreeSet::new(),
+            active_turn_meta: None,
         }
+    }
+
+    /// Returns the resolved [`HostTurnMeta`] of the currently executing foreground turn, if any.
+    pub fn active_turn_meta(&self) -> Option<&HostTurnMeta> {
+        self.active_turn_meta.as_ref()
+    }
+
+    /// Returns `true` when the currently active turn is a host-maintenance turn (`ADR 0019`).
+    pub fn is_host_maintenance_turn_active(&self) -> bool {
+        self.active_turn_meta
+            .as_ref()
+            .is_some_and(HostTurnMeta::is_host)
+    }
+
+    /// Returns `true` when the active turn is allowed to advance `header.updated_at` (`ADR 0019`).
+    pub fn should_touch_activity_timestamp(&self) -> bool {
+        self.active_turn_meta
+            .as_ref()
+            .map_or(true, HostTurnMeta::should_touch_activity_timestamp)
+    }
+
+    /// Advances `header.updated_at` only if the active turn permits touching the activity timestamp.
+    pub fn touch_updated_at_if_allowed(&mut self, now: &str) {
+        if self.should_touch_activity_timestamp() {
+            self.header.updated_at = Some(now.to_string());
+        }
+    }
+
+    /// Sets transient host-turn metadata atomically when reserving a turn (before Step 0 hooks)
+    /// so early cancel/disconnect/abort paths honor timestamp and title isolation uniformly.
+    pub fn set_active_turn_meta(&mut self, turn_meta: Option<HostTurnMeta>) {
+        self.active_turn_meta = turn_meta;
+    }
+
+    /// Clears transient host-turn metadata once a turn settles, errors, or tears down.
+    pub fn clear_active_turn_meta(&mut self) {
+        self.active_turn_meta = None;
     }
 
     /// Allocates the next monotonic entry ID scoped to this session.
@@ -143,10 +181,45 @@ impl SessionState {
         delegation_depth: Option<u32>,
         sender_device_name: Option<String>,
     ) -> Vec<TranscriptDeltaOp> {
+        self.apply_user_prompt_with_turn_meta(
+            text,
+            now,
+            is_steered,
+            attachments,
+            invoked_skill_label,
+            compat_notice,
+            source_session_id,
+            source_session_title,
+            delegation_depth,
+            sender_device_name,
+            None,
+        )
+    }
+
+    /// Appends a rich user or host-maintenance prompt (`ADR 0019`), resolving `turn_meta`
+    /// defaults (`hostTurnId = entry.id` when omitted), guarding `header.updated_at`, and
+    /// suppressing auto-title derivation on host maintenance turns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_user_prompt_with_turn_meta(
+        &mut self,
+        text: impl Into<String>,
+        now: &str,
+        is_steered: bool,
+        attachments: Vec<PromptAttachmentSummary>,
+        invoked_skill_label: Option<String>,
+        compat_notice: Option<String>,
+        source_session_id: Option<String>,
+        source_session_title: Option<String>,
+        delegation_depth: Option<u32>,
+        sender_device_name: Option<String>,
+        turn_meta: Option<HostTurnMeta>,
+    ) -> Vec<TranscriptDeltaOp> {
         let mut ops = self.finalize_streaming_tail(now);
         self.last_turn_completed_assistant_id = None;
         let prompt_text: String = text.into();
         let id = self.next_entry_id("user");
+        let resolved_turn_meta = turn_meta.map(|meta| meta.with_resolved_defaults(&id));
+        self.active_turn_meta = resolved_turn_meta.clone();
         let entry = TranscriptEntry::UserPrompt {
             id,
             timestamp: now.to_string(),
@@ -162,15 +235,19 @@ impl SessionState {
             branch_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: resolved_turn_meta,
         };
         self.entries.push(entry.clone());
         self.refresh_branch_header_fields();
         self.header.status = SessionStatus::Running;
         self.header.activity_state = AgentActivityState::Thinking;
-        self.header.updated_at = Some(now.to_string());
+        self.touch_updated_at_if_allowed(now);
 
         ops.push(TranscriptDeltaOp::EntryAppend { entry });
-        if self.header.custom_title.is_none() && is_placeholder_title(&self.header.title) {
+        if !self.is_host_maintenance_turn_active()
+            && self.header.custom_title.is_none()
+            && is_placeholder_title(&self.header.title)
+        {
             if let Some(fallback) = derive_prompt_fallback_title(&prompt_text) {
                 self.header.title = fallback.clone();
                 ops.push(TranscriptDeltaOp::TitleUpdate { title: fallback });

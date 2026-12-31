@@ -185,6 +185,7 @@ mod tests {
                         landed_by: None,
                         merge_group_id: None,
                         landed_trace: Vec::new(),
+                        turn_meta: None,
                     },
                 },
                 TranscriptDeltaOp::TextAppend {

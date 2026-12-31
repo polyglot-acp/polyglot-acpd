@@ -1771,6 +1771,7 @@ fn detail_page_tool_output_distinguishes_content_text_and_raw_output_origin() {
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     };
 
     let mut projector = acpd_core::catalog_pager::CatalogProjectionState::with_boot_id("boot-o");
@@ -2160,4 +2161,310 @@ async fn engine_routes_standard_and_agy_subagents_without_splitting_parent_or_po
     validate_against_schema(&schema, &schema, &env_val, "catalog.snapshot.subagents").expect(
         "CatalogSessionSnapshot with subagents and subagentId must validate against schema",
     );
+}
+
+#[test]
+fn host_maintenance_turn_contract_schema_and_catalog_projection() {
+    use acpd_core::acp::{ParsedSessionUpdate, SessionPromptResult, StopReason, ToolCallStatus};
+    use acpd_core::catalog_pager::{CatalogProjectionState, EnvelopeShell};
+    use acpd_core::hub::{
+        CatalogEntry, HostTurnMeta, HostTurnPillMeta, PromptSendRequest, QueuedPromptRecord,
+        SessionSnapshotEvent, TranscriptEntry, TurnOrigin, TurnPresentation,
+    };
+    use acpd_core::reducer::{entry_turn_meta, SessionState};
+
+    let (schema, _) = load_schema_and_golden();
+
+    // 1. `prompt.send` with `turnMeta` validates cleanly against Hub Protocol v1 JSON Schema.
+    let prompt_env = json!({
+        "version": 1,
+        "id": "msg-host-turn-1",
+        "type": "prompt.send",
+        "timestamp": "2026-12-31T17:20:00Z",
+        "nodeId": "node-desktop-1",
+        "payload": {
+            "sessionId": "sess-host-turn-1",
+            "prompt": "Summarize key decisions into KB.",
+            "turnMeta": {
+                "origin": "host",
+                "presentation": "pill",
+                "touchActivityTimestamp": false,
+                "pillMeta": {
+                    "label": "Distilled knowledge",
+                    "icon": "sparkle",
+                    "undoToken": "undo-kb-42"
+                }
+            }
+        }
+    });
+    validate_against_schema(&schema, &schema, &prompt_env, "prompt.send.turnMeta")
+        .expect("prompt.send with turnMeta must validate against schema");
+    let parsed_req: PromptSendRequest =
+        serde_json::from_value(prompt_env["payload"].clone()).expect("deserialize PromptSendRequest");
+    assert_eq!(
+        parsed_req.turn_meta.as_ref().map(|m| m.origin),
+        Some(TurnOrigin::Host)
+    );
+
+    // 2. Pure state machine: auto-fills `hostTurnId = UserPrompt.id`, stamps all entries,
+    //    preserves `header.updated_at` and placeholder title across the whole turn, and clears
+    //    `active_turn_meta` once settled.
+    let mut state = SessionState::new(
+        "sess-host-turn-1",
+        Some("node-desktop-1".to_string()),
+        None,
+        "/workspace/demo-app",
+        "agy",
+        "New Session",
+        "2026-12-31T17:00:00Z",
+    );
+    let initial_updated_at = state.header.updated_at.clone();
+
+    let host_meta = HostTurnMeta {
+        origin: TurnOrigin::Host,
+        presentation: None, // resolves to Pill
+        touch_activity_timestamp: None, // resolves to false
+        host_turn_id: None, // resolves to UserPrompt.id
+        pill_meta: Some(HostTurnPillMeta {
+            label: "Distilled knowledge".to_string(),
+            icon: Some("sparkle".to_string()),
+            undo_token: Some("undo-kb-42".to_string()),
+        }),
+    };
+    state.apply_user_prompt_with_turn_meta(
+        "Extract durable insights.",
+        "2026-12-31T17:20:01Z",
+        false,
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(host_meta),
+    );
+    assert_eq!(
+        state.header.updated_at, initial_updated_at,
+        "host turn UserPrompt must preserve header.updated_at"
+    );
+    assert_eq!(
+        state.header.title, "New Session",
+        "host turn must not overwrite placeholder title"
+    );
+
+    state.apply_update(
+        &ParsedSessionUpdate::AgentThoughtChunk {
+            text: "Reviewing thread".to_string(),
+            message_id: None,
+            subagent_id: None,
+        },
+        "2026-12-31T17:20:02Z",
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::ToolCall {
+            tool_call_id: "tc-kb-1".to_string(),
+            title: "polyglot_kb_crystallize".to_string(),
+            kind: Some("execute".to_string()),
+            status: ToolCallStatus::Completed,
+            locations: Vec::new(),
+            content: Vec::new(),
+            raw_input: Some(json!({"title": "ADR 0019"})),
+            raw_output: Some(json!({"ok": true})),
+            is_background_meta: false,
+            subagent_id: None,
+        },
+        "2026-12-31T17:20:03Z",
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::SessionInfoUpdate {
+            title: Some("Should Not Overwrite During Host Turn".to_string()),
+            thread_status: None,
+            goal: None,
+        },
+        "2026-12-31T17:20:04Z",
+    );
+    state.apply_update(
+        &ParsedSessionUpdate::AgentMessageChunk {
+            text: "Crystallized 1 note.".to_string(),
+            message_id: Some("m-host-1".to_string()),
+            phase: None,
+            subagent_id: None,
+        },
+        "2026-12-31T17:20:05Z",
+    );
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            meta: None,
+        },
+        "2026-12-31T17:20:06Z",
+        Some(5000),
+    );
+
+    assert_eq!(
+        state.header.updated_at, initial_updated_at,
+        "header.updated_at must remain frozen after full host maintenance turn"
+    );
+    assert_eq!(
+        state.header.title, "New Session",
+        "SessionInfoUpdate during host turn must not overwrite session title"
+    );
+    assert!(
+        state.active_turn_meta().is_none(),
+        "active_turn_meta must clear upon turn settlement"
+    );
+
+    // Delayed async SessionInfoUpdate arriving right after a host turn settles must still NOT
+    // overwrite the session title (`Spear P1-2`).
+    state.apply_update(
+        &ParsedSessionUpdate::SessionInfoUpdate {
+            title: Some("Delayed Host Turn Title Leak".to_string()),
+            thread_status: None,
+            goal: None,
+        },
+        "2026-12-31T17:20:07Z",
+    );
+    assert_eq!(
+        state.header.title, "New Session",
+        "delayed async SessionInfoUpdate right after host turn must not overwrite title"
+    );
+
+    // Queue-time sanitization drops empty pill labels and clamps oversized fields (`Shield P1-1`).
+    let unsanitized = HostTurnMeta {
+        origin: TurnOrigin::Host,
+        presentation: Some(TurnPresentation::Pill),
+        touch_activity_timestamp: Some(false),
+        host_turn_id: Some("x".repeat(300)),
+        pill_meta: Some(HostTurnPillMeta {
+            label: "   ".to_string(),
+            icon: Some("sparkle".to_string()),
+            undo_token: None,
+        }),
+    }
+    .sanitize_bounds();
+    assert!(unsanitized.pill_meta.is_none());
+    assert!(
+        unsanitized
+            .host_turn_id
+            .as_deref()
+            .is_some_and(|s| s.len() <= acpd_core::hub::MAX_HOST_TURN_ID_BYTES)
+    );
+    assert_eq!(state.entries.len(), 4);
+    let expected_host_turn_id = match &state.entries[0] {
+        TranscriptEntry::UserPrompt { id, .. } => id.clone(),
+        other => panic!("expected UserPrompt, got {other:?}"),
+    };
+    for entry in &state.entries {
+        let meta = entry_turn_meta(entry).expect("every host-turn entry must carry turnMeta");
+        assert_eq!(meta.origin, TurnOrigin::Host);
+        assert_eq!(meta.presentation, Some(TurnPresentation::Pill));
+        assert_eq!(meta.touch_activity_timestamp, Some(false));
+        assert_eq!(
+            meta.host_turn_id.as_deref(),
+            Some(expected_host_turn_id.as_str())
+        );
+    }
+
+    // 3. Subsequent normal user turn advances `header.updated_at` and has `turn_meta == None`.
+    state.apply_user_prompt(
+        "Real human question",
+        "2026-12-31T17:25:00Z",
+        false,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        state.header.updated_at.as_deref(),
+        Some("2026-12-31T17:25:00Z")
+    );
+    assert_eq!(state.header.title, "Real human question");
+    assert!(entry_turn_meta(state.entries.last().unwrap()).is_none());
+
+    // 4. Catalog projection preserves `turnMeta` on all 4 entry kinds + queued items and validates.
+    let snap = SessionSnapshotEvent {
+        header: state.header.clone(),
+        seq: 10,
+        entries: state.entries.clone(),
+        plan: Vec::new(),
+        usage: None,
+        goal: None,
+        config_options: Vec::new(),
+        available_commands: Vec::new(),
+        pending_approvals: Vec::new(),
+        acp_session_id: None,
+        provider_affinities: Default::default(),
+        mainline_epoch: 0,
+        side_branches: Vec::new(),
+        branch_handles: Vec::new(),
+        queued_prompts: vec![QueuedPromptRecord {
+            id: "q-host-1".to_string(),
+            text: "Queued maintenance".to_string(),
+            blocks: Vec::new(),
+            attachments: Vec::new(),
+            workflow_mode_name: None,
+            sender_device_name: None,
+            source_session_id: None,
+            source_session_title: None,
+            delegation_depth: None,
+            delegation_chain: Vec::new(),
+            config_overrides: Default::default(),
+            restore_config_after_turn: Default::default(),
+            created_at_ms: Some(1_798_737_600_000),
+            created_at: Some("2026-12-31T17:20:00Z".to_string()),
+            is_child_completion_notification: false,
+            turn_meta: Some(HostTurnMeta {
+                origin: TurnOrigin::Host,
+                presentation: Some(TurnPresentation::Hidden),
+                touch_activity_timestamp: Some(false),
+                host_turn_id: Some("ht-queued-1".to_string()),
+                pill_meta: None,
+            }),
+        }],
+        is_queue_paused: false,
+        queue_pause_reason: None,
+        bypass_permissions: false,
+        steer_phase: Default::default(),
+        steer_buffer: Vec::new(),
+        background_tasks: Vec::new(),
+        subagents: Vec::new(),
+    };
+    let mut projector = CatalogProjectionState::with_boot_id("boot-host-turn");
+    let shell = EnvelopeShell {
+        id: "snap-cat-host-turn-1".to_string(),
+        message_type: "session.snapshot".to_string(),
+        timestamp: "2026-12-31T17:25:01Z".to_string(),
+        node_id: Some("node-desktop-1".to_string()),
+        correlation_id: Some("ht-snap-1".to_string()),
+    };
+    let cat_snap = projector
+        .build_catalog_snapshot(&snap, &shell)
+        .expect("build catalog snapshot");
+    assert_eq!(cat_snap.entries.len(), 5);
+    for entry in &cat_snap.entries[..4] {
+        let tm = match entry {
+            CatalogEntry::UserPrompt { turn_meta, .. }
+            | CatalogEntry::Thought { turn_meta, .. }
+            | CatalogEntry::ToolCall { turn_meta, .. }
+            | CatalogEntry::AssistantMessage { turn_meta, .. } => turn_meta.as_ref(),
+            other => panic!("unexpected catalog entry: {other:?}"),
+        }
+        .expect("CatalogEntry must preserve turnMeta");
+        assert_eq!(
+            tm.host_turn_id.as_deref(),
+            Some(expected_host_turn_id.as_str())
+        );
+    }
+    assert_eq!(
+        cat_snap.queued_prompts[0]
+            .turn_meta
+            .as_ref()
+            .and_then(|m| m.host_turn_id.as_deref()),
+        Some("ht-queued-1")
+    );
+    let env_val = serde_json::to_value(shell.wrap(&cat_snap)).unwrap();
+    validate_against_schema(&schema, &schema, &env_val, "catalog.snapshot.turnMeta")
+        .expect("CatalogSessionSnapshot with turnMeta must validate against schema");
 }

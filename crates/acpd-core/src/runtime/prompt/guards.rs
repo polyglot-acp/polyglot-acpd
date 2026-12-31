@@ -64,6 +64,7 @@ impl AcpdEngine {
             Some(&message),
             &now,
         );
+        let touch_updated_at = sess.state.should_touch_activity_timestamp();
         let mut ops = if sess.live.is_none() {
             // No live peer remains (e.g. forced timeout disconnect or failed connect), so
             // finalize ALL open entries including killed background daemons.
@@ -80,6 +81,7 @@ impl AcpdEngine {
                 &bg_ids,
             );
             sess.state.clear_turn_completed_assistant_id();
+            sess.state.clear_active_turn_meta();
             let _ = sess
                 .semantic
                 .on_turn_settled(crate::acp::StopReason::Cancelled);
@@ -105,7 +107,9 @@ impl AcpdEngine {
         sess.state.header.activity_state = AgentActivityState::Error;
         sess.state.header.has_pending_permission = false;
         sess.state.header.has_pending_question = false;
-        sess.state.header.updated_at = Some(now);
+        if touch_updated_at {
+            sess.state.header.updated_at = Some(now);
+        }
         ops.push(TranscriptDeltaOp::StatusUpdate {
             status: SessionStatus::Error,
             activity_state: AgentActivityState::Error,
@@ -486,6 +490,7 @@ fn cleanup_aborted_turn(
         Some("Prompt turn terminated unexpectedly."),
         &now,
     );
+    let touch_updated_at = sess.state.should_touch_activity_timestamp();
     let mut ops = sess
         .state
         .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
@@ -513,7 +518,9 @@ fn cleanup_aborted_turn(
         sess.state.header.activity_state = AgentActivityState::Error;
         sess.state.header.has_pending_permission = false;
         sess.state.header.has_pending_question = false;
-        sess.state.header.updated_at = Some(now);
+        if touch_updated_at {
+            sess.state.header.updated_at = Some(now);
+        }
         ops.push(TranscriptDeltaOp::StatusUpdate {
             status: SessionStatus::Error,
             activity_state: AgentActivityState::Error,

@@ -1691,6 +1691,7 @@ mod tests {
                 subagent_id: None,
                 detached: false,
                 detached_at_epoch: None,
+                turn_meta: None,
             };
 
         let hydrate_entries = |entries: Vec<TranscriptEntry>, seq: u64| {
@@ -1726,6 +1727,7 @@ mod tests {
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
+                    turn_meta: None,
                 }],
                 5,
             ))
@@ -1905,6 +1907,7 @@ mod tests {
             landed_by: None,
             merge_group_id: None,
             landed_trace: Vec::new(),
+            turn_meta: None,
         };
         let split_env = Envelope::new(
             "d-big",
@@ -2057,6 +2060,7 @@ mod tests {
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
 
         let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
@@ -2091,6 +2095,7 @@ mod tests {
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
+                    turn_meta: None,
                 }],
                 5,
             ))
@@ -2289,6 +2294,7 @@ mod tests {
                     landed_by: None,
                     merge_group_id: None,
                     landed_trace: Vec::new(),
+                    turn_meta: None,
                 });
             } else {
                 entries.push(TranscriptEntry::UserPrompt {
@@ -2306,6 +2312,7 @@ mod tests {
                     branch_id: None,
                     detached: false,
                     detached_at_epoch: None,
+                    turn_meta: None,
                 });
             }
         }
@@ -2448,6 +2455,7 @@ mod tests {
             branch_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         let make_asst = |id: &str, text: &str| TranscriptEntry::AssistantMessage {
             id: id.to_string(),
@@ -2468,6 +2476,7 @@ mod tests {
             landed_by: None,
             merge_group_id: None,
             landed_trace: Vec::new(),
+            turn_meta: None,
         };
         let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
             Envelope::new(
@@ -2682,6 +2691,7 @@ mod tests {
             branch_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         let make_asst = |id: &str, text: &str| TranscriptEntry::AssistantMessage {
             id: id.to_string(),
@@ -2702,6 +2712,7 @@ mod tests {
             landed_by: None,
             merge_group_id: None,
             landed_trace: Vec::new(),
+            turn_meta: None,
         };
         let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
             Envelope::new(
@@ -2916,6 +2927,7 @@ mod tests {
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         let hydrate = |entries: Vec<TranscriptEntry>, seq: u64| {
             Envelope::new(
@@ -3125,6 +3137,7 @@ mod tests {
                         landed_by: None,
                         merge_group_id: None,
                         landed_trace: Vec::new(),
+                        turn_meta: None,
                     },
                 }],
             })

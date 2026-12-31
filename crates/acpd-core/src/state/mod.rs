@@ -25,8 +25,8 @@ use crate::acp::{
     AvailableCommand, ConfigOption, GoalSnapshot, PlanEntry, StopReason, ToolCallContent,
 };
 use crate::hub::{
-    BranchHandleRecord, SessionHeader, SessionUsage, SideBranchRecord, SubagentRecord,
-    TranscriptEntry,
+    BranchHandleRecord, HostTurnMeta, SessionHeader, SessionUsage, SideBranchRecord,
+    SubagentRecord, TranscriptEntry,
 };
 
 pub use self::branch_landing::{
@@ -109,6 +109,11 @@ pub struct SessionState {
     /// `subagent_spawned`/`subagent_finished` notifications (vs. provider-inferred flat streams).
     #[serde(skip)]
     pub(super) explicit_subagent_ids: BTreeSet<String>,
+    /// Transient resolved [`HostTurnMeta`] for the active foreground turn (`ADR 0019`),
+    /// stamped onto every entry emitted during that turn and used to guard `header.updated_at`
+    /// and placeholder auto-titling until turn settlement or teardown.
+    #[serde(skip)]
+    pub(super) active_turn_meta: Option<HostTurnMeta>,
 }
 
 /// Returns the canonical entry ID for any [`TranscriptEntry`] variant.
@@ -159,6 +164,17 @@ pub fn entry_subagent_id(entry: &TranscriptEntry) -> Option<&str> {
         TranscriptEntry::Thought { subagent_id, .. }
         | TranscriptEntry::AssistantMessage { subagent_id, .. }
         | TranscriptEntry::ToolCall { subagent_id, .. } => subagent_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// Returns the attached [`HostTurnMeta`] if `entry` belongs to a tagged turn (`ADR 0019`).
+pub fn entry_turn_meta(entry: &TranscriptEntry) -> Option<&HostTurnMeta> {
+    match entry {
+        TranscriptEntry::UserPrompt { turn_meta, .. }
+        | TranscriptEntry::Thought { turn_meta, .. }
+        | TranscriptEntry::AssistantMessage { turn_meta, .. }
+        | TranscriptEntry::ToolCall { turn_meta, .. } => turn_meta.as_ref(),
         _ => None,
     }
 }

@@ -17,9 +17,9 @@ use crate::acp::{
 
 use super::{
     is_false, is_zero_u64, AgentActivityState, BackgroundTaskRecord, BranchHandleRecord,
-    BranchLandedBy, ChildCompletionStatus, PromptAttachmentSummary, ProviderAffinityRecord,
-    SessionHeader, SessionStatus, SessionUsage, SideBranchRecord, SideBranchSummaryIndex,
-    SteerPhase, SubagentRecord,
+    BranchLandedBy, ChildCompletionStatus, HostTurnMeta, PromptAttachmentSummary,
+    ProviderAffinityRecord, SessionHeader, SessionStatus, SessionUsage, SideBranchRecord,
+    SideBranchSummaryIndex, SteerPhase, SubagentRecord,
 };
 
 /// Structured agent error payload matching `AgentError` in `spec/hub-protocol-v1.schema.json`.
@@ -702,6 +702,9 @@ pub struct CatalogQueuedPromptItem {
     /// Marks whether this queued prompt represents an opted-in child-completion wakeup.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_child_completion_notification: bool,
+    /// Node projects host-maintenance turn metadata preserved on queued prompts (`ADR 0019`); clients render queued indicators read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_meta: Option<HostTurnMeta>,
 }
 
 /// Catalog-only frozen trace entry nested inside `AssistantMessageCatalogEntry.landedTrace`.
@@ -882,6 +885,9 @@ pub enum CatalogEntry {
             skip_serializing_if = "Option::is_none"
         )]
         detached_at_epoch: Option<u64>,
+        /// Node projects resolved host-maintenance turn metadata from the engine (`ADR 0019`); clients group and project entries by it read-only.
+        #[serde(rename = "turnMeta", default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Assistant message catalog entry carrying prose (or UTF-8 slice) and catalog-only `landedTrace`.
     AssistantMessage {
@@ -965,6 +971,9 @@ pub enum CatalogEntry {
         /// Catalog-only frozen trace items from a landed side branch.
         #[serde(rename = "landedTrace", default, skip_serializing_if = "Vec::is_empty")]
         landed_trace: Vec<LandedTraceCatalogEntry>,
+        /// Node projects resolved host-maintenance turn metadata from the engine (`ADR 0019`); clients group and project entries by it read-only.
+        #[serde(rename = "turnMeta", default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Tool call catalog entry strictly excluding `rawInput`, `rawOutput`, `content`, and diff bodies.
     ToolCall {
@@ -1023,6 +1032,9 @@ pub enum CatalogEntry {
             skip_serializing_if = "Option::is_none"
         )]
         detached_at_epoch: Option<u64>,
+        /// Node projects resolved host-maintenance turn metadata from the engine (`ADR 0019`); clients group and project entries by it read-only.
+        #[serde(rename = "turnMeta", default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Chain-of-thought catalog entry strictly excluding raw reasoning text.
     Thought {
@@ -1079,6 +1091,9 @@ pub enum CatalogEntry {
             skip_serializing_if = "Option::is_none"
         )]
         detached_at_epoch: Option<u64>,
+        /// Node projects resolved host-maintenance turn metadata from the engine (`ADR 0019`); clients group and project entries by it read-only.
+        #[serde(rename = "turnMeta", default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Local shell catalog entry strictly excluding `stdout` and `stderr` streams.
     LocalShell {

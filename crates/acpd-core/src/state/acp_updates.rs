@@ -166,7 +166,7 @@ impl SessionState {
                 tokens_after,
                 error,
             } => {
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 self.apply_compaction_transition(
                     compaction_id.as_deref(),
                     *status,
@@ -183,7 +183,7 @@ impl SessionState {
                 text,
             } => {
                 if !text.is_empty() {
-                    self.header.updated_at = Some(now.to_string());
+                    self.touch_updated_at_if_allowed(now);
                 }
                 self.apply_compaction_summary_chunk(compaction_id.as_deref(), text, now)
             }
@@ -202,10 +202,20 @@ impl SessionState {
                     let user_prompt_count = self
                         .entries
                         .iter()
-                        .filter(|e| matches!(e, TranscriptEntry::UserPrompt { .. }))
+                        .filter(|e| {
+                            matches!(
+                                e,
+                                TranscriptEntry::UserPrompt { turn_meta, .. }
+                                if !turn_meta.as_ref().is_some_and(crate::hub::HostTurnMeta::is_host)
+                            )
+                        })
                         .count();
                     let first_prompt_fallback = self.entries.iter().find_map(|e| match e {
-                        TranscriptEntry::UserPrompt { text, .. } => {
+                        TranscriptEntry::UserPrompt { text, turn_meta, .. }
+                            if !turn_meta
+                                .as_ref()
+                                .is_some_and(crate::hub::HostTurnMeta::is_host) =>
+                        {
                             derive_prompt_fallback_title(text)
                         }
                         _ => None,
@@ -213,7 +223,22 @@ impl SessionState {
                     let is_fallback_title = first_prompt_fallback
                         .as_deref()
                         .is_some_and(|fb| fb == self.header.title);
-                    let can_accept_auto_title = self.header.custom_title.is_none()
+                    let last_prompt_is_host = self.entries.iter().rev().find_map(|e| match e {
+                        TranscriptEntry::UserPrompt {
+                            detached: false,
+                            branch_id: None,
+                            turn_meta,
+                            ..
+                        } => Some(
+                            turn_meta
+                                .as_ref()
+                                .is_some_and(crate::hub::HostTurnMeta::is_host),
+                        ),
+                        _ => None,
+                    }) == Some(true);
+                    let can_accept_auto_title = !self.is_host_maintenance_turn_active()
+                        && !last_prompt_is_host
+                        && self.header.custom_title.is_none()
                         && !is_multi_provider
                         && !is_polluted_handoff_title(t)
                         && (is_placeholder_title(&self.header.title)
@@ -240,7 +265,7 @@ impl SessionState {
                 if text.is_empty() {
                     return Vec::new();
                 }
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 let mut ops = Vec::new();
                 if let Some(sub_id) = subagent_id.as_deref() {
                     if let Some(TranscriptEntry::Thought {
@@ -277,6 +302,7 @@ impl SessionState {
                         subagent_id: Some(sub_id.to_string()),
                         detached: false,
                         detached_at_epoch: None,
+                        turn_meta: self.active_turn_meta.clone(),
                     };
                     self.entries.push(entry.clone());
                     self.refresh_branch_header_fields();
@@ -320,6 +346,7 @@ impl SessionState {
                     subagent_id: None,
                     detached: false,
                     detached_at_epoch: None,
+                    turn_meta: self.active_turn_meta.clone(),
                 };
                 self.entries.push(entry.clone());
                 self.refresh_branch_header_fields();
@@ -336,7 +363,7 @@ impl SessionState {
                 if text.is_empty() {
                     return Vec::new();
                 }
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 let mut ops = Vec::new();
                 if let Some(sub_id) = subagent_id.as_deref() {
                     if let Some(TranscriptEntry::AssistantMessage {
@@ -387,6 +414,7 @@ impl SessionState {
                         landed_by: None,
                         merge_group_id: None,
                         landed_trace: Vec::new(),
+                        turn_meta: self.active_turn_meta.clone(),
                     };
                     self.entries.push(entry.clone());
                     self.refresh_branch_header_fields();
@@ -444,6 +472,7 @@ impl SessionState {
                     landed_by: None,
                     merge_group_id: None,
                     landed_trace: Vec::new(),
+                    turn_meta: self.active_turn_meta.clone(),
                 };
                 self.entries.push(entry.clone());
                 self.refresh_branch_header_fields();
@@ -463,7 +492,7 @@ impl SessionState {
                 subagent_id,
                 ..
             } => {
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 let mut ops = if let Some(sub_id) = subagent_id.as_deref() {
                     // Subagent tool calls NEVER finalize the parent mainline's streaming reply.
                     self.finalize_subagent_streaming_tail(sub_id, now)
@@ -543,6 +572,7 @@ impl SessionState {
                     subagent_id: subagent_id.clone(),
                     detached: false,
                     detached_at_epoch: None,
+                    turn_meta: self.active_turn_meta.clone(),
                 };
                 self.entries.push(entry.clone());
                 self.refresh_branch_header_fields();
@@ -576,7 +606,7 @@ impl SessionState {
                 subagent_id,
                 ..
             } => {
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 let bounded_raw_input = bound_tool_raw_input(raw_input.as_ref());
                 if let Some(TranscriptEntry::ToolCall {
                     id,
@@ -678,6 +708,7 @@ impl SessionState {
                     subagent_id: subagent_id.clone(),
                     detached: false,
                     detached_at_epoch: None,
+                    turn_meta: self.active_turn_meta.clone(),
                 };
                 self.entries.push(entry.clone());
                 self.refresh_branch_header_fields();
@@ -702,7 +733,7 @@ impl SessionState {
                 ops
             }
             ParsedSessionUpdate::Plan { entries } => {
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 self.plan = entries.clone();
                 vec![TranscriptDeltaOp::PlanReplace {
                     entries: entries.clone(),
@@ -848,7 +879,7 @@ impl SessionState {
                 usage,
                 ..
             } => {
-                self.header.updated_at = Some(now.to_string());
+                self.touch_updated_at_if_allowed(now);
                 let mut ops = self.finalize_streaming_tail(now);
                 let finalized_assistant_id = self.last_finalized_assistant_id(&ops);
                 self.turn_stop_reasons.push(*stop_reason);
@@ -991,7 +1022,10 @@ impl SessionState {
             StopReason::Cancelled => AgentActivityState::Idle,
             _ => AgentActivityState::Done,
         };
-        self.header.updated_at = Some(now.to_string());
+        self.touch_updated_at_if_allowed(now);
+        if !yielded_to_background {
+            self.active_turn_meta = None;
+        }
         ops.push(TranscriptDeltaOp::StatusUpdate {
             status: self.header.status,
             activity_state: self.header.activity_state,
@@ -1050,6 +1084,7 @@ impl SessionState {
         tool_terminal_status: ToolCallStatus,
     ) -> Vec<TranscriptDeltaOp> {
         self.last_turn_completed_assistant_id = None;
+        self.active_turn_meta = None;
         let sub_terminal = if tool_terminal_status == ToolCallStatus::Failed {
             SubagentStatus::Failed
         } else {

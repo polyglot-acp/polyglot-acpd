@@ -181,6 +181,7 @@ impl SessionState {
             branch_id: Some(branch_id.to_string()),
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         self.entries.push(entry.clone());
         let mut ops = vec![TranscriptDeltaOp::EntryAppend { entry }];
@@ -350,6 +351,7 @@ impl SessionState {
             landed_by: None,
             merge_group_id: None,
             landed_trace: Vec::new(),
+            turn_meta: None,
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]
@@ -416,6 +418,7 @@ impl SessionState {
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]
@@ -503,6 +506,7 @@ impl SessionState {
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]
@@ -613,6 +617,7 @@ impl SessionState {
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         self.entries.push(entry.clone());
         vec![TranscriptDeltaOp::EntryAppend { entry }]

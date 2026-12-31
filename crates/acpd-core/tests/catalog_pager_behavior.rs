@@ -141,6 +141,7 @@ fn three_5mib_image_session_stays_under_256kib_per_frame_with_exact_raw_output_d
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         });
         expected_images.push((entry_id, raw_bytes, sha));
     }
@@ -283,6 +284,7 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
             branch_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         },
         TranscriptEntry::AssistantMessage {
             id: "a-1".to_string(),
@@ -303,6 +305,7 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
             landed_by: None,
             merge_group_id: None,
             landed_trace: Vec::new(),
+            turn_meta: None,
         },
         TranscriptEntry::UserPrompt {
             id: "u-2".to_string(),
@@ -319,6 +322,7 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
             branch_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         },
         TranscriptEntry::AssistantMessage {
             id: "a-3".to_string(),
@@ -339,6 +343,7 @@ fn continuous_reverse_pagination_preserves_order_and_multibyte_utf8_boundaries_l
             landed_by: None,
             merge_group_id: None,
             landed_trace: Vec::new(),
+            turn_meta: None,
         },
     ];
 
@@ -473,6 +478,7 @@ fn running_entry_prefix_append_vs_full_replacement_vs_restructure_and_not_modifi
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     };
 
     let shell1 = make_shell("session.entry.detail.result", "r1", Some("c1"));
@@ -830,6 +836,7 @@ fn portal_projection_and_multibyte_diff_detail_pagination_work_end_to_end() {
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     };
 
     let cat = projector.project_entry(sid, &portal_entry, 0);
@@ -870,6 +877,7 @@ fn portal_projection_and_multibyte_diff_detail_pagination_work_end_to_end() {
         subagent_id: None,
         detached: false,
         detached_at_epoch: None,
+        turn_meta: None,
     };
 
     let target = DetailTarget::Entry {
@@ -977,6 +985,7 @@ fn oversized_delta_compaction_summary_and_entry_update_stay_within_256kib() {
         landed_by: None,
         merge_group_id: None,
         landed_trace: Vec::new(),
+        turn_meta: None,
     };
 
     let delta = acpd_core::hub::SessionDelta {

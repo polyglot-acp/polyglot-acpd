@@ -128,6 +128,7 @@ impl SessionState {
             branch_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         };
         self.entries.push(entry.clone());
         self.header.updated_at = Some(now.to_string());
