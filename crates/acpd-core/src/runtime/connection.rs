@@ -454,6 +454,7 @@ impl AcpdEngine {
         let manifest_bg_tools = manifest.extensions.background_tool_names.clone();
         let mut was_superseded = false;
         let mut superseded_child: Option<crate::process::ManagedChild> = None;
+        let mut superseded_guard: Option<super::InFlightTeardownGuard> = None;
         let (pref_model, pref_thought, pref_mode) = {
             let mut map = self.inner.sessions.lock().await;
             let mut prefs = (None, None, None);
@@ -547,9 +548,13 @@ impl AcpdEngine {
                 was_superseded = true;
                 superseded_child = connected.child.take();
             }
+            if was_superseded && superseded_child.is_some() {
+                superseded_guard = Some(self.begin_in_flight_teardown());
+            }
             prefs
         };
         if was_superseded {
+            let _guard = superseded_guard;
             client.close().await;
             if let Some(mut child) = superseded_child.or_else(|| connected.child.take()) {
                 child.kill_tree().await;
@@ -1266,6 +1271,7 @@ impl AcpdEngine {
                         let mut settled_conn = false;
                         let mut drained_approvals = Vec::new();
                         let mut child_completed = None;
+                        let mut eof_detached = super::DetachedTeardown::empty();
                         {
                             let mut map = engine.inner.sessions.lock().await;
                             if let Some(sess) = map.get_mut(&session_id) {
@@ -1295,7 +1301,7 @@ impl AcpdEngine {
                                     // so both lock-acquisition orders deterministically settle
                                     // `Cancelled`, preserve `steer_buffer` on `ForceSteer`, and
                                     // avoid false `Error` / `Failed` classification.
-                                    let detached = sess.detach_live();
+                                    let detached = engine.track_detached_live(sess.detach_live());
                                     sess.state.acp_session_id = None;
                                     let _ = sess.semantic.on_agent_disconnected();
                                     if sess.semantic.take_background_dirty() {
@@ -1303,16 +1309,11 @@ impl AcpdEngine {
                                         engine.emit_ops_immediately(&session_id, sess, vec![op]);
                                     }
                                     drop(map);
-                                    if let Some(mut live) = detached {
-                                        live.client.close().await;
-                                        if let Some(mut child) = live.child.take() {
-                                            child.kill_tree().await;
-                                        }
-                                    }
+                                    detached.finish().await;
                                     break;
                                 }
                                 settled_conn = true;
-                                let _ = sess.detach_live();
+                                eof_detached = engine.track_detached_live(sess.detach_live());
                                 sess.state.header.has_pending_permission = false;
                                 sess.state.header.has_pending_question = false;
                                 // Drain approvals atomically under the canonical `sessions -> approvals`
@@ -1443,6 +1444,7 @@ impl AcpdEngine {
                         if settled_conn {
                             engine.cancel_pending_hooks_for_session(&session_id).await;
                         }
+                        eof_detached.finish().await;
                         if let Some(ev) = child_completed {
                             engine.emit_and_deliver_child_completed(ev).await;
                         }

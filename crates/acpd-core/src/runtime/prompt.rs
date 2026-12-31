@@ -46,7 +46,7 @@ impl AcpdEngine {
         let cmid = req.client_message_id.clone();
         let mut disconnect_live: Option<LiveAgentHandle> = None;
 
-        let (is_running, staged_config_snapshot) = {
+        let (is_running, staged_config_snapshot, teardown_guard) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -130,14 +130,14 @@ impl AcpdEngine {
             for (k, v) in &req.config_overrides {
                 merged_overrides.insert(k.clone(), v.clone());
             }
-            (running, merged_overrides)
+            let teardown_guard = disconnect_live
+                .as_ref()
+                .map(|_| self.begin_in_flight_teardown());
+            (running, merged_overrides, teardown_guard)
         };
 
-        if let Some(mut live) = disconnect_live {
-            live.client.close().await;
-            if let Some(mut child) = live.child.take() {
-                child.kill_tree().await;
-            }
+        if let Some(live) = disconnect_live {
+            Self::finish_teardown_handles(vec![live], teardown_guard).await;
         }
 
         let blocks = if req.blocks.is_empty() && !req.attachments.is_empty() {
@@ -1328,15 +1328,17 @@ impl AcpdEngine {
             let drained_approvals = self
                 .drain_pending_approvals_under_sessions_lock(session_id)
                 .await;
-            (live, steered_next, drained_approvals)
+            (
+                self.track_detached_live(live),
+                steered_next,
+                drained_approvals,
+            )
         };
         if !settled.2.is_empty() {
             self.finish_cancelled_approvals(settled.2).await;
         }
         self.cancel_pending_hooks_for_session(session_id).await;
-        if let Some(live) = settled.0 {
-            close_live_handle(live).await;
-        }
+        settled.0.finish().await;
         if let Some((steered, reserved_gen)) = settled.1 {
             let engine = self.clone();
             let sid = session_id.to_string();
@@ -2397,11 +2399,9 @@ impl AcpdEngine {
                     }
                     _ = &mut yield_fut => PromptSelect::YieldedToBackground(prompt_task),
                     _ = &mut turn_timeout_fut => {
-                        let live_to_kill = self.detach_live_handle_if_gen(&session_id, my_gen).await;
+                        let detached = self.detach_live_handle_if_gen(&session_id, my_gen).await;
                         prompt_task.abort();
-                        if let Some(live) = live_to_kill {
-                            close_live_handle(live).await;
-                        }
+                        detached.finish().await;
                         PromptSelect::Completed {
                             res: Err(AcpdError::Timeout(
                                 "prompt turn exceeded configured timeout budget".to_string(),
@@ -2432,13 +2432,11 @@ impl AcpdEngine {
                                         // within `cancel_grace`; tear down the wedged transport
                                         // ONLY if this turn generation is still active so we can
                                         // never clobber a newer turn's connection.
-                                        let live_to_kill = self
+                                        let detached = self
                                             .detach_live_handle_if_gen(&session_id, my_gen)
                                             .await;
                                         prompt_task.abort();
-                                        if let Some(live) = live_to_kill {
-                                            close_live_handle(live).await;
-                                        }
+                                        detached.finish().await;
                                         PromptSelect::Completed {
                                             res: Ok(SessionPromptResult {
                                                 stop_reason: StopReason::Cancelled,
@@ -2476,13 +2474,11 @@ impl AcpdEngine {
                                         }
                                         _ = &mut yield_fut => PromptSelect::YieldedToBackground(prompt_task),
                                         _ = &mut turn_timeout_fut => {
-                                            let live_to_kill = self
+                                            let detached = self
                                                 .detach_live_handle_if_gen(&session_id, my_gen)
                                                 .await;
                                             prompt_task.abort();
-                                            if let Some(live) = live_to_kill {
-                                                close_live_handle(live).await;
-                                            }
+                                            detached.finish().await;
                                             PromptSelect::Completed {
                                                 res: Err(AcpdError::Timeout(
                                                     "prompt turn exceeded configured timeout budget"
@@ -2864,7 +2860,12 @@ impl AcpdEngine {
                                                     &sid_bg,
                                                 )
                                                 .await;
-                                            (live, popped_reserved, scheduled_compaction, drained)
+                                            (
+                                                engine_bg.track_detached_live(live),
+                                                popped_reserved,
+                                                scheduled_compaction,
+                                                drained,
+                                            )
                                         };
                                         let mut pre_compact_guard =
                                             scheduled_compaction.as_ref().map(|(_, (gen, _))| {
@@ -2879,9 +2880,7 @@ impl AcpdEngine {
                                                 .finish_cancelled_approvals(drained_approvals)
                                                 .await;
                                         }
-                                        if let Some(live) = live_to_kill {
-                                            close_live_handle(live).await;
-                                        }
+                                        live_to_kill.finish().await;
                                         let mut next_after = next_after_wakeup;
                                         if let Some((pc, reservation)) = scheduled_compaction {
                                             let exit = engine_bg
@@ -4271,7 +4270,7 @@ impl AcpdEngine {
         // approvals under canonical `sessions -> approvals` lock order, and either hand off
         // directly into silent auto-continuation (preserving `active_turn_parent_target`) OR
         // emit the terminal `orchestration.child_completed` before releasing `sessions`.
-        let mut live_to_kill: Option<LiveAgentHandle> = None;
+        let mut live_to_kill = super::DetachedTeardown::empty();
         let mut drained_approvals: Vec<super::PendingApprovalEntry> = Vec::new();
         let mut auto_continue_next: Option<(QueuedPrompt, u64)> = None;
         let mut settled_peer_closed_eof = false;
@@ -4342,7 +4341,7 @@ impl AcpdEngine {
                 sess.state.header.has_pending_question = false;
                 if need_abort_and_kill || peer_already_closed {
                     sess.state.acp_session_id = None;
-                    live_to_kill = sess.detach_live();
+                    live_to_kill = self.track_detached_live(sess.detach_live());
                 }
                 if peer_closed_eof {
                     sess.telemetry.reset();
@@ -4643,9 +4642,7 @@ impl AcpdEngine {
                 wt.abort();
             }
         }
-        if let Some(live) = live_to_kill {
-            close_live_handle(live).await;
-        }
+        live_to_kill.finish().await;
         if let Some(mut guard) = auto_turn_guard.take() {
             guard.disarm();
         }
@@ -4674,7 +4671,7 @@ impl AcpdEngine {
             let mut map = self.inner.sessions.lock().await;
             if let Some(sess) = map.get_mut(session_id) {
                 if sess.active_turn_gen != my_gen {
-                    (None, None, None, Vec::new())
+                    (super::DetachedTeardown::empty(), None, None, Vec::new())
                 } else {
                     let live = if detach_live {
                         sess.state.acp_session_id = None;
@@ -4784,18 +4781,21 @@ impl AcpdEngine {
                     let drained = self
                         .drain_pending_approvals_under_sessions_lock(session_id)
                         .await;
-                    (live, steered, scheduled_compaction, drained)
+                    (
+                        self.track_detached_live(live),
+                        steered,
+                        scheduled_compaction,
+                        drained,
+                    )
                 }
             } else {
-                (None, None, None, Vec::new())
+                (super::DetachedTeardown::empty(), None, None, Vec::new())
             }
         };
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
         }
-        if let Some(live) = live_to_kill {
-            close_live_handle(live).await;
-        }
+        live_to_kill.finish().await;
         let mut next_after = steered_next;
         if let Some((pc, reservation)) = scheduled_compaction {
             if matches!(
@@ -4823,14 +4823,16 @@ impl AcpdEngine {
         &self,
         session_id: &str,
         expected_turn_gen: u64,
-    ) -> Option<LiveAgentHandle> {
+    ) -> super::DetachedTeardown {
         let mut map = self.inner.sessions.lock().await;
-        let sess = map.get_mut(session_id)?;
+        let Some(sess) = map.get_mut(session_id) else {
+            return super::DetachedTeardown::empty();
+        };
         if sess.active_turn_gen != expected_turn_gen {
-            return None;
+            return super::DetachedTeardown::empty();
         }
         sess.state.acp_session_id = None;
-        sess.detach_live()
+        self.track_detached_live(sess.detach_live())
     }
 
     /// Applies a map of `(configId -> value)` overrides onto a live ACP session cleanly
@@ -5216,14 +5218,6 @@ pub(super) fn build_blocks_from_attachments(
         blocks.insert(0, ContentBlock::Text { text: final_text });
     }
     blocks
-}
-
-/// Closes the JSON-RPC peer and terminates any owned subprocess tree for a detached handle.
-async fn close_live_handle(mut live: LiveAgentHandle) {
-    live.client.close().await;
-    if let Some(mut child) = live.child.take() {
-        child.kill_tree().await;
-    }
 }
 
 /// Generation-checked RAII safety guard guaranteeing `sess.compacting` and active compaction

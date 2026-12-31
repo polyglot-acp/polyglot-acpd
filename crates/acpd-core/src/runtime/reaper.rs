@@ -180,6 +180,7 @@ impl AcpdEngine {
 
         let now = tokio::time::Instant::now();
         let mut to_close: Vec<LiveAgentHandle> = Vec::new();
+        let mut teardown_guard = None;
         let mut evicted_sids: Vec<String> = Vec::new();
         let mut report = ReaperSweepReport::default();
         let mut new_records: Vec<(String, Option<String>, ReaperAction, &'static str, u64)> =
@@ -292,6 +293,9 @@ impl AcpdEngine {
                     ));
                 }
             }
+            if !to_close.is_empty() {
+                teardown_guard = Some(self.begin_in_flight_teardown());
+            }
         }
 
         let had_evictions = !evicted_sids.is_empty();
@@ -330,12 +334,7 @@ impl AcpdEngine {
             }
         }
 
-        for mut live in to_close {
-            live.client.close().await;
-            if let Some(mut child) = live.child.take() {
-                child.kill_tree().await;
-            }
-        }
+        Self::finish_teardown_handles(to_close, teardown_guard).await;
 
         report
     }

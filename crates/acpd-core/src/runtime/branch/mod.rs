@@ -32,7 +32,6 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::state::MainlineResetError;
 
-use self::disposal::close_live_handle;
 use super::AcpdEngine;
 
 /// Parameters passed to [`AcpdEngine::run_side_branch_turn`] for spawning or resuming an isolated
@@ -88,7 +87,7 @@ impl AcpdEngine {
         req: SessionMainlineResetRequest,
     ) {
         let now = now_rfc3339();
-        let (result, old_live, old_branch_lives, was_no_op) = {
+        let (result, detached, was_no_op) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -141,8 +140,7 @@ impl AcpdEngine {
                         invalidated_handle_keys: Vec::new(),
                         no_op: true,
                     },
-                    None,
-                    Vec::new(),
+                    super::DetachedTeardown::empty(),
                     true,
                 )
             } else {
@@ -208,6 +206,12 @@ impl AcpdEngine {
                 }
                 self.push_ops_and_maybe_flush(sess, ops);
 
+                let mut to_close = old_branch_lives;
+                if let Some(live) = old_live {
+                    to_close.push(live);
+                }
+                let detached = self.track_detached_handles(to_close);
+
                 (
                     SessionMainlineResetResult {
                         session_id: req.session_id.clone(),
@@ -220,18 +224,14 @@ impl AcpdEngine {
                         invalidated_handle_keys: outcome.invalidated_handle_keys,
                         no_op: false,
                     },
-                    old_live,
-                    old_branch_lives,
+                    detached,
                     false,
                 )
             }
         };
 
         if !was_no_op {
-            close_live_handle(old_live).await;
-            for live in old_branch_lives {
-                close_live_handle(Some(live)).await;
-            }
+            detached.finish().await;
         }
 
         self.emit_typed("session.mainline.reset.result", Some(corr_id), &result);
@@ -300,10 +300,13 @@ impl AcpdEngine {
                 ops.push(sess.background_tasks_replace_op());
             }
             self.push_ops_and_maybe_flush(sess, ops);
-            (sess.state.header.clone(), old_live)
+            (
+                sess.state.header.clone(),
+                self.track_detached_live(old_live),
+            )
         };
 
-        close_live_handle(old_live).await;
+        old_live.finish().await;
 
         self.emit_ack(
             corr_id,

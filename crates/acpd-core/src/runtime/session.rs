@@ -336,7 +336,7 @@ impl AcpdEngine {
         }
         let header = managed.state.header.clone();
 
-        let (old_handles, had_old, drained_approvals) = {
+        let (old_handles, teardown_guard, had_old, drained_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             let mut handles = Vec::new();
             let (had_old, drained) = if let Some(mut old) = map.remove(&req.session_id) {
@@ -365,7 +365,8 @@ impl AcpdEngine {
                 (false, Vec::new())
             };
             map.insert(req.session_id.clone(), managed);
-            (handles, had_old, drained)
+            let teardown_guard = (!handles.is_empty()).then(|| self.begin_in_flight_teardown());
+            (handles, teardown_guard, had_old, drained)
         };
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
@@ -373,19 +374,14 @@ impl AcpdEngine {
         if had_old {
             self.cancel_pending_hooks_for_session(&req.session_id).await;
         }
-        for mut live in old_handles {
-            live.client.close().await;
-            if let Some(mut child) = live.child.take() {
-                child.kill_tree().await;
-            }
-        }
+        Self::finish_teardown_handles(old_handles, teardown_guard).await;
 
         self.emit_ack(corr_id, Some("session_hydrated".to_string()), Some(header));
     }
 
     pub(super) async fn handle_session_update(&self, corr_id: String, req: SessionUpdateRequest) {
         let mut disconnect_live: Option<LiveAgentHandle> = None;
-        let header = {
+        let (header, teardown_guard) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -490,14 +486,14 @@ impl AcpdEngine {
                 sess.delta_ring.push(batch.clone());
                 self.emit_delta(batch);
             }
-            sess.state.header.clone()
+            let teardown_guard = disconnect_live
+                .as_ref()
+                .map(|_| self.begin_in_flight_teardown());
+            (sess.state.header.clone(), teardown_guard)
         };
 
-        if let Some(mut live) = disconnect_live {
-            live.client.close().await;
-            if let Some(mut child) = live.child.take() {
-                child.kill_tree().await;
-            }
+        if let Some(live) = disconnect_live {
+            Self::finish_teardown_handles(vec![live], teardown_guard).await;
         }
 
         self.emit_ack(corr_id, Some("session_updated".to_string()), Some(header));
@@ -507,19 +503,24 @@ impl AcpdEngine {
     pub(super) async fn handle_session_delete(&self, corr_id: String, req: SessionIdRequest) {
         // Remove session AND drain approvals atomically under the canonical `sessions -> approvals`
         // lock order so no newly recreated session with the same ID can have its approval cancelled.
-        let (removed, drained_approvals) = {
+        let (removed, teardown_guard, drained_approvals) = {
             let mut map = self.inner.sessions.lock().await;
             let removed = map.remove(&req.session_id);
+            let teardown_guard = removed
+                .as_ref()
+                .is_some_and(|s| s.live.is_some() || !s.live_branches.is_empty())
+                .then(|| self.begin_in_flight_teardown());
             let drained = self
                 .drain_pending_approvals_under_sessions_lock(&req.session_id)
                 .await;
-            (removed, drained)
+            (removed, teardown_guard, drained)
         };
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
         }
         self.cancel_pending_hooks_for_session(&req.session_id).await;
         let mut child_completed = None;
+        let mut to_close = Vec::new();
         if let Some(mut sess) = removed {
             let now = now_rfc3339();
             child_completed = self.take_child_completed_event(
@@ -534,19 +535,14 @@ impl AcpdEngine {
             if let Some(tx) = sess.active_turn_cancel.take() {
                 let _ = tx.send(TurnInterrupt::Disconnected);
             }
-            if let Some(mut live) = sess.detach_live() {
-                live.client.close().await;
-                if let Some(mut child) = live.child.take() {
-                    child.kill_tree().await;
-                }
+            if let Some(live) = sess.detach_live() {
+                to_close.push(live);
             }
-            for (_, mut branch_live) in sess.live_branches.drain() {
-                branch_live.client.close().await;
-                if let Some(mut child) = branch_live.child.take() {
-                    child.kill_tree().await;
-                }
+            for (_, branch_live) in sess.live_branches.drain() {
+                to_close.push(branch_live);
             }
         }
+        Self::finish_teardown_handles(to_close, teardown_guard).await;
         if let Some(ev) = child_completed {
             self.emit_and_deliver_child_completed(ev).await;
         }
@@ -563,7 +559,7 @@ impl AcpdEngine {
         // Mutate session state, detach live handles (`active_conn_id = None`), AND drain pending
         // approvals atomically under `sessions -> approvals` so a follow-up turn starting after
         // disconnect can never have its newly registered approval cancelled by this teardown.
-        let (to_close, drained_approvals, child_completed) = {
+        let (to_close, teardown_guard, drained_approvals, child_completed) = {
             let mut map = self.inner.sessions.lock().await;
             let mut handles = Vec::new();
             let mut should_drain = false;
@@ -706,18 +702,14 @@ impl AcpdEngine {
             } else {
                 Vec::new()
             };
-            (handles, drained, child_completed)
+            let teardown_guard = (!handles.is_empty()).then(|| self.begin_in_flight_teardown());
+            (handles, teardown_guard, drained, child_completed)
         };
         if !drained_approvals.is_empty() {
             self.finish_cancelled_approvals(drained_approvals).await;
         }
         self.cancel_pending_hooks_for_session(&req.session_id).await;
-        for mut live in to_close {
-            live.client.close().await;
-            if let Some(mut child) = live.child.take() {
-                child.kill_tree().await;
-            }
-        }
+        Self::finish_teardown_handles(to_close, teardown_guard).await;
         if let Some(ev) = child_completed {
             self.emit_and_deliver_child_completed(ev).await;
         }
@@ -818,7 +810,7 @@ impl AcpdEngine {
             .as_ref()
             .map(|m| m.config_slots.clone())
             .unwrap_or_default();
-        let (header, old_live, superseded_child) = {
+        let (header, old_live, teardown_guard, superseded_child) = {
             let mut map = self.inner.sessions.lock().await;
             let Some(sess) = map.get_mut(&req.session_id) else {
                 self.emit_error(
@@ -1086,18 +1078,21 @@ impl AcpdEngine {
                 ops.push(sess.affinities_replace_op());
                 self.push_ops_and_maybe_flush(sess, ops);
             }
-            (sess.state.header.clone(), old_live, superseded_child)
+            let teardown_guard = old_live.as_ref().map(|_| self.begin_in_flight_teardown());
+            (
+                sess.state.header.clone(),
+                old_live,
+                teardown_guard,
+                superseded_child,
+            )
         };
 
         if let Some(child_ev) = superseded_child {
             self.emit_and_deliver_child_completed(child_ev).await;
         }
 
-        if let Some(mut live) = old_live {
-            live.client.close().await;
-            if let Some(mut child) = live.child.take() {
-                child.kill_tree().await;
-            }
+        if let Some(live) = old_live {
+            Self::finish_teardown_handles(vec![live], teardown_guard).await;
         }
 
         self.emit_ack(corr_id, Some("provider_switched".to_string()), Some(header));

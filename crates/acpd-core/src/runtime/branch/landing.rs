@@ -15,7 +15,6 @@ use crate::hub::{
 use crate::now_rfc3339;
 use crate::state::BranchLandError;
 
-use super::disposal::close_live_handle;
 use super::summarize::{build_branch_summary_context, BranchSummaryContext};
 use crate::runtime::AcpdEngine;
 
@@ -198,10 +197,10 @@ impl AcpdEngine {
                 };
 
             self.push_ops_and_maybe_flush(sess, landed.ops.clone());
-            (landed, old_live, deferred)
+            (landed, self.track_detached_live(old_live), deferred)
         };
 
-        close_live_handle(old_live).await;
+        old_live.finish().await;
 
         let mut disposed_upstream = false;
         if req.dispose_upstream && !disposal_deferred {
@@ -440,10 +439,10 @@ impl AcpdEngine {
             }
 
             self.push_ops_and_maybe_flush(sess, landed.ops.clone());
-            (landed, old_live, deferred)
+            (landed, self.track_detached_live(old_live), deferred)
         };
 
-        close_live_handle(old_live).await;
+        old_live.finish().await;
 
         let mut result_items = Vec::with_capacity(outcome.items.len());
         for item in outcome.items {
