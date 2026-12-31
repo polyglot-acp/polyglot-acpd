@@ -177,6 +177,7 @@ impl AcpdEngine {
             delegation_depth: req.delegation_depth,
             delegation_chain: req.delegation_chain,
             notify_parent_on_complete: req.notify_parent_on_complete,
+            dispatch_id: req.dispatch_id,
             is_child_completion_notification: false,
             is_compaction_auto_continue: false,
             child_completion_entry_id: None,

@@ -1122,6 +1122,22 @@
       "if": {
         "properties": {
           "type": {
+            "const": "orchestration.wakeup.control"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/OrchestrationWakeupControlRequest"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
             "const": "session.shell"
           }
         }
@@ -1573,6 +1589,7 @@
         "orchestration.send_to_session",
         "orchestration.send_to_session.result",
         "orchestration.child_completed",
+        "orchestration.wakeup.control",
         "engine.lagged"
       ]
     },
@@ -7101,6 +7118,12 @@
             "null"
           ]
         },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "turnMeta": {
           "oneOf": [
             {
@@ -7829,6 +7852,12 @@
         "notifyParentOnComplete": {
           "type": "boolean",
           "default": false
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -7896,6 +7925,92 @@
         "notifyParentOnComplete": {
           "type": "boolean",
           "default": false
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "childTurnIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "childMainlineEpoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "OrchestrationWakeupControlAction": {
+      "type": "string",
+      "enum": [
+        "register",
+        "complete_sync",
+        "observe"
+      ]
+    },
+    "OrchestrationWakeupControlRequest": {
+      "description": "Host-local control request synchronizing caller-side First-Wins dispatchId and child-turn watermark state (PLG-44).",
+      "type": "object",
+      "required": [
+        "action",
+        "parentSessionId"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/OrchestrationWakeupControlAction"
+        },
+        "parentSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waitForTurn": {
+          "type": "boolean",
+          "default": false
+        },
+        "completed": {
+          "type": "boolean",
+          "default": false
+        },
+        "childNodeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "childSessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedTurnIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "observedMainlineEpoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       }
     },
@@ -7972,6 +8087,26 @@
         },
         "diffCount": {
           "type": "integer",
+          "minimum": 0
+        },
+        "dispatchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "childTurnIndex": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "childMainlineEpoch": {
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0
         },
         "errorCode": {

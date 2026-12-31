@@ -200,6 +200,8 @@ pub(super) struct QueuedPrompt {
     pub(super) delegation_chain: Vec<String>,
     /// Optional per-turn override for `orchestration.child_completed` parent LLM auto-wakeup (`TD-002a`).
     pub(super) notify_parent_on_complete: Option<bool>,
+    /// Optional unique per-dispatch ID echoed back on `orchestration.child_completed` for First-Wins dedup (`PLG-44`).
+    pub(super) dispatch_id: Option<String>,
     /// Anti-loop marker set on synthetic parent wakeup turns generated from `orchestration.child_completed`.
     pub(super) is_child_completion_notification: bool,
     /// Marker set on internal silent continuations dispatched after Track 2 mid-turn
@@ -276,6 +278,7 @@ impl QueuedPrompt {
             delegation_depth: rec.delegation_depth,
             delegation_chain: rec.delegation_chain,
             notify_parent_on_complete: is_child_notif.then_some(false),
+            dispatch_id: None,
             is_child_completion_notification: is_child_notif,
             is_compaction_auto_continue: false,
             child_completion_entry_id: None,
@@ -306,6 +309,7 @@ impl QueuedPrompt {
             delegation_depth: None,
             delegation_chain: Vec::new(),
             notify_parent_on_complete: None,
+            dispatch_id: None,
             is_child_completion_notification: false,
             is_compaction_auto_continue: true,
             child_completion_entry_id: None,
@@ -353,6 +357,10 @@ pub(super) struct ActiveChildParentTarget {
     pub(super) parent_node_id: Option<String>,
     pub(super) parent_session_id: String,
     pub(super) notify_parent_on_complete: bool,
+    pub(super) dispatch_id: Option<String>,
+    /// Mainline non-host `UserPrompt` count captured at turn reservation time; if settlement
+    /// occurs before this turn appends its own `UserPrompt`, `child_turn_index` is omitted (`PLG-44`).
+    pub(super) base_turn_count: u32,
 }
 
 /// Out-of-band interrupt signal delivered to an active `run_prompt_turn` task.
@@ -537,6 +545,8 @@ pub(super) struct ManagedSession {
     pub(super) notify_parent_on_complete: bool,
     /// Resolved parent target for the currently executing child turn, atomically taken on settlement.
     pub(super) active_turn_parent_target: Option<ActiveChildParentTarget>,
+    /// Bounded caller-side First-Wins `dispatchId` + monotonic child-turn watermark dedup gate (`PLG-44`).
+    pub(super) wakeup_gate: child_completion::ParentWakeupGate,
     /// Monotonic Tokio instant of the most recent turn, delta, or control activity (`ADR 0006`).
     pub(super) last_activity_at: tokio::time::Instant,
 }
@@ -611,6 +621,7 @@ impl ManagedSession {
             parent_node_id: None,
             notify_parent_on_complete: false,
             active_turn_parent_target: None,
+            wakeup_gate: child_completion::ParentWakeupGate::default(),
             last_activity_at: tokio::time::Instant::now(),
         }
     }
@@ -1078,6 +1089,9 @@ impl AcpdEngine {
             InboundCommand::HostHookResult(req) => self.handle_host_hook_result(corr_id, req).await,
             InboundCommand::SendToSession(req) => self.handle_send_to_session(corr_id, req).await,
             InboundCommand::ChildCompleted(ev) => self.handle_child_completed(ev).await,
+            InboundCommand::OrchestrationWakeupControl(req) => {
+                self.handle_orchestration_wakeup_control(corr_id, req).await
+            }
             InboundCommand::ProvidersUpsert(req) => self.handle_provider_upsert(corr_id, req).await,
             InboundCommand::ProvidersRemove(req) => self.handle_provider_remove(corr_id, req).await,
             InboundCommand::ProviderProbe(req) => {

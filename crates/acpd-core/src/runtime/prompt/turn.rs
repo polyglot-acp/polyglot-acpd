@@ -590,7 +590,7 @@ impl AcpdEngine {
                 //    preamble for the steered prompt.
                 enum PreConnectCheck {
                     Superseded,
-                    Preempted(Box<QueuedPrompt>, u64, Option<ChildCompletedEvent>),
+                    Preempted(Box<QueuedPrompt>, u64, Option<Box<ChildCompletedEvent>>),
                     Proceed(Option<String>),
                 }
                 let pre_connect = {
@@ -621,7 +621,11 @@ impl AcpdEngine {
                                         Some("Turn cancelled."),
                                         &now_rfc3339(),
                                     );
-                                    PreConnectCheck::Preempted(Box::new(s), next_gen, preempted_ev)
+                                    PreConnectCheck::Preempted(
+                                        Box::new(s),
+                                        next_gen,
+                                        preempted_ev.map(Box::new),
+                                    )
                                 }
                                 None => {
                                     PreConnectCheck::Proceed(sess.pending_handoff_context.take())
@@ -639,7 +643,7 @@ impl AcpdEngine {
                     PreConnectCheck::Preempted(steered_item, next_gen, preempted_ev) => {
                         turn_guard.disarm();
                         if let Some(ev) = preempted_ev {
-                            self.emit_and_deliver_child_completed(ev).await;
+                            self.emit_and_deliver_child_completed(*ev).await;
                         }
                         next_item = Some((*steered_item, next_gen));
                         continue;

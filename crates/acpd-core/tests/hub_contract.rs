@@ -2466,3 +2466,103 @@ fn host_maintenance_turn_contract_schema_and_catalog_projection() {
     validate_against_schema(&schema, &schema, &env_val, "catalog.snapshot.turnMeta")
         .expect("CatalogSessionSnapshot with turnMeta must validate against schema");
 }
+
+#[test]
+fn orchestration_wakeup_control_and_child_completed_plg44_validate_against_schema() {
+    use acpd_core::hub::{
+        ChildCompletedEvent, ChildCompletionStatus, InboundCommand,
+        OrchestrationWakeupControlAction, OrchestrationWakeupControlRequest, SendToSessionRequest,
+    };
+
+    let (schema, _) = load_schema_and_golden();
+    let wrap = |msg_type: &str, payload: Value| {
+        let mut env = Envelope::new("msg-plg44-1", msg_type, "2027-01-01T00:00:00Z", payload);
+        env.node_id = Some("node-desktop-1".to_string());
+        serde_json::to_value(&env).expect("serialize envelope")
+    };
+
+    // 1. All 3 OrchestrationWakeupControlRequest actions round-trip through InboundCommand & schema.
+    let cases = vec![
+        OrchestrationWakeupControlRequest {
+            action: OrchestrationWakeupControlAction::Register,
+            parent_session_id: "parent-1".to_string(),
+            dispatch_id: Some("disp-1".to_string()),
+            wait_for_turn: true,
+            completed: false,
+            child_node_id: Some("node-remote".to_string()),
+            child_session_id: Some("child-1".to_string()),
+            observed_turn_index: None,
+            observed_mainline_epoch: None,
+        },
+        OrchestrationWakeupControlRequest {
+            action: OrchestrationWakeupControlAction::CompleteSync,
+            parent_session_id: "parent-1".to_string(),
+            dispatch_id: Some("disp-1".to_string()),
+            wait_for_turn: false,
+            completed: true,
+            child_node_id: Some("node-remote".to_string()),
+            child_session_id: Some("child-1".to_string()),
+            observed_turn_index: Some(3),
+            observed_mainline_epoch: Some(1),
+        },
+        OrchestrationWakeupControlRequest {
+            action: OrchestrationWakeupControlAction::Observe,
+            parent_session_id: "parent-1".to_string(),
+            dispatch_id: None,
+            wait_for_turn: false,
+            completed: false,
+            child_node_id: Some("node-remote".to_string()),
+            child_session_id: Some("child-1".to_string()),
+            observed_turn_index: Some(4),
+            observed_mainline_epoch: Some(1),
+        },
+    ];
+    for req in cases {
+        let payload = serde_json::to_value(&req).expect("serialize wakeup control");
+        let env_val = wrap("orchestration.wakeup.control", payload.clone());
+        validate_against_schema(&schema, &schema, &env_val, "orchestration.wakeup.control")
+            .expect("orchestration.wakeup.control must validate against hub schema");
+        let parsed = InboundCommand::parse("orchestration.wakeup.control", payload)
+            .expect("InboundCommand decode");
+        assert!(matches!(parsed, InboundCommand::OrchestrationWakeupControl(r) if r == req));
+    }
+
+    // 2. ChildCompletedEvent with dispatchId, childTurnIndex, and childMainlineEpoch validates.
+    let cc = ChildCompletedEvent {
+        parent_node_id: Some("node-desktop-1".to_string()),
+        parent_session_id: "parent-1".to_string(),
+        child_session_id: "child-1".to_string(),
+        child_title: Some("Worker".to_string()),
+        source_node_id: "node-mobile-1".to_string(),
+        source_session_id: "child-1".to_string(),
+        status: ChildCompletionStatus::Completed,
+        summary: "All tests green".to_string(),
+        completed_at: "2027-01-01T00:01:00Z".to_string(),
+        notify_parent_on_complete: true,
+        dispatch_id: Some("disp-1".to_string()),
+        child_turn_index: Some(3),
+        child_mainline_epoch: Some(1),
+    };
+    let cc_env = wrap(
+        "orchestration.child_completed",
+        serde_json::to_value(&cc).expect("serialize child_completed"),
+    );
+    validate_against_schema(&schema, &schema, &cc_env, "orchestration.child_completed")
+        .expect("ChildCompletedEvent with PLG-44 fields must validate against schema");
+
+    // 3. SendToSessionRequest with dispatchId validates.
+    let send_req: SendToSessionRequest = serde_json::from_value(json!({
+        "prompt": "check status",
+        "sessionId": "child-1",
+        "waitForTurn": true,
+        "notifyParentOnComplete": true,
+        "dispatchId": "disp-1"
+    }))
+    .expect("decode SendToSessionRequest");
+    let send_env = wrap(
+        "orchestration.send_to_session",
+        serde_json::to_value(&send_req).expect("serialize send_to_session"),
+    );
+    validate_against_schema(&schema, &schema, &send_env, "orchestration.send_to_session")
+        .expect("SendToSessionRequest with dispatchId must validate against schema");
+}
