@@ -16,18 +16,18 @@ use super::detail_part::RawDetailPart;
 use super::tag_tracker::CatalogProjectionState;
 use super::wire_budget::EnvelopeShell;
 
-/// Source object supplied to [`CatalogProjectionState::build_entry_detail_page`].
+/// Borrowed detail source that [`CatalogProjectionState::build_entry_detail_page`] extracts parts from (`ADR 0007 §4.5`).
 pub enum DetailSourceRef<'a> {
-    /// Transcript entry (top-level or nested `landedTrace` item).
+    /// Targets a top-level transcript entry or a nested `landedTrace` entry.
     Entry {
-        /// Reference to the target [`TranscriptEntry`].
+        /// Borrowed target [`TranscriptEntry`] containing raw detail fields.
         entry: &'a TranscriptEntry,
-        /// Top-level transcript entry ID.
+        /// Top-level transcript entry identifier used for tracker and asset keys.
         entry_id: &'a str,
-        /// Nested `landedTrace` entry ID when targeting a landed trace item.
+        /// Optional nested `landedTrace` entry identifier when targeting a landed trace item.
         trace_entry_id: Option<&'a str>,
     },
-    /// Active pending approval targeted by `DetailTarget::Approval`.
+    /// Targets an active pending approval matched by `DetailTarget::Approval`.
     Approval(&'a ApprovalRequestedEvent),
 }
 

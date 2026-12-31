@@ -4,6 +4,13 @@
 //! `acpd-ffi` persistence events (`TranscriptEntry`, `SessionSnapshotEvent`, `SessionDelta`)
 //! completely untouched.
 //!
+//! ## Upstream / Downstream Boundary
+//!
+//! - **Callers (upstream):** `acpd-daemon` relay bridge (`catalog_bridge`, `file_stream`) and
+//!   `runtime::session` (`HARD_CATALOG_PAGE_MAX_ENTRIES`).
+//! - **Callees (downstream):** `crate::hub` wire types, `crate::acp` content/elicitation types,
+//!   and `crate::transfer` streaming SHA-256 / base64 helpers.
+//!
 //! ## Internal Architecture (Strict Acyclic DAG)
 //!
 //! - **Layer 0 (Pure Leaf Primitives):** `wire_budget`, `assets`, `diff_summary`, `portal`.

@@ -8,24 +8,23 @@ use crate::acp::{ContentBlock, ToolCallContent};
 use crate::hub::TranscriptEntry;
 use crate::transfer::sha256_base64_hex_and_size;
 
-/// Extracted binary image metadata and source base64 located inside a transcript entry.
+/// Binary image metadata and source base64 that the asset resolver extracts from a tool call (`ADR 0007 §4.6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedEntryAsset {
     /// Deterministic per-entry asset identifier (e.g. `"img-0"`).
     pub asset_id: String,
-    /// Image MIME type (e.g. `"image/png"`).
+    /// Sanitized HTTP image MIME type (e.g. `"image/png"`).
     pub mime_type: String,
-    /// Raw RFC 4648 base64 string stored in memory.
+    /// Raw RFC 4648 base64 string retained in memory for streaming decode.
     pub base64_data: String,
-    /// Exact decoded binary byte length.
+    /// Exact decoded binary byte length computed via streaming decode.
     pub byte_size: u64,
-    /// 64-hex lowercase SHA-256 digest of the decoded binary bytes (used as HTTP `ETag`).
+    /// Lowercase 64-hex SHA-256 digest of decoded binary bytes used as HTTP `ETag`.
     pub sha256: String,
 }
 
-/// Locates a binary image asset (`asset_id` such as `"img-0"`) inside a [`TranscriptEntry`]
-/// (or nested `landedTrace` item) and computes its decoded byte size & SHA-256 ETag using
-/// constant `64 KiB` RAM (`ADR 0007 §4.6`).
+/// Resolves a binary image asset (`asset_id`, e.g. `"img-0"`) inside a [`TranscriptEntry`]
+/// and computes its decoded byte size and SHA-256 ETag in constant `64 KiB` RAM (`ADR 0007 §4.6`).
 pub fn resolve_entry_asset(
     entry: &TranscriptEntry,
     asset_id: &str,

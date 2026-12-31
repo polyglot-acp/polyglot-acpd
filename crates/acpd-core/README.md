@@ -10,6 +10,7 @@ Shared Rust core powering both `acpd-ffi` (Desktop embedded C-ABI) and `acpd-dae
 - [`providers/`](./src/providers/README.md) — Declarative YAML manifests, generic ACP transport/process-tree primitives, and per-vendor quirk adapters (`agy`, `codex`, `grok`, `deepseek`).
 - [`state/`](./src/state/README.md) — Pure, zero-IO in-memory `SessionState`, ACP reducer, L1->L2 semantic aggregator, mainline reset/undo, and side-branch lifecycle/landing state machines.
 - [`runtime/`](./src/runtime/README.md) — Async `AcpdEngine` orchestrator owning subprocess pools, prompt/steer/queue execution, approval arbitration, and side-branch orchestration (`runtime/branch/`).
+- [`catalog_pager/`](./src/catalog_pager/README.md) — Pure 256 KiB outer-envelope catalog/detail projector, restart-safe tag tracker, streaming asset resolver, and 4 orthogonal wire paginators (`ADR 0007`).
 - Supporting infrastructure: `coalescer.rs` (16 ms leading-edge delta batching), `sync.rs` (ring-buffer replay & idempotency window), `transfer.rs` (chunked SHA-256 file staging), `error.rs` (`AcpdError`).
 
 ## Upstream / Downstream Map

@@ -28,7 +28,7 @@ struct TrackedEntry {
     gen_kinds: HashMap<String, DetailKind>,
 }
 
-/// Stateful projector maintaining restart-safe opaque `detailTag` and `partGeneration` tokens
+/// Stateful projector that tracks restart-safe opaque `detailTag` and `partGeneration` tokens
 /// across running and settled entries (`ADR 0007 §4.1`).
 #[derive(Debug)]
 pub struct CatalogProjectionState {
@@ -44,7 +44,7 @@ impl Default for CatalogProjectionState {
 }
 
 impl CatalogProjectionState {
-    /// Creates a new projector with a fresh 128-bit process `boot_id`.
+    /// Constructs a projector with a fresh random 16-hex process `boot_id`.
     pub fn new() -> Self {
         let raw = Uuid::new_v4().simple().to_string();
         Self {
@@ -54,7 +54,7 @@ impl CatalogProjectionState {
         }
     }
 
-    /// Creates a new projector with an explicit `boot_id` (useful for deterministic tests).
+    /// Constructs a projector with an explicit `boot_id` for deterministic test tokens.
     pub fn with_boot_id(boot_id: impl Into<String>) -> Self {
         Self {
             boot_id: boot_id.into(),
@@ -63,7 +63,7 @@ impl CatalogProjectionState {
         }
     }
 
-    /// Removes cached tracking state for all entries belonging to `session_id`.
+    /// Evicts all tracked entry keys belonging to `session_id` from in-memory state.
     pub fn evict_session(&mut self, session_id: &str) {
         let prefix = format!("{session_id}/");
         self.tracked.retain(|k, _| !k.starts_with(&prefix));

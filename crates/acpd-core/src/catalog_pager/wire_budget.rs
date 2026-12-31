@@ -6,29 +6,29 @@ use serde_json::Value;
 
 use crate::hub::Envelope;
 
-/// Default maximum catalog entries returned per `session.entries.page` response.
+/// Default maximum catalog entries that the pager emits per `session.entries.page` response (`ADR 0007 §4.3`).
 pub const DEFAULT_CATALOG_PAGE_MAX_ENTRIES: u32 = 80;
 
-/// Hard ceiling on `maxEntries` per `session.entries.page` response.
+/// Hard upper bound that clamps `maxEntries` on `session.entries.page` requests (`ADR 0007 §4.3`).
 pub const HARD_CATALOG_PAGE_MAX_ENTRIES: u32 = 200;
 
-/// Envelope metadata shell used to compute exact outer `Envelope` UTF-8 wire byte sizes.
+/// Envelope header template that measures exact serialized outer [`Envelope`] UTF-8 wire sizes (`ADR 0007 §4.3`).
 #[derive(Debug, Clone)]
 pub struct EnvelopeShell {
-    /// Envelope `id` string.
+    /// Envelope `id` string copied verbatim into measured outer frames.
     pub id: String,
     /// Envelope `type` string (e.g. `"session.snapshot"`, `"session.entries.page.result"`).
     pub message_type: String,
-    /// Envelope UTC RFC 3339 `timestamp`.
+    /// Envelope UTC RFC 3339 `timestamp` copied verbatim into measured outer frames.
     pub timestamp: String,
-    /// Optional owning `nodeId`.
+    /// Optional owning `nodeId` stamped onto measured outer frames.
     pub node_id: Option<String>,
-    /// Optional request `correlationId`.
+    /// Optional request `correlationId` stamped onto measured outer frames.
     pub correlation_id: Option<String>,
 }
 
 impl EnvelopeShell {
-    /// Wraps `payload` in an [`Envelope`] matching this shell's header fields.
+    /// Wraps `payload` in an [`Envelope`] using this shell's header fields.
     pub fn wrap<P: Serialize>(&self, payload: &P) -> Envelope {
         let mut env = Envelope::new(
             self.id.clone(),
