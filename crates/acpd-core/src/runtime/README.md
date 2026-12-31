@@ -23,7 +23,7 @@ This top-level domain is the **async orchestration engine** (`AcpdEngine`) share
 - `mod.rs` — `AcpdEngine`, `EngineConfig`, `ManagedSession`, `LiveAgentHandle`, `AgentTransportFactory`, command dispatch loop, and coalescer flusher.
 - `session.rs` — Session CRUD, stateless hydration, forking, provider switching, subscriptions, snapshots, and handoff summary builders.
 - `connection.rs` — Mainline live ACP subprocess attachment, 3-tier cold resume waterfall, preference hydration, and mainline peer event pump.
-- `prompt.rs` — Mainline prompt dispatch, FIFO queue control, mid-turn steering (`Tier-1` native & `Tier-2` boundary interrupt), cancellation, and cross-session delegation.
+- `prompt/` — Mainline prompt dispatch, FIFO queue control, mid-turn steering (`Tier-1` native & `Tier-2` boundary interrupt), compaction, settlement, cancellation, and cross-session delegation (see [`prompt/README.md`](./prompt/README.md)).
 - `approval.rs` — Single-winner arbitration for ACP permissions, elicitations, and vendor interactive questions.
 - `inventory.rs` — Provider capability probing cache, `node.register` / `node.inventory` envelope construction, and config option projection.
 - `provider.rs` — `provider.{upsert,remove,probe,auth,logout,query}` command handlers.
