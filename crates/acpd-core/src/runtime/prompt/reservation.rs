@@ -31,6 +31,7 @@ pub(super) fn try_reserve_compaction(
     sess.detached_bg_wait_gen = None;
     sess.foreground_yield_tx = None;
     sess.cancel_before_turn_start = false;
+    sess.state.clear_active_turn_meta();
     if let Some(tx) = sess.active_turn_cancel.take() {
         let _ = tx.send(TurnInterrupt::Disconnected);
     }

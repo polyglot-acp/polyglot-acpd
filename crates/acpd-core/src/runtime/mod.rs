@@ -49,8 +49,8 @@ use crate::config::{HostPolicy, RuntimeConfig};
 use crate::error::{AcpdError, Result};
 use crate::hub::{
     AckPayload, AgentDescriptor, ApprovalRequestedEvent, BranchDisposalReason, CompactionPolicy,
-    Envelope, ErrorPayload, HookSubscription, InboundCommand, InboundParseError, NodeKind,
-    PlatformKind, ProjectRecord, PromptAttachmentSummary, ProtocolHookEvent,
+    Envelope, ErrorPayload, HookSubscription, HostTurnMeta, InboundCommand, InboundParseError,
+    NodeKind, PlatformKind, ProjectRecord, PromptAttachmentSummary, ProtocolHookEvent,
     ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SteerPhase, TranscriptDeltaOp,
 };
 use crate::process::{ManagedChild, SpawnConfig};
@@ -219,6 +219,9 @@ pub(super) struct QueuedPrompt {
     /// this item (prevents double-evaluation if Tier-1 steering falls back to
     /// `run_prompt_turn` or `steer_buffer`).
     pub(super) before_prompt_evaluated: bool,
+    /// Optional host-maintenance turn metadata (`ADR 0019`) preserved while queued and stamped onto
+    /// every entry produced when this turn executes.
+    pub(super) turn_meta: Option<HostTurnMeta>,
 }
 
 impl QueuedPrompt {
@@ -243,6 +246,7 @@ impl QueuedPrompt {
             created_at_ms,
             created_at: Some(self.created_at.clone()),
             is_child_completion_notification: self.is_child_completion_notification,
+            turn_meta: self.turn_meta.clone(),
         }
     }
 
@@ -280,6 +284,7 @@ impl QueuedPrompt {
             created_at,
             suppress_user_entry: is_child_notif,
             before_prompt_evaluated: false,
+            turn_meta: rec.turn_meta.map(|m| m.sanitize_bounds()),
         }
     }
 
@@ -309,6 +314,7 @@ impl QueuedPrompt {
             created_at: now_rfc3339(),
             suppress_user_entry: true,
             before_prompt_evaluated: true,
+            turn_meta: None,
         }
     }
 

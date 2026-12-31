@@ -16,6 +16,145 @@ use super::{
     ProviderAffinityRecord, SideBranchRecord,
 };
 
+/// Hard UTF-8 byte ceiling on [`HostTurnMeta::host_turn_id`] to protect the 256 KiB catalog wire budget (`ADR 0019`).
+pub const MAX_HOST_TURN_ID_BYTES: usize = 128;
+
+/// Hard UTF-8 byte ceiling on [`HostTurnPillMeta::label`] to protect the 256 KiB catalog wire budget (`ADR 0019`).
+pub const MAX_HOST_TURN_PILL_LABEL_BYTES: usize = 256;
+
+/// Hard UTF-8 byte ceiling on [`HostTurnPillMeta::icon`] and [`HostTurnPillMeta::undo_token`] to protect the 256 KiB catalog wire budget (`ADR 0019`).
+pub const MAX_HOST_TURN_PILL_TOKEN_BYTES: usize = 128;
+
+/// Origin classification of a prompt turn (`ADR 0019`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    /// Human-authored conversational prompt (default when `turnMeta` is omitted).
+    #[default]
+    User,
+    /// Host-initiated maintenance or automation turn reusing an existing live session.
+    Host,
+}
+
+/// Client projection mode for entries belonging to a turn (`ADR 0019`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPresentation {
+    /// Standard full conversational prompt/reply bubbles.
+    Bubble,
+    /// Compact single-line expandable capsule grouped by `hostTurnId`.
+    Pill,
+    /// Hidden from default timeline, visible only in diagnostic/developer trace views.
+    Hidden,
+}
+
+/// Host-supplied collapsed pill display and rollback metadata (`ADR 0019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTurnPillMeta {
+    /// Host supplies the short human-readable summary label for the collapsed pill; engine bounds it for wire safety and clients render it read-only.
+    pub label: String,
+    /// Host optionally supplies a semantic icon token for the collapsed pill; engine bounds and echoes it read-only while clients map unknown tokens to a neutral fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Host optionally supplies an opaque rollback token; engine bounds and echoes it read-only while clients forward it back to the host on undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_token: Option<String>,
+}
+
+/// Orthogonal host-maintenance turn metadata attached to `prompt.send` and propagated onto all
+/// entries emitted during that turn (`ADR 0019`).
+///
+/// Invariant: Domain-agnostic — never enumerates specific business features (distillation,
+/// auto-titling, issue sync, etc.); callers combine orthogonal axes (`origin`, `presentation`,
+/// `touch_activity_timestamp`, `host_turn_id`, `pill_meta`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostTurnMeta {
+    /// Host or client declares whether this turn originated from a human user or host automation; engine enforces non-preemptive queueing and timestamp isolation for host turns.
+    #[serde(default)]
+    pub origin: TurnOrigin,
+    /// Host selects how clients project entries of this turn (`bubble`, `pill`, or `hidden`); engine resolves omitted values to `pill` for host turns and `bubble` for user turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<TurnPresentation>,
+    /// Host controls whether this turn advances `SessionHeader.updated_at`; engine defaults to `false` for host turns and `true` for user turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_activity_timestamp: Option<bool>,
+    /// Host or engine stamps this grouping key onto every entry of the turn; engine defaults it to the turn's `UserPrompt.id` when omitted, and clients group entries by it read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_turn_id: Option<String>,
+    /// Host optionally supplies collapsed pill display metadata (`label`, `icon`, `undoToken`); engine sanitizes and echoes it read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pill_meta: Option<HostTurnPillMeta>,
+}
+
+impl HostTurnMeta {
+    /// Returns `true` when this turn originated from host automation rather than a human user.
+    pub const fn is_host(&self) -> bool {
+        matches!(self.origin, TurnOrigin::Host)
+    }
+
+    /// Resolves the effective client presentation mode (`pill` for host turns, `bubble` for user turns).
+    pub const fn effective_presentation(&self) -> TurnPresentation {
+        match self.presentation {
+            Some(p) => p,
+            None if self.is_host() => TurnPresentation::Pill,
+            None => TurnPresentation::Bubble,
+        }
+    }
+
+    /// Resolves whether this turn is allowed to advance `SessionHeader.updated_at`.
+    pub const fn should_touch_activity_timestamp(&self) -> bool {
+        match self.touch_activity_timestamp {
+            Some(v) => v,
+            None => !self.is_host(),
+        }
+    }
+
+    /// Returns a wire-bounded copy with `host_turn_id` and `pill_meta` fields clamped to
+    /// ADR 0007 wire budgets (and empty-label `pill_meta` dropped) without forcing defaults.
+    pub fn sanitize_bounds(&self) -> Self {
+        let resolved_host_turn_id =
+            bound_subagent_text(self.host_turn_id.as_deref(), MAX_HOST_TURN_ID_BYTES);
+        let resolved_pill_meta = self.pill_meta.as_ref().and_then(|pill| {
+            let label = bound_subagent_text(Some(&pill.label), MAX_HOST_TURN_PILL_LABEL_BYTES)?;
+            Some(HostTurnPillMeta {
+                label,
+                icon: bound_subagent_text(pill.icon.as_deref(), MAX_HOST_TURN_PILL_TOKEN_BYTES),
+                undo_token: bound_subagent_text(
+                    pill.undo_token.as_deref(),
+                    MAX_HOST_TURN_PILL_TOKEN_BYTES,
+                ),
+            })
+        });
+        Self {
+            origin: self.origin,
+            presentation: self.presentation,
+            touch_activity_timestamp: self.touch_activity_timestamp,
+            host_turn_id: resolved_host_turn_id,
+            pill_meta: resolved_pill_meta,
+        }
+    }
+
+    /// Returns a normalized, wire-bounded copy with default `presentation`,
+    /// `touch_activity_timestamp`, and `host_turn_id` populated from `fallback_host_turn_id`.
+    pub fn with_resolved_defaults(&self, fallback_host_turn_id: &str) -> Self {
+        let sanitized = self.sanitize_bounds();
+        let presentation = sanitized.effective_presentation();
+        let touch_activity_timestamp = sanitized.should_touch_activity_timestamp();
+        let resolved_host_turn_id = sanitized
+            .host_turn_id
+            .or_else(|| bound_subagent_text(Some(fallback_host_turn_id), MAX_HOST_TURN_ID_BYTES));
+        Self {
+            origin: sanitized.origin,
+            presentation: Some(presentation),
+            touch_activity_timestamp: Some(touch_activity_timestamp),
+            host_turn_id: resolved_host_turn_id,
+            pill_meta: sanitized.pill_meta,
+        }
+    }
+}
+
 /// High-level lifecycle status of a chat session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -487,6 +626,9 @@ pub enum TranscriptEntry {
         /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
+        /// Engine propagates resolved host-maintenance turn metadata (`ADR 0019`) from `prompt.send`; clients group and project by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Interactive local shell command executed inside the session workspace.
     LocalShell {
@@ -591,6 +733,9 @@ pub enum TranscriptEntry {
         /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
+        /// Engine propagates resolved host-maintenance turn metadata (`ADR 0019`) from the active turn; clients group and project by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Assistant response message emitted during a turn or landed from a side branch.
     AssistantMessage {
@@ -646,6 +791,9 @@ pub enum TranscriptEntry {
         /// Cloud Worker teardown, branch pruning, and branch reopening.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         landed_trace: Vec<TranscriptEntry>,
+        /// Engine propagates resolved host-maintenance turn metadata (`ADR 0019`) from the active turn; clients group and project by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Tool invocation card tracking ACP tool execution, diffs, and terminal output.
     ToolCall {
@@ -689,6 +837,9 @@ pub enum TranscriptEntry {
         /// Engine records the mainline epoch at which this entry was detached; clients treat it as read-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detached_at_epoch: Option<u64>,
+        /// Engine propagates resolved host-maintenance turn metadata (`ADR 0019`) from the active turn; clients group and project by it read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_meta: Option<HostTurnMeta>,
     },
     /// Session compaction boundary recorded in the mainline transcript (`ADR 0004`).
     Compaction {
@@ -1198,6 +1349,9 @@ pub struct QueuedPromptRecord {
     /// Engine marks this true for synthetic child-completion wakeups so cold hydration restores `suppress_user_entry` and anti-loop guards; clients treat it as read-only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_child_completion_notification: bool,
+    /// Host optionally attaches orthogonal maintenance turn metadata (`ADR 0019`); engine preserves it while queued and stamps it onto the turn's entries when dequeued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_meta: Option<HostTurnMeta>,
 }
 
 /// Hard UTF-8 byte ceiling on [`SubagentRecord::title`] to protect the 256 KiB catalog wire budget (`PLG-24`).

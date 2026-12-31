@@ -38,6 +38,7 @@ impl CatalogProjectionState {
                 branch_id,
                 detached,
                 detached_at_epoch,
+                turn_meta,
                 ..
             } => CatalogEntry::UserPrompt {
                 id: id.clone(),
@@ -55,6 +56,7 @@ impl CatalogProjectionState {
                 branch_id: branch_id.clone(),
                 detached: *detached,
                 detached_at_epoch: *detached_at_epoch,
+                turn_meta: turn_meta.clone(),
             },
             TranscriptEntry::AssistantMessage {
                 id,
@@ -75,6 +77,7 @@ impl CatalogProjectionState {
                 landed_by,
                 merge_group_id,
                 landed_trace,
+                turn_meta,
             } => {
                 let catalog_trace = landed_trace
                     .iter()
@@ -104,6 +107,7 @@ impl CatalogProjectionState {
                     landed_by: *landed_by,
                     merge_group_id: merge_group_id.clone(),
                     landed_trace: catalog_trace,
+                    turn_meta: turn_meta.clone(),
                 }
             }
             TranscriptEntry::ToolCall {
@@ -121,6 +125,7 @@ impl CatalogProjectionState {
                 subagent_id,
                 detached,
                 detached_at_epoch,
+                turn_meta,
                 ..
             } => {
                 let key = format!("{session_id}/{id}");
@@ -163,6 +168,7 @@ impl CatalogProjectionState {
                     subagent_id: subagent_id.clone(),
                     detached: *detached,
                     detached_at_epoch: *detached_at_epoch,
+                    turn_meta: turn_meta.clone(),
                 }
             }
             TranscriptEntry::Thought {
@@ -178,6 +184,7 @@ impl CatalogProjectionState {
                 subagent_id,
                 detached,
                 detached_at_epoch,
+                turn_meta,
             } => {
                 let key = format!("{session_id}/{id}");
                 let is_running = completed_at.is_none();
@@ -201,6 +208,7 @@ impl CatalogProjectionState {
                     subagent_id: subagent_id.clone(),
                     detached: *detached,
                     detached_at_epoch: *detached_at_epoch,
+                    turn_meta: turn_meta.clone(),
                 }
             }
             TranscriptEntry::LocalShell {
@@ -478,6 +486,10 @@ pub(super) fn project_queued_prompt(rec: &QueuedPromptRecord) -> CatalogQueuedPr
         created_at: rec.created_at.clone(),
         created_at_ms,
         is_child_completion_notification: rec.is_child_completion_notification,
+        turn_meta: rec
+            .turn_meta
+            .as_ref()
+            .map(crate::hub::HostTurnMeta::sanitize_bounds),
     }
 }
 

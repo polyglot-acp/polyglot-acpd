@@ -255,6 +255,7 @@ impl AcpdEngine {
                     if sess.active_turn_gen != snap_turn_gen {
                         return None;
                     }
+                    sess.state.clear_active_turn_meta();
                     let now = now_rfc3339();
                     self.take_child_completed_event(
                         sess,

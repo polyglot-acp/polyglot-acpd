@@ -631,6 +631,7 @@ impl SessionState {
                     landed_by,
                     merge_group_id: resolved_merge_group_id.clone(),
                     landed_trace,
+                    turn_meta: None,
                 };
                 self.entries[eidx] = updated.clone();
                 (
@@ -667,6 +668,7 @@ impl SessionState {
                     landed_by,
                     merge_group_id: resolved_merge_group_id.clone(),
                     landed_trace,
+                    turn_meta: None,
                 };
                 self.entries.push(created.clone());
                 (
@@ -1027,6 +1029,7 @@ impl SessionState {
                     landed_by,
                     merge_group_id: item_mg.clone(),
                     landed_trace: item.landed_trace,
+                    turn_meta: None,
                 };
                 self.entries[eidx] = updated.clone();
                 ops.push(TranscriptDeltaOp::EntryUpdate {
@@ -1063,6 +1066,7 @@ impl SessionState {
                     landed_by,
                     merge_group_id: item_mg.clone(),
                     landed_trace: item.landed_trace,
+                    turn_meta: None,
                 };
                 self.entries.push(created.clone());
                 ops.push(TranscriptDeltaOp::EntryAppend { entry: created });

@@ -649,6 +649,7 @@ impl AcpdEngine {
                     Some("Session disconnected."),
                     &now,
                 );
+                let touch_updated_at = sess.state.should_touch_activity_timestamp();
                 let mut ops = sess
                     .state
                     .finalize_all_open_entries(&now, crate::acp::ToolCallStatus::Failed);
@@ -659,7 +660,9 @@ impl AcpdEngine {
                 if was_busy || was_compacting {
                     sess.state.header.status = SessionStatus::Idle;
                     sess.state.header.activity_state = AgentActivityState::Idle;
-                    sess.state.header.updated_at = Some(now);
+                    if touch_updated_at {
+                        sess.state.header.updated_at = Some(now);
+                    }
                     ops.push(TranscriptDeltaOp::StatusUpdate {
                         status: SessionStatus::Idle,
                         activity_state: AgentActivityState::Idle,
@@ -2112,6 +2115,7 @@ mod hydrate_sanitize_tests {
             subagent_id: None,
             detached: false,
             detached_at_epoch: None,
+            turn_meta: None,
         });
 
         sanitize_cold_restored_branches(&mut state, "2026-12-17T00:05:00Z");

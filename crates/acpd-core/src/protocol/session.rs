@@ -11,7 +11,7 @@ use crate::acp::{
 
 use super::{
     default_true, is_false, is_zero_u64, ApprovalRequestedEvent, BackgroundTaskRecord,
-    BranchHandleRecord, CompactionPolicy, HookSubscription, PromptAttachmentInput,
+    BranchHandleRecord, CompactionPolicy, HookSubscription, HostTurnMeta, PromptAttachmentInput,
     ProviderAffinityRecord, QueuedPromptRecord, SessionHeader, SessionUsage, SideBranchRecord,
     SteerPhase, SubagentRecord, TranscriptEntry,
 };
@@ -100,6 +100,9 @@ pub struct PromptSendRequest {
     /// Client sets this flag to hard-cancel an active turn or compaction before running this prompt; engine honors it once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force_interrupt: bool,
+    /// Host optionally attaches orthogonal maintenance turn metadata (`ADR 0019`); engine enforces non-preemptive queueing, timestamp isolation, and `hostTurnId` propagation across the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_meta: Option<HostTurnMeta>,
 }
 
 /// `orchestration.send_to_session` cross-session/cross-device dispatch request.

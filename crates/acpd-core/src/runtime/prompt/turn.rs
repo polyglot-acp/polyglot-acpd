@@ -112,7 +112,13 @@ impl AcpdEngine {
                                     );
                                     sess.state.header.status = SessionStatus::Idle;
                                     sess.state.header.activity_state = AgentActivityState::Idle;
-                                    sess.state.header.updated_at = Some(now);
+                                    if item.turn_meta.as_ref().map_or(
+                                        true,
+                                        crate::hub::HostTurnMeta::should_touch_activity_timestamp,
+                                    ) {
+                                        sess.state.header.updated_at = Some(now);
+                                    }
+                                    sess.state.clear_active_turn_meta();
                                     let mut ops = vec![TranscriptDeltaOp::StatusUpdate {
                                         status: SessionStatus::Idle,
                                         activity_state: AgentActivityState::Idle,
@@ -267,7 +273,14 @@ impl AcpdEngine {
                             usage: None,
                             meta: None,
                         };
+                        let prev_updated_at = sess.state.header.updated_at.clone();
                         let mut ops = sess.state.apply_turn_result(&cancel_res, &now, None);
+                        if !item.turn_meta.as_ref().map_or(
+                            true,
+                            crate::hub::HostTurnMeta::should_touch_activity_timestamp,
+                        ) {
+                            sess.state.header.updated_at = prev_updated_at;
+                        }
                         let (steered, steered_fx) = if !sess.steer_buffer.is_empty() {
                             let s = sess.steer_buffer.pop_front();
                             sess.steer_phase = SteerPhase::Idle;
@@ -335,6 +348,7 @@ impl AcpdEngine {
                     sess.semantic.on_turn_started();
                     let (ops, exclude_handoff_entry_id) = if item.suppress_user_entry {
                         sess.state.clear_turn_completed_assistant_id();
+                        sess.state.clear_active_turn_meta();
                         let exclude_id = if item.is_child_completion_notification {
                             item.child_completion_entry_id.clone().or_else(|| {
                                 let target_child_id = item.source_session_id.as_deref();
@@ -363,7 +377,7 @@ impl AcpdEngine {
                         };
                         sess.state.header.status = next_status;
                         sess.state.header.activity_state = AgentActivityState::Thinking;
-                        sess.state.header.updated_at = Some(now_rfc3339());
+                        sess.state.touch_updated_at_if_allowed(&now_rfc3339());
                         (
                             vec![TranscriptDeltaOp::StatusUpdate {
                                 status: next_status,
@@ -374,7 +388,7 @@ impl AcpdEngine {
                             exclude_id,
                         )
                     } else {
-                        let ops = sess.state.apply_user_prompt_rich(
+                        let ops = sess.state.apply_user_prompt_with_turn_meta(
                             item.prompt.clone(),
                             &now_rfc3339(),
                             false,
@@ -385,6 +399,7 @@ impl AcpdEngine {
                             item.source_session_title,
                             item.delegation_depth,
                             item.sender_device_name,
+                            item.turn_meta,
                         );
                         let appended_user_id = ops.iter().find_map(|op| match op {
                             TranscriptDeltaOp::EntryAppend { entry } => {
@@ -595,6 +610,7 @@ impl AcpdEngine {
                             sess.foreground_yield_tx = None;
                             sess.detached_bg_wait_gen = None;
                             sess.cancel_before_turn_start = false;
+                            sess.state.clear_active_turn_meta();
                             let sop = sess.steer_state_update_op();
                             self.push_ops_and_maybe_flush(sess, vec![sop]);
                             match steered {
@@ -1030,6 +1046,7 @@ impl AcpdEngine {
                     if let Some(sess) = map.get_mut(&sid_bg) {
                         if sess.active_turn_gen == my_gen {
                             sess.detached_bg_wait_gen = None;
+                            sess.state.clear_active_turn_meta();
                         }
                     }
                 }
@@ -1058,6 +1075,7 @@ impl AcpdEngine {
                                 // so `orchestration.child_completed(failed)` is
                                 // never dropped.
                                 let child_ev = if !active {
+                                    sess.state.clear_active_turn_meta();
                                     let now = now_rfc3339();
                                     engine_bg.take_child_completed_event(
                                         sess,

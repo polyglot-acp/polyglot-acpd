@@ -3651,3 +3651,283 @@ async fn compact_guardrails_and_attachment_kinds_matrix() {
         ContentBlock::ResourceLink { .. }
     ));
 }
+
+#[tokio::test]
+async fn host_maintenance_turn_non_preemptive_queueing_timestamp_freeze_and_anti_loop() {
+    let first_prompt_started = Arc::new(Notify::new());
+    let release_first_prompt = Arc::new(Notify::new());
+    let cancel_seen = Arc::new(AtomicBool::new(false));
+    let seen_prompts: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+    struct HostTurnFactory {
+        first_prompt_started: Arc<Notify>,
+        release_first_prompt: Arc<Notify>,
+        cancel_seen: Arc<AtomicBool>,
+        seen_prompts: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl AgentTransportFactory for HostTurnFactory {
+        fn connect<'a>(
+            &'a self,
+            _manifest: &'a ProviderManifest,
+            _working_dir: &'a str,
+            _env_overrides: &'a BTreeMap<String, String>,
+        ) -> Pin<Box<dyn Future<Output = crate::error::Result<ConnectedTransport>> + Send + 'a>>
+        {
+            let started = Arc::clone(&self.first_prompt_started);
+            let release = Arc::clone(&self.release_first_prompt);
+            let cancel_seen = Arc::clone(&self.cancel_seen);
+            let seen_prompts = Arc::clone(&self.seen_prompts);
+            Box::pin(async move {
+                let (client_read, mut server_write) = tokio::io::duplex(64 * 1024);
+                let (mut server_read, client_write) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut server_read);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(frame) = serde_json::from_str::<JsonRpcFrame>(&line) else {
+                            continue;
+                        };
+                        let method = frame.method.as_deref().unwrap_or("");
+                        if method == "session/cancel" {
+                            cancel_seen.store(true, Ordering::SeqCst);
+                            continue;
+                        }
+                        match method {
+                            "initialize" => {
+                                write_rpc_ok(
+                                    &mut server_write,
+                                    &frame.id,
+                                    json!({ "protocolVersion": 1 }),
+                                )
+                                .await;
+                            }
+                            "session/new" => {
+                                write_rpc_ok(
+                                    &mut server_write,
+                                    &frame.id,
+                                    json!({ "sessionId": "acp-host-turn-1" }),
+                                )
+                                .await;
+                            }
+                            "session/prompt" => {
+                                let text = frame
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p["prompt"][0]["text"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let turn_no = {
+                                    let mut guard = seen_prompts.lock().unwrap();
+                                    guard.push(text.clone());
+                                    guard.len()
+                                };
+                                if turn_no == 1 {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                write_session_update(
+                                    &mut server_write,
+                                    "acp-host-turn-1",
+                                    json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": format!("reply:{text}") }
+                                    }),
+                                )
+                                .await;
+                                write_rpc_ok(
+                                    &mut server_write,
+                                    &frame.id,
+                                    json!({ "stopReason": "end_turn" }),
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let (peer, events) = JsonRpcPeer::spawn(client_read, client_write);
+                Ok(ConnectedTransport {
+                    peer,
+                    events,
+                    child: None,
+                    stderr: None,
+                })
+            })
+        }
+    }
+
+    let engine = AcpdEngine::with_transport_factory(
+        EngineConfig {
+            manifests: vec![fake_manifest("agy")],
+            coalesce_window_ms: 0,
+            ..EngineConfig::default()
+        },
+        Arc::new(HostTurnFactory {
+            first_prompt_started: Arc::clone(&first_prompt_started),
+            release_first_prompt: Arc::clone(&release_first_prompt),
+            cancel_seen: Arc::clone(&cancel_seen),
+            seen_prompts: Arc::clone(&seen_prompts),
+        }),
+    )
+    .await
+    .expect("engine");
+    let mut rx = engine.subscribe_events();
+
+    let create_ack = send_and_wait_reply(
+        &engine,
+        &mut rx,
+        "ht-create",
+        "session.create",
+        json!({
+            "sessionId": "s-host-turn",
+            "agentId": "agy",
+            "workspacePath": "/workspace/demo-app",
+            "parentSessionId": "s-parent-ignored",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    assert_eq!(create_ack.message_type, "ack");
+
+    // 1. Start a foreground human prompt turn and wait until upstream receives it.
+    let p1_ack = send_and_wait_reply(
+        &engine,
+        &mut rx,
+        "ht-p1",
+        "prompt.send",
+        json!({
+            "sessionId": "s-host-turn",
+            "prompt": "human work"
+        }),
+    )
+    .await;
+    assert_eq!(p1_ack.payload["detail"], "accepted");
+    tokio::time::timeout(Duration::from_secs(5), first_prompt_started.notified())
+        .await
+        .expect("first turn started");
+
+    // 2. While the human turn is running, send a Host turn EVEN WITH `dispatchMode: "steer"`
+    //    and `forceInterrupt: true`: ADR 0019 §2.4 requires it to FIFO-queue without preemption.
+    let host_ack = send_and_wait_reply(
+        &engine,
+        &mut rx,
+        "ht-p2",
+        "prompt.send",
+        json!({
+            "sessionId": "s-host-turn",
+            "prompt": "host distill",
+            "dispatchMode": "steer",
+            "forceInterrupt": true,
+            "turnMeta": {
+                "origin": "host",
+                "presentation": "pill",
+                "touchActivityTimestamp": false,
+                "pillMeta": {
+                    "label": "Distilled session notes",
+                    "icon": "sparkle"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(host_ack.message_type, "ack");
+    assert_eq!(
+        host_ack.payload["detail"], "queued",
+        "host maintenance turn must FIFO-queue and never steer or force-interrupt an active turn"
+    );
+    assert!(
+        !cancel_seen.load(Ordering::SeqCst),
+        "host maintenance turn must never issue upstream session/cancel"
+    );
+
+    // 3. Release the human turn; capture its settled `updatedAt` before/after the queued host turn.
+    release_first_prompt.notify_one();
+    // Wait until both turns have completed (2 prompts seen upstream and session returns to idle).
+    let mut idle_count = 0usize;
+    let mut child_completed_count = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx.recv())
+            .await
+            .expect("timed out waiting for host turn drain")
+            .expect("rx open");
+        if ev.message_type == "orchestration.child_completed" {
+            child_completed_count += 1;
+        }
+        if ev.message_type == "session.delta" && ev.payload["sessionId"] == "s-host-turn" {
+            if let Some(ops) = ev.payload["ops"].as_array() {
+                for op in ops {
+                    if op["op"] == "status_update" && op["status"] == "idle" {
+                        idle_count += 1;
+                    }
+                }
+            }
+        }
+        if idle_count >= 2 {
+            break;
+        }
+    }
+
+    assert_eq!(
+        seen_prompts.lock().unwrap().as_slice(),
+        &["human work", "host distill"]
+    );
+    assert_eq!(
+        child_completed_count, 1,
+        "only the human turn should emit orchestration.child_completed; host turn must not"
+    );
+
+    // Verify all entries of the host turn carry the resolved `hostTurnId` matching its UserPrompt.
+    let snap = fetch_snapshot(&engine, &mut rx, "ht-snap", "s-host-turn").await;
+    let entries = snap["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 4);
+    assert!(entries[0].get("turnMeta").is_none());
+    assert!(entries[1].get("turnMeta").is_none());
+    let host_user_id = entries[2]["id"].as_str().expect("host user id");
+    assert_eq!(entries[2]["turnMeta"]["origin"], "host");
+    assert_eq!(entries[2]["turnMeta"]["hostTurnId"], host_user_id);
+    assert_eq!(entries[3]["turnMeta"]["origin"], "host");
+    assert_eq!(entries[3]["turnMeta"]["hostTurnId"], host_user_id);
+
+    // Verify `header.updatedAt` was NOT advanced by the host maintenance turn (matches the
+    // human turn's AssistantMessage timestamp rather than the later host AssistantMessage).
+    let updated_at_before_next_host = snap["header"]["updatedAt"]
+        .as_str()
+        .expect("updatedAt")
+        .to_string();
+    let host_only_ack = send_and_wait_reply(
+        &engine,
+        &mut rx,
+        "ht-p3",
+        "prompt.send",
+        json!({
+            "sessionId": "s-host-turn",
+            "prompt": "host second maintenance",
+            "turnMeta": {
+                "origin": "host",
+                "touchActivityTimestamp": false
+            }
+        }),
+    )
+    .await;
+    assert_eq!(host_only_ack.payload["detail"], "accepted");
+    wait_status(&mut rx, "s-host-turn", "idle", "ht-p3-idle").await;
+
+    let snap2 = fetch_snapshot(&engine, &mut rx, "ht-snap2", "s-host-turn").await;
+    assert_eq!(
+        snap2["header"]["updatedAt"].as_str(),
+        Some(updated_at_before_next_host.as_str()),
+        "standalone host turn with touchActivityTimestamp=false must preserve header.updatedAt"
+    );
+
+    engine.shutdown().await;
+}

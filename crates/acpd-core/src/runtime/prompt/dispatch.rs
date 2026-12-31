@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use crate::acp::ContentBlock;
 use crate::hub::{
-    ChildCompletionStatus, PromptAttachmentInput, PromptDispatchMode, PromptQueueControlRequest,
-    PromptSendRequest, SessionStatus,
+    ChildCompletionStatus, HostTurnMeta, PromptAttachmentInput, PromptDispatchMode,
+    PromptQueueControlRequest, PromptSendRequest, SessionStatus,
 };
 use crate::now_rfc3339;
 use crate::runtime::{
@@ -116,9 +116,13 @@ impl AcpdEngine {
             }
             // A fresh user prompt resets the consecutive mid-turn auto-compact streak
             // and marks the session active for the backstop idle reaper.
-            sess.mid_turn_auto_compact_streak = 0;
+            let is_host_turn = req.turn_meta.as_ref().is_some_and(HostTurnMeta::is_host);
+            if !is_host_turn {
+                sess.mid_turn_auto_compact_streak = 0;
+            }
             sess.touch_activity();
             let running = sess.compacting
+                || (is_host_turn && sess.detached_bg_wait_gen.is_some())
                 || matches!(
                     sess.state.header.status,
                     SessionStatus::Running
@@ -157,6 +161,7 @@ impl AcpdEngine {
             .map(PromptAttachmentInput::into_summary)
             .collect();
 
+        let is_host_turn = req.turn_meta.as_ref().is_some_and(HostTurnMeta::is_host);
         let item = QueuedPrompt {
             id: format!("q_{}", Uuid::new_v4().simple()),
             prompt: req.prompt,
@@ -180,6 +185,7 @@ impl AcpdEngine {
             created_at: now_rfc3339(),
             suppress_user_entry: false,
             before_prompt_evaluated: false,
+            turn_meta: req.turn_meta.map(|meta| meta.sanitize_bounds()),
         };
 
         let has_prompt_content = !item.prompt.trim().is_empty()
@@ -190,7 +196,14 @@ impl AcpdEngine {
             || !item.attachments.is_empty();
 
         if is_running {
-            match req.dispatch_mode {
+            // ADR 0019 §2.4: Host maintenance turns are strictly non-preemptive — they never
+            // force-interrupt or mid-turn steer an active foreground turn and always FIFO-queue.
+            let effective_dispatch_mode = if is_host_turn {
+                PromptDispatchMode::Enqueue
+            } else {
+                req.dispatch_mode
+            };
+            match effective_dispatch_mode {
                 PromptDispatchMode::Steer => {
                     self.handle_prompt_steer(
                         corr_id,

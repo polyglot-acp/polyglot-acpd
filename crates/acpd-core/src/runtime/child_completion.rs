@@ -109,7 +109,17 @@ impl AcpdEngine {
         sess: &mut ManagedSession,
         item: &QueuedPrompt,
     ) -> Option<(u64, ReservedTurnParentEffects)> {
+        let is_host_turn = item
+            .turn_meta
+            .as_ref()
+            .is_some_and(crate::hub::HostTurnMeta::is_host);
+        if is_host_turn && sess.detached_bg_wait_gen.is_some() {
+            // ADR 0019 §2.4: Host maintenance turns never preempt soft-yielded user turns.
+            return None;
+        }
         let reserved_gen = try_reserve_turn_status(sess)?;
+        sess.state
+            .set_active_turn_meta(item.turn_meta.as_ref().map(|m| m.sanitize_bounds()));
         let now = now_rfc3339();
         let (target, superseded_ev) = self.install_turn_parent_target(sess, item, &now);
         Some((
@@ -535,6 +545,7 @@ impl AcpdEngine {
                 created_at: entry_timestamp.to_string(),
                 suppress_user_entry: true,
                 before_prompt_evaluated: false,
+                turn_meta: None,
             };
             if let Some(reserved_gen) = (!parent.is_queue_paused
                 && parent.queued_prompts.is_empty())
@@ -627,7 +638,13 @@ pub(super) fn resolve_turn_parent_target(
     sess: &ManagedSession,
     item: &QueuedPrompt,
 ) -> Option<ActiveChildParentTarget> {
-    if item.is_child_completion_notification || item.suppress_user_entry {
+    if item.is_child_completion_notification
+        || item.suppress_user_entry
+        || item
+            .turn_meta
+            .as_ref()
+            .is_some_and(crate::hub::HostTurnMeta::is_host)
+    {
         return None;
     }
     let explicit_parent_sid = item
@@ -730,15 +747,28 @@ fn latest_mainline_assistant_text(sess: &ManagedSession) -> Option<String> {
                 text,
                 detached,
                 branch_id,
+                turn_meta,
                 ..
-            } if !*detached && branch_id.is_none() && !text.trim().is_empty() => {
+            } if !*detached
+                && branch_id.is_none()
+                && !turn_meta
+                    .as_ref()
+                    .is_some_and(crate::hub::HostTurnMeta::is_host)
+                && !text.trim().is_empty() =>
+            {
                 return Some(text.clone());
             }
             TranscriptEntry::UserPrompt {
                 detached,
                 branch_id,
+                turn_meta,
                 ..
-            } if !*detached && branch_id.is_none() => {
+            } if !*detached
+                && branch_id.is_none()
+                && !turn_meta
+                    .as_ref()
+                    .is_some_and(crate::hub::HostTurnMeta::is_host) =>
+            {
                 break;
             }
             _ => {}

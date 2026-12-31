@@ -196,6 +196,7 @@ impl AcpdEngine {
             created_at: now_rfc3339(),
             suppress_user_entry: false,
             before_prompt_evaluated: false,
+            turn_meta: None,
         };
 
         enum SendToSessionAction {
