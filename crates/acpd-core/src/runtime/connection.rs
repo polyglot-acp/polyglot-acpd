@@ -1121,10 +1121,14 @@ impl AcpdEngine {
                                             }
                                         }
                                     }
+                                    if boundary_cancel.is_some() {
+                                        sess.foreground_yield_tx = None;
+                                    }
                                     let bg_wait_candidate = semantic_events.iter().any(|ev| {
                                         matches!(ev, SemanticEvent::BackgroundWaitCandidate { .. })
                                     });
                                     if bg_wait_candidate
+                                        && boundary_cancel.is_none()
                                         && matches!(
                                             sess.state.header.status,
                                             SessionStatus::Running | SessionStatus::Connecting

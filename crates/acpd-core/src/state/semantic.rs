@@ -245,6 +245,8 @@ fn map_v2_background_kind(raw: &str) -> BackgroundTaskKind {
 struct ForegroundToolTracker {
     title: String,
     kind: Option<String>,
+    status: ToolCallStatus,
+    detail: Option<String>,
     touched_paths: BTreeSet<String>,
     has_diffs: bool,
 }
@@ -478,26 +480,37 @@ impl SemanticEventAggregator {
                 if state
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case("idle"))
-                    && self.active_foreground.is_empty()
                 {
-                    let active_bg = self.active_agent_background_count();
-                    if active_bg > 0 {
-                        events.push(SemanticEvent::BackgroundWaitCandidate {
-                            active_background_count: active_bg,
-                        });
+                    if background.is_none() && self.saw_assistant_output_in_step {
+                        events.extend(self.promote_non_blocking_foreground_tools(now));
+                    }
+                    if self.active_foreground.is_empty() {
+                        let active_bg = self.active_agent_background_count();
+                        if active_bg > 0 {
+                            events.push(SemanticEvent::BackgroundWaitCandidate {
+                                active_background_count: active_bg,
+                            });
+                        }
                     }
                 }
                 events
             }
-            ParsedSessionUpdate::TurnCompleted { .. } => {
-                let active_bg = self.active_agent_background_count();
-                if self.active_foreground.is_empty() && active_bg > 0 {
-                    vec![SemanticEvent::BackgroundWaitCandidate {
-                        active_background_count: active_bg,
-                    }]
+            ParsedSessionUpdate::TurnCompleted { stop_reason, .. } => {
+                if *stop_reason != StopReason::EndTurn {
+                    return Vec::new();
+                }
+                let mut events = if self.saw_assistant_output_in_step {
+                    self.promote_non_blocking_foreground_tools(now)
                 } else {
                     Vec::new()
+                };
+                let active_bg = self.active_agent_background_count();
+                if self.active_foreground.is_empty() && active_bg > 0 {
+                    events.push(SemanticEvent::BackgroundWaitCandidate {
+                        active_background_count: active_bg,
+                    });
                 }
+                events
             }
             ParsedSessionUpdate::SubagentActivity {
                 subagent_id,
@@ -515,8 +528,14 @@ impl SemanticEventAggregator {
             ParsedSessionUpdate::AgentMessageChunk {
                 text, subagent_id, ..
             } => {
-                if !text.is_empty() && subagent_id.is_none() {
-                    self.saw_assistant_output_in_step = true;
+                if !text.trim().is_empty() && subagent_id.is_none() {
+                    if !self
+                        .active_foreground
+                        .values()
+                        .any(|t| t.status == ToolCallStatus::Pending)
+                    {
+                        self.saw_assistant_output_in_step = true;
+                    }
                     for (id, task) in &self.background_tasks {
                         if task.status == BackgroundTaskStatus::Running
                             && !self.orchestrated_task_ids.contains(id)
@@ -531,17 +550,17 @@ impl SemanticEventAggregator {
                 turn_usage: Some(_),
                 ..
             } => {
-                let active_bg = self.active_agent_background_count();
-                if self.saw_assistant_output_in_step
-                    && self.active_foreground.is_empty()
-                    && active_bg > 0
-                {
-                    vec![SemanticEvent::BackgroundWaitCandidate {
-                        active_background_count: active_bg,
-                    }]
-                } else {
-                    Vec::new()
+                if !self.saw_assistant_output_in_step {
+                    return Vec::new();
                 }
+                let mut events = self.promote_non_blocking_foreground_tools(now);
+                let active_bg = self.active_agent_background_count();
+                if self.active_foreground.is_empty() && active_bg > 0 {
+                    events.push(SemanticEvent::BackgroundWaitCandidate {
+                        active_background_count: active_bg,
+                    });
+                }
+                events
             }
             _ => Vec::new(),
         }
@@ -576,6 +595,8 @@ impl SemanticEventAggregator {
                         ForegroundToolTracker {
                             title: title.to_string(),
                             kind: kind.map(ToString::to_string),
+                            status,
+                            detail: extract_background_detail(raw_input),
                             touched_paths: touched,
                             has_diffs,
                         },
@@ -701,6 +722,15 @@ impl SemanticEventAggregator {
             }
             if let Some(k) = kind {
                 tracker.kind = Some(k.to_string());
+            }
+            if let Some(st) = status {
+                if tracker.status == ToolCallStatus::Pending && st != ToolCallStatus::Pending {
+                    self.saw_assistant_output_in_step = false;
+                }
+                tracker.status = st;
+            }
+            if tracker.detail.is_none() {
+                tracker.detail = extract_background_detail(raw_input);
             }
             tracker.touched_paths.extend(new_paths.clone());
             tracker.has_diffs |= new_diffs;
@@ -887,6 +917,55 @@ impl SemanticEventAggregator {
             self.background_dirty = true;
             events.push(SemanticEvent::BackgroundTaskDetached { task });
         }
+        events
+    }
+
+    /// Structural background-task promotion (`PLG-28`):
+    ///
+    /// When the agent produces a new assistant reply (`saw_assistant_output_in_step`)
+    /// and completes the LLM step (`UsageUpdate` / `TurnCompleted` / `StateUpdate(idle)`)
+    /// while one or more tools started earlier remain `InProgress` (and NONE are
+    /// `Pending` awaiting approval), those tools physically did not block the model
+    /// and have transitioned to asynchronous background execution (e.g. `run_command`
+    /// exceeding `WaitMsBeforeAsync` without `IsDaemon`). Promote them into detached
+    /// `background_tasks` so `TD-002a` soft-yields the foreground composer to `Idle`
+    /// without relying on brittle tool-name enumerations.
+    fn promote_non_blocking_foreground_tools(&mut self, now: &str) -> Vec<SemanticEvent> {
+        if self.active_foreground.is_empty()
+            || self
+                .active_foreground
+                .values()
+                .any(|tracker| tracker.status != ToolCallStatus::InProgress)
+        {
+            return Vec::new();
+        }
+
+        let mut events = Vec::new();
+        let promoted = std::mem::take(&mut self.active_foreground);
+        for (tool_call_id, tracker) in promoted {
+            if self.cancelled_background_ids.contains(&tool_call_id) {
+                continue;
+            }
+            let bg_kind = infer_kind_from_title_or_kind(
+                &tracker.title.trim().to_ascii_lowercase(),
+                tracker.kind.as_deref(),
+            );
+            self.background_tool_call_ids.insert(tool_call_id.clone());
+            self.spoke_after_detach.insert(tool_call_id.clone());
+            let task = BackgroundTaskRecord {
+                id: tool_call_id.clone(),
+                tool_call_id: Some(tool_call_id.clone()),
+                title: tracker.title,
+                kind: bg_kind,
+                status: BackgroundTaskStatus::Running,
+                started_at: Some(now.to_string()),
+                detail: tracker.detail,
+            };
+            self.background_tasks.insert(task.id.clone(), task.clone());
+            self.background_dirty = true;
+            events.push(SemanticEvent::BackgroundTaskDetached { task });
+        }
+        events.push(self.emit_tool_boundary());
         events
     }
 
@@ -1630,5 +1709,387 @@ mod tests {
             .any(|e| matches!(e, SemanticEvent::BackgroundTaskDetached { .. })));
         assert_eq!(agg.active_background_count(), 2);
         assert_eq!(agg.active_agent_background_count(), 1);
+    }
+
+    #[test]
+    fn promotes_in_progress_async_command_when_agent_speaks_and_settles_step() {
+        let now = "2027-01-01T00:56:00Z";
+        let mut agg = SemanticEventAggregator::default();
+        agg.on_turn_started();
+
+        // 1. Narration before a synchronous tool call + UsageUpdate must NOT falsely promote.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Starting command...".into(),
+                message_id: None,
+                phase: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "call_async_cmd".into(),
+                title: "gh event listen --resource ...".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: vec![],
+                content: vec![],
+                raw_input: Some(serde_json::json!({
+                    "CommandLine": "gh event listen ...",
+                    "WaitMsBeforeAsync": 500
+                })),
+                raw_output: None,
+                is_background_meta: false,
+                subagent_id: None,
+            },
+            now,
+        );
+        assert!(agg.has_active_foreground_tools());
+        assert_eq!(agg.active_agent_background_count(), 0);
+
+        // Usage update immediately after tool_call (before agent speaks again) must NOT promote.
+        let pre_reply_evs = agg.observe_update(
+            &ParsedSessionUpdate::UsageUpdate {
+                used: 100,
+                size: 1000,
+                cost_amount: None,
+                cost_currency: None,
+                effective_limit: None,
+                turn_usage: Some(crate::acp::TokenUsage {
+                    input_tokens: Some(50),
+                    output_tokens: Some(10),
+                    ..crate::acp::TokenUsage::default()
+                }),
+            },
+            now,
+        );
+        assert!(pre_reply_evs.is_empty());
+        assert!(agg.has_active_foreground_tools());
+
+        // 2. Permission transition Pending -> InProgress keeps tracking status accurately.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id: "call_async_cmd".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolCallStatus::Pending),
+                locations: None,
+                content: None,
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                terminal_output_delta: None,
+                terminal_meta_id: None,
+                terminal_exit_code: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        // Even if text arrived while Pending, Pending approval tool must NEVER be promoted.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Waiting for approval".into(),
+                message_id: None,
+                phase: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        let pending_evs = agg.observe_update(
+            &ParsedSessionUpdate::UsageUpdate {
+                used: 120,
+                size: 1000,
+                cost_amount: None,
+                cost_currency: None,
+                effective_limit: None,
+                turn_usage: Some(crate::acp::TokenUsage {
+                    input_tokens: Some(60),
+                    output_tokens: Some(12),
+                    ..crate::acp::TokenUsage::default()
+                }),
+            },
+            now,
+        );
+        assert!(pending_evs.is_empty());
+        assert!(agg.has_active_foreground_tools());
+
+        // Permission granted -> back to InProgress; command backgrounds after 500ms.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id: "call_async_cmd".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolCallStatus::InProgress),
+                locations: None,
+                content: None,
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                terminal_output_delta: None,
+                terminal_meta_id: None,
+                terminal_exit_code: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        // Immediately after Pending -> InProgress (before new assistant output), a stray
+        // UsageUpdate must NOT falsely promote the tool.
+        let post_grant_evs = agg.observe_update(
+            &ParsedSessionUpdate::UsageUpdate {
+                used: 150,
+                size: 1000,
+                cost_amount: None,
+                cost_currency: None,
+                effective_limit: None,
+                turn_usage: Some(crate::acp::TokenUsage {
+                    input_tokens: Some(70),
+                    output_tokens: Some(15),
+                    ..crate::acp::TokenUsage::default()
+                }),
+            },
+            now,
+        );
+        assert!(post_grant_evs.is_empty());
+        assert!(agg.has_active_foreground_tools());
+        // Agent speaks after async background handoff and settles step with turnUsage.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Listener is running in background.".into(),
+                message_id: None,
+                phase: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        let evs = agg.observe_update(
+            &ParsedSessionUpdate::UsageUpdate {
+                used: 200,
+                size: 1000,
+                cost_amount: None,
+                cost_currency: None,
+                effective_limit: None,
+                turn_usage: Some(crate::acp::TokenUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    ..crate::acp::TokenUsage::default()
+                }),
+            },
+            now,
+        );
+        assert!(!agg.has_active_foreground_tools());
+        assert_eq!(agg.active_agent_background_count(), 1);
+        assert!(agg.take_background_dirty());
+        let bg = agg.background_tasks_snapshot();
+        assert_eq!(bg.len(), 1);
+        assert_eq!(bg[0].id, "call_async_cmd");
+        assert_eq!(bg[0].kind, BackgroundTaskKind::Terminal);
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            SemanticEvent::BackgroundTaskDetached { task } if task.id == "call_async_cmd"
+        )));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            SemanticEvent::BackgroundWaitCandidate {
+                active_background_count: 1
+            }
+        )));
+
+        // 3. Later completion settles the promoted background task cleanly.
+        let settle_evs = agg.observe_update(
+            &ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id: "call_async_cmd".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolCallStatus::Completed),
+                locations: None,
+                content: None,
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                terminal_output_delta: None,
+                terminal_meta_id: None,
+                terminal_exit_code: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        assert_eq!(agg.active_agent_background_count(), 0);
+        assert!(agg.take_background_dirty());
+        assert!(settle_evs.iter().any(|e| matches!(
+            e,
+            SemanticEvent::BackgroundTaskSettled {
+                task_id,
+                status: BackgroundTaskStatus::Completed
+            } if task_id == "call_async_cmd"
+        )));
+    }
+
+    #[test]
+    fn turn_completed_cancelled_does_not_promote_foreground_tool() {
+        let mut agg = SemanticEventAggregator::default();
+        let now = "2026-04-06T00:00:00Z";
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "call_cancelled_cmd".into(),
+                title: "cargo test".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: Vec::new(),
+                content: Vec::new(),
+                raw_input: Some(serde_json::json!({ "CommandLine": "cargo test" })),
+                raw_output: None,
+                is_background_meta: false,
+                subagent_id: None,
+            },
+            now,
+        );
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Running tests...".into(),
+                message_id: None,
+                phase: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        let evs = agg.observe_update(
+            &ParsedSessionUpdate::TurnCompleted {
+                stop_reason: StopReason::Cancelled,
+                usage: None,
+                elapsed_ms: None,
+                prompt_id: None,
+            },
+            now,
+        );
+        assert!(evs.is_empty());
+        assert!(agg.has_active_foreground_tools());
+        assert_eq!(agg.active_agent_background_count(), 0);
+        assert!(agg.background_tool_call_ids().is_empty());
+    }
+
+    #[test]
+    fn state_update_idle_with_explicit_v2_background_does_not_promote_foreground_tool() {
+        let mut agg = SemanticEventAggregator::default();
+        let now = "2026-04-06T00:00:00Z";
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "call_fg_v2".into(),
+                title: "build".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: Vec::new(),
+                content: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                subagent_id: None,
+            },
+            now,
+        );
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Still building".into(),
+                message_id: None,
+                phase: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        // Authoritative ACP v2 background: Some([]) must not be contradicted by fallback promotion.
+        let evs = agg.observe_update(
+            &ParsedSessionUpdate::StateUpdate {
+                state: Some("idle".into()),
+                background: Some(Vec::new()),
+            },
+            now,
+        );
+        assert!(evs.is_empty());
+        assert!(agg.has_active_foreground_tools());
+        assert_eq!(agg.active_agent_background_count(), 0);
+    }
+
+    #[test]
+    fn parallel_pending_denied_does_not_promote_sibling_in_progress_tool() {
+        let mut agg = SemanticEventAggregator::default();
+        let now = "2026-04-06T00:00:00Z";
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "tc_sync_running".into(),
+                title: "cargo build".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::InProgress,
+                locations: Vec::new(),
+                content: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                subagent_id: None,
+            },
+            now,
+        );
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCall {
+                tool_call_id: "tc_pending_approval".into(),
+                title: "rm temp".into(),
+                kind: Some("execute".into()),
+                status: ToolCallStatus::Pending,
+                locations: Vec::new(),
+                content: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                subagent_id: None,
+            },
+            now,
+        );
+        // Agent emits status text while tc_pending_approval is waiting on approval.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::AgentMessageChunk {
+                text: "Waiting for your approval...".into(),
+                message_id: None,
+                phase: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        // User denies tc_pending_approval -> Failed.
+        let _ = agg.observe_update(
+            &ParsedSessionUpdate::ToolCallUpdate {
+                tool_call_id: "tc_pending_approval".into(),
+                title: None,
+                kind: None,
+                status: Some(ToolCallStatus::Failed),
+                locations: None,
+                content: None,
+                raw_input: None,
+                raw_output: None,
+                is_background_meta: false,
+                terminal_output_delta: None,
+                terminal_meta_id: None,
+                terminal_exit_code: None,
+                subagent_id: None,
+            },
+            now,
+        );
+        // Subsequent UsageUpdate must NOT falsely promote tc_sync_running.
+        let evs = agg.observe_update(
+            &ParsedSessionUpdate::UsageUpdate {
+                used: 180,
+                size: 1000,
+                cost_amount: None,
+                cost_currency: None,
+                effective_limit: None,
+                turn_usage: Some(crate::acp::TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(15),
+                    ..crate::acp::TokenUsage::default()
+                }),
+            },
+            now,
+        );
+        assert!(evs.is_empty());
+        assert!(agg.has_active_foreground_tools());
+        assert_eq!(agg.active_agent_background_count(), 0);
     }
 }
