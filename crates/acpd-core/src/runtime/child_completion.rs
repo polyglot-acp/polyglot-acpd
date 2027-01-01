@@ -903,6 +903,15 @@ impl AcpdEngine {
     }
 }
 
+fn is_delegated_prompt(item: &QueuedPrompt) -> bool {
+    item.source_session_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || item.delegation_depth.is_some_and(|d| d > 0)
+        || item.delegation_chain.iter().any(|s| !s.trim().is_empty())
+}
+
 fn install_turn_parent_target_with_limits(
     sess: &mut ManagedSession,
     item: &QueuedPrompt,
@@ -924,10 +933,11 @@ fn install_turn_parent_target_with_limits(
             Some(prev)
         }
         (Some(prev), Some(next))
-            if prev.parent_session_id == next.parent_session_id
+            if is_delegated_prompt(item)
+                && prev.parent_session_id == next.parent_session_id
                 && prev.parent_node_id == next.parent_node_id =>
         {
-            // Same parent sent a follow-up turn while the prior turn was soft-yielded:
+            // Same parent sent a delegated follow-up turn while the prior turn was soft-yielded:
             // merge opt-in flag and settle once when the follow-up finishes.
             Some(ActiveChildParentTarget {
                 parent_session_id: next.parent_session_id,
@@ -1010,9 +1020,14 @@ pub(super) fn resolve_turn_parent_target(
             }
         })
         .map(str::to_string);
-    let notify_parent_on_complete = item
-        .notify_parent_on_complete
-        .unwrap_or(sess.notify_parent_on_complete);
+    // Non-delegated (human UI) turns still emit `orchestration.child_completed` so fleet/UI
+    // panels stay synchronized, but never inherit sticky session-level parent LLM wakeup.
+    let notify_parent_on_complete = if is_delegated_prompt(item) {
+        item.notify_parent_on_complete
+            .unwrap_or(sess.notify_parent_on_complete)
+    } else {
+        false
+    };
     let dispatch_id = item
         .dispatch_id
         .as_deref()
@@ -1252,6 +1267,76 @@ mod tests {
         assert_eq!(
             same_parent.parent_node_id.as_deref(),
             Some("node-desktop-remote")
+        );
+    }
+
+    #[test]
+    fn resolve_turn_parent_target_suppresses_wakeup_for_non_delegated_turns() {
+        let mut sess = make_session_with_entries(Some("parent-1"), Vec::new());
+        sess.parent_node_id = Some("node-desktop-1".to_string());
+        sess.notify_parent_on_complete = true;
+
+        // 1. Non-delegated human turn (`source_session_id: None`, `notify: None`) still routes
+        //    `orchestration.child_completed` to parent for UI updates, but forces wakeup `false`.
+        let human_turn = resolve_turn_parent_target(&sess, &make_prompt(None, None, None, false))
+            .expect("human turn still emits child_completed");
+        assert_eq!(human_turn.parent_session_id, "parent-1");
+        assert_eq!(human_turn.parent_node_id.as_deref(), Some("node-desktop-1"));
+        assert!(
+            !human_turn.notify_parent_on_complete,
+            "non-delegated turn must not inherit sticky session notify_parent_on_complete"
+        );
+
+        // 2. Whitespace-only `source_session_id` without delegation metadata also forces wakeup `false`.
+        let blank_src =
+            resolve_turn_parent_target(&sess, &make_prompt(Some("   "), None, Some(true), false))
+                .expect("blank source still emits child_completed");
+        assert_eq!(blank_src.parent_session_id, "parent-1");
+        assert!(
+            !blank_src.notify_parent_on_complete,
+            "non-delegated turn without source_session_id must never wake parent"
+        );
+
+        // 3. Delegated turn with `source_session_id` and `notify: None` inherits session default `true`.
+        let delegated_default =
+            resolve_turn_parent_target(&sess, &make_prompt(Some("parent-1"), None, None, false))
+                .expect("delegated default target");
+        assert_eq!(delegated_default.parent_session_id, "parent-1");
+        assert!(delegated_default.notify_parent_on_complete);
+
+        // 4. Delegated turn with explicit `notify: Some(false)` overrides session default `true`.
+        let delegated_opt_out = resolve_turn_parent_target(
+            &sess,
+            &make_prompt(Some("parent-1"), None, Some(false), false),
+        )
+        .expect("delegated opt-out target");
+        assert!(!delegated_opt_out.notify_parent_on_complete);
+
+        // 5. Non-delegated human turn following a soft-yielded delegated turn supersedes the prior
+        //    delegated turn cleanly instead of inheriting `prev.notify_parent_on_complete == true`.
+        let now = "2027-01-01T00:00:00Z";
+        sess.active_turn_parent_target = Some(ActiveChildParentTarget {
+            parent_node_id: Some("node-desktop-1".to_string()),
+            parent_session_id: "parent-1".to_string(),
+            notify_parent_on_complete: true,
+            dispatch_id: Some("disp-soft".to_string()),
+            base_turn_count: 0,
+        });
+        let (effective, superseded) = install_turn_parent_target_with_limits(
+            &mut sess,
+            &make_prompt(None, None, None, false),
+            now,
+            500,
+            "node-desktop-1",
+        );
+        let superseded = superseded.expect("soft-yielded delegated turn should settle first");
+        assert_eq!(superseded.parent_session_id, "parent-1");
+        assert!(superseded.notify_parent_on_complete);
+        let effective = effective.expect("human turn still tracks parent for UI event");
+        assert_eq!(effective.parent_session_id, "parent-1");
+        assert!(
+            !effective.notify_parent_on_complete,
+            "human turn must not inherit wakeup from superseded soft-yielded delegated turn"
         );
     }
 
