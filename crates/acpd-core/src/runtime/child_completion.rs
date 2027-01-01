@@ -933,11 +933,10 @@ fn install_turn_parent_target_with_limits(
             Some(prev)
         }
         (Some(prev), Some(next))
-            if is_delegated_prompt(item)
-                && prev.parent_session_id == next.parent_session_id
+            if prev.parent_session_id == next.parent_session_id
                 && prev.parent_node_id == next.parent_node_id =>
         {
-            // Same parent sent a delegated follow-up turn while the prior turn was soft-yielded:
+            // Same parent sent a follow-up turn while the prior turn was soft-yielded:
             // merge opt-in flag and settle once when the follow-up finishes.
             Some(ActiveChildParentTarget {
                 parent_session_id: next.parent_session_id,
@@ -1312,8 +1311,10 @@ mod tests {
         .expect("delegated opt-out target");
         assert!(!delegated_opt_out.notify_parent_on_complete);
 
-        // 5. Non-delegated human turn following a soft-yielded delegated turn supersedes the prior
-        //    delegated turn cleanly instead of inheriting `prev.notify_parent_on_complete == true`.
+        // 5. Non-delegated human turn following a soft-yielded delegated turn merges onto the
+        //    same unsettled parent target without prematurely emitting a superseded event,
+        //    preserving the original delegated turn's `notify_parent_on_complete == true` and
+        //    `dispatch_id` so the parent receives the final settled result once.
         let now = "2027-01-01T00:00:00Z";
         sess.active_turn_parent_target = Some(ActiveChildParentTarget {
             parent_node_id: Some("node-desktop-1".to_string()),
@@ -1329,14 +1330,20 @@ mod tests {
             500,
             "node-desktop-1",
         );
-        let superseded = superseded.expect("soft-yielded delegated turn should settle first");
-        assert_eq!(superseded.parent_session_id, "parent-1");
-        assert!(superseded.notify_parent_on_complete);
-        let effective = effective.expect("human turn still tracks parent for UI event");
+        assert!(
+            superseded.is_none(),
+            "human interjection during soft-yield must merge without premature superseded settlement"
+        );
+        let effective = effective.expect("merged parent target");
         assert_eq!(effective.parent_session_id, "parent-1");
         assert!(
-            !effective.notify_parent_on_complete,
-            "human turn must not inherit wakeup from superseded soft-yielded delegated turn"
+            effective.notify_parent_on_complete,
+            "merged target must retain unsettled delegated turn's wakeup opt-in"
+        );
+        assert_eq!(
+            effective.dispatch_id.as_deref(),
+            Some("disp-soft"),
+            "merged target must preserve original delegated turn's dispatch_id"
         );
     }
 
