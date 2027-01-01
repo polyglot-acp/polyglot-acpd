@@ -1279,9 +1279,18 @@ impl Drop for MockUdsServerGuard {
     }
 }
 
+fn short_test_uds_path(tag: &str) -> PathBuf {
+    let hex = Uuid::new_v4().simple().to_string();
+    let short_id = &hex[..12];
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    base.join(format!("kr-{tag}-{short_id}.sock"))
+}
+
 async fn spawn_mock_uds_keyring_server(expected_requests: usize) -> (PathBuf, MockUdsServerGuard) {
-    let sock_path =
-        std::env::temp_dir().join(format!("plg8-keyring-{}.sock", Uuid::new_v4().simple()));
+    let sock_path = short_test_uds_path("e2e");
     let _ = std::fs::remove_file(&sock_path);
 
     #[cfg(unix)]
@@ -1536,10 +1545,7 @@ async fn real_af_unix_uds_end_to_end_search_call_errors_frame_cap_and_unreachabl
 
 #[tokio::test]
 async fn real_af_unix_uds_timeout_returns_504_upstream_timeout_without_hanging() {
-    let sock_path = std::env::temp_dir().join(format!(
-        "plg8-timeout-keyring-{}.sock",
-        Uuid::new_v4().simple()
-    ));
+    let sock_path = short_test_uds_path("to");
     let _ = std::fs::remove_file(&sock_path);
 
     #[cfg(unix)]
