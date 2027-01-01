@@ -1,11 +1,13 @@
-//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`).
+//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`, `PLG-8`).
 //!
 //! These tools cover host-local UI presentation (`polyglot_set_cot_visibility`,
 //! `polyglot_set_ui_mode`), Primary Knowledge Authority Stage 1 taxonomy curation
-//! (`polyglot_taxonomy_*`), and Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation
-//! (`polyglot_kb_*`) rather than headless session orchestration, so they are intentionally
-//! excluded from the core `polyglot_app` toolset and mounted explicitly by hosts (Desktop, Mobile
-//! PDA, Web) through [`crate::mcp::HostExtensionBridge`].
+//! (`polyglot_taxonomy_*`), Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation
+//! (`polyglot_kb_*`), and `PLG-8` external MCP gateway discovery/invocation
+//! (`polyglot_external_mcp_search`, `polyglot_external_mcp_call`) rather than headless session
+//! orchestration, so they are intentionally excluded from the core `polyglot_app` toolset and
+//! mounted explicitly by hosts (Desktop, Mobile PDA, Web) through
+//! [`crate::mcp::HostExtensionBridge`].
 //!
 //! - **Upstream callers:** Desktop/Mobile hosts, `acpd-ffi` (`acpd_mcp_protocol_spec_json`), and
 //!   protocol contract tests (`tests/mcp_contract.rs`, `tests/knowledge_contract.rs`).

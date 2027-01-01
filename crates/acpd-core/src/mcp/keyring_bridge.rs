@@ -66,7 +66,7 @@ const UNSCOPED_SEARCH_SESSION_ID: &str = "unscoped";
 /// Origin: `keyring-protocol-v1.schema.json` `$defs/CallerContext`.
 /// Purpose / invariant: Populated solely by trusted host runtime state (`McpCallContext` + host
 /// approval provider) and treated as read-only by `polyglot-keyring`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyringCallerContext {
     /// Originating Polyglot node identifier (`minLength >= 1`).
@@ -84,29 +84,41 @@ pub struct KeyringCallerContext {
     pub approval_token: Option<String>,
 }
 
+impl std::fmt::Debug for KeyringCallerContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringCallerContext")
+            .field("node_id", &self.node_id)
+            .field("session_id", &self.session_id)
+            .field("provider_id", &self.provider_id)
+            .field("bypass_permissions", &self.bypass_permissions)
+            .field(
+                "approval_token",
+                &self.approval_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 /// Structured approval challenge returned by `polyglot-keyring` when a non-read-only external tool
 /// requires interactive user confirmation (`PLG-8`).
 ///
-/// Origin: `keyring-protocol-v1` `CallToolOutcome::ApprovalRequired`.
-/// Purpose / invariant: Carries the deterministic `bindingDigest` and non-secret summary rendered
-/// in host approval UI before the host mints a single-use `approvalToken` over the Control Plane.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Origin: `keyring-protocol-v1` `CallToolOutcome::ApprovalRequired` (`ApprovalChallenge`).
+/// Purpose / invariant: Matches the exact 5-field first-party contract (`connectorId`, `toolName`,
+/// `destructive`, `summary`, `bindingDigest`) with fail-closed deserialization so the host UI
+/// renders authoritative challenge details before minting a single-use `approvalToken`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyringApprovalChallenge {
     /// Target external connector identifier.
     pub connector_id: String,
     /// Target upstream MCP tool name.
     pub tool_name: String,
-    /// Deterministic binding digest tying approval to `(sessionId, connectorId, toolName, arguments)`.
-    pub binding_digest: String,
+    /// Whether the upstream tool explicitly advertised `destructiveHint == true`.
+    pub destructive: bool,
     /// Human-readable, secret-free summary shown in the host approval card.
     pub summary: String,
-    /// Whether the upstream tool explicitly advertised `destructiveHint == true`.
-    #[serde(default, alias = "destructiveHint")]
-    pub destructive: bool,
-    /// Optional sanitized argument preview supplied by a gateway or host adapter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arguments_preview: Option<Value>,
+    /// Deterministic binding digest tying approval to `(sessionId, connectorId, toolName, arguments)`.
+    pub binding_digest: String,
 }
 
 /// Host UI decision returned by [`ExternalMcpApprovalProvider::request_approval`] (`PLG-8`).
@@ -194,10 +206,13 @@ pub struct UdsKeyringDataTransport {
 
 impl UdsKeyringDataTransport {
     /// Constructs a UDS transport using timeout and frame bounds from [`ExternalMcpBridgeConfig`].
+    ///
+    /// Clamps `request_timeout` to at least 1 ms so Winsock `SO_RCVTIMEO` / `SO_SNDTIMEO` never
+    /// receives a zero-millisecond duration (which Winsock treats as infinite wait or invalid).
     pub fn new(socket_path: impl Into<PathBuf>, config: &ExternalMcpBridgeConfig) -> Self {
         Self {
             socket_path: socket_path.into(),
-            request_timeout: config.request_timeout,
+            request_timeout: config.request_timeout.max(Duration::from_millis(1)),
             max_response_frame_bytes: config.max_response_frame_bytes.max(1),
         }
     }
@@ -245,7 +260,7 @@ impl SyncCallbackKeyringDataTransport {
     {
         Self {
             callback: Arc::new(callback),
-            request_timeout: config.request_timeout,
+            request_timeout: config.request_timeout.max(Duration::from_millis(1)),
             max_response_frame_bytes: config.max_response_frame_bytes.max(1),
         }
     }
@@ -492,8 +507,7 @@ impl KeyringExternalMcpBridge {
         let default_limit = self.config.default_search_limit.clamp(1, max_limit);
         let requested_limit = arguments
             .get("limit")
-            .and_then(Value::as_u64)
-            .map(|v| usize::try_from(v).unwrap_or(max_limit))
+            .and_then(parse_positive_integer_arg)
             .unwrap_or(default_limit);
         let limit = requested_limit.clamp(1, max_limit);
 
@@ -788,7 +802,6 @@ struct CallToolWirePayload {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum KeyringCallToolOutcome {
-    #[serde(rename_all = "camelCase")]
     Completed {
         #[serde(default)]
         content: Vec<Value>,
@@ -797,8 +810,24 @@ enum KeyringCallToolOutcome {
         #[serde(default)]
         is_error: bool,
     },
-    #[serde(rename_all = "camelCase")]
-    ApprovalRequired { challenge: KeyringApprovalChallenge },
+    ApprovalRequired {
+        challenge: KeyringApprovalChallenge,
+    },
+}
+
+fn parse_positive_integer_arg(value: &Value) -> Option<usize> {
+    if let Some(u) = value.as_u64() {
+        return Some(usize::try_from(u).unwrap_or(usize::MAX));
+    }
+    if let Some(f) = value.as_f64() {
+        if f.is_finite() && f >= 1.0 && f.fract() == 0.0 {
+            if f >= usize::MAX as f64 {
+                return Some(usize::MAX);
+            }
+            return Some(f as usize);
+        }
+    }
+    None
 }
 
 fn build_completed_tool_result(
@@ -806,17 +835,25 @@ fn build_completed_tool_result(
     structured_content: Option<Value>,
     is_error: bool,
 ) -> McpToolResult {
-    let mut blocks = Vec::with_capacity(raw_content.len());
+    let mut blocks =
+        Vec::with_capacity(raw_content.len() + usize::from(structured_content.is_some()));
     for item in raw_content {
         blocks.push(convert_wire_content_block(item));
     }
 
+    if let Some(structured) = structured_content {
+        let encoded = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_string());
+        let already_present = blocks
+            .iter()
+            .any(|b| matches!(b, McpContentBlock::Text { text } if text == &encoded));
+        if !already_present {
+            blocks.push(McpContentBlock::Text { text: encoded });
+        }
+    }
+
     if blocks.is_empty() {
-        let fallback_text = structured_content
-            .and_then(|v| serde_json::to_string(&v).ok())
-            .unwrap_or_else(|| "{}".to_string());
         blocks.push(McpContentBlock::Text {
-            text: fallback_text,
+            text: "{}".to_string(),
         });
     }
 
@@ -839,10 +876,7 @@ fn convert_wire_content_block(item: Value) -> McpContentBlock {
             }
             Some("image") => {
                 let data = obj.get("data").and_then(Value::as_str);
-                let mime_type = obj
-                    .get("mimeType")
-                    .or_else(|| obj.get("mime_type"))
-                    .and_then(Value::as_str);
+                let mime_type = obj.get("mimeType").and_then(Value::as_str);
                 if let (Some(data), Some(mime_type)) = (data, mime_type) {
                     return McpContentBlock::Image {
                         data: data.to_string(),
@@ -872,18 +906,13 @@ fn build_approval_required_result(
             challenge.connector_id, challenge.tool_name, challenge.summary
         ),
     };
-    let mut challenge_summary = json!({
+    let challenge_summary = json!({
         "connectorId": challenge.connector_id,
         "toolName": challenge.tool_name,
         "bindingDigest": challenge.binding_digest,
         "summary": challenge.summary,
         "destructive": challenge.destructive,
     });
-    if let Some(preview) = &challenge.arguments_preview {
-        if let Some(obj) = challenge_summary.as_object_mut() {
-            obj.insert("argumentsPreview".to_string(), preview.clone());
-        }
-    }
     let body = json!({
         "ok": false,
         "code": "approval_required",
@@ -1029,6 +1058,7 @@ async fn uds_roundtrip(
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
+    let effective_timeout = timeout.max(Duration::from_millis(1));
     let io_future = async move {
         let mut stream = UnixStream::connect(&socket_path).await.map_err(|err| {
             format!(
@@ -1065,12 +1095,12 @@ async fn uds_roundtrip(
         finalize_bounded_ndjson_line(buf, max_bytes)
     };
 
-    tokio::time::timeout(timeout, io_future)
+    tokio::time::timeout(effective_timeout, io_future)
         .await
         .map_err(|_| {
             format!(
                 "transport_timeout: keyring data socket request timed out after {}ms",
-                timeout.as_millis()
+                effective_timeout.as_millis()
             )
         })?
 }
@@ -1082,28 +1112,45 @@ async fn uds_roundtrip(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<String, String> {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::Instant;
 
+    let effective_timeout = timeout.max(Duration::from_millis(1));
     let blocking = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let deadline = Instant::now() + effective_timeout;
+
+        // Note: `uds_windows` 1.1 exposes only a blocking `UnixStream::connect` with no OS-level
+        // connect timeout parameter; outer `tokio::time::timeout` bounds caller wait if connect stalls.
         let mut stream = uds_windows::UnixStream::connect(&socket_path).map_err(|err| {
             format!(
                 "transport_unavailable: failed to connect to keyring data socket ({})",
                 err.kind()
             )
         })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+
+        let remaining_write = deadline.saturating_duration_since(Instant::now());
+        if remaining_write.is_zero() {
+            return Err(format!(
+                "transport_timeout: keyring data socket request timed out after {}ms",
+                effective_timeout.as_millis()
+            ));
+        }
+        stream
+            .set_write_timeout(Some(remaining_write.max(Duration::from_millis(1))))
+            .map_err(|err| {
+                format!(
+                    "transport_unavailable: failed to configure keyring data socket write timeout ({})",
+                    err.kind()
+                )
+            })?;
 
         let mut wire_bytes = line.into_bytes();
         wire_bytes.push(b'\n');
         stream.write_all(&wire_bytes).map_err(|err| {
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) {
+            if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
                 format!(
                     "transport_timeout: keyring data socket write timed out after {}ms",
-                    timeout.as_millis()
+                    effective_timeout.as_millis()
                 )
             } else {
                 format!(
@@ -1113,40 +1160,76 @@ async fn uds_roundtrip(
             }
         })?;
         stream.flush().map_err(|err| {
-            format!(
-                "transport_unavailable: failed flushing keyring data socket ({})",
-                err.kind()
-            )
-        })?;
-
-        let read_cap = (max_bytes as u64).saturating_add(2);
-        let mut limited = BufReader::new(stream.take(read_cap));
-        let mut buf = Vec::new();
-        limited.read_until(b'\n', &mut buf).map_err(|err| {
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) {
+            if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
                 format!(
-                    "transport_timeout: keyring data socket read timed out after {}ms",
-                    timeout.as_millis()
+                    "transport_timeout: keyring data socket flush timed out after {}ms",
+                    effective_timeout.as_millis()
                 )
             } else {
                 format!(
-                    "transport_unavailable: failed reading from keyring data socket ({})",
+                    "transport_unavailable: failed flushing keyring data socket ({})",
                     err.kind()
                 )
             }
         })?;
+
+        // Enforce a cumulative wall-clock deadline and strict byte ceiling (`max_bytes + 2`)
+        // across every socket read chunk so neither slow-drip peers nor oversized lines can bypass
+        // timeout or exhaust memory.
+        let read_cap = max_bytes.saturating_add(2);
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while buf.len() < read_cap {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "transport_timeout: keyring data socket read timed out after {}ms",
+                    effective_timeout.as_millis()
+                ));
+            }
+            stream
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+                .map_err(|err| {
+                    format!(
+                        "transport_unavailable: failed to configure keyring data socket read timeout ({})",
+                        err.kind()
+                    )
+                })?;
+
+            let to_read = (read_cap - buf.len()).min(chunk.len());
+            match stream.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(newline_pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                        buf.extend_from_slice(&chunk[..=newline_pos]);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    return Err(format!(
+                        "transport_timeout: keyring data socket read timed out after {}ms",
+                        effective_timeout.as_millis()
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "transport_unavailable: failed reading from keyring data socket ({})",
+                        err.kind()
+                    ));
+                }
+            }
+        }
         finalize_bounded_ndjson_line(buf, max_bytes)
     });
 
-    tokio::time::timeout(timeout, blocking)
+    tokio::time::timeout(effective_timeout, blocking)
         .await
         .map_err(|_| {
             format!(
                 "transport_timeout: keyring data socket request timed out after {}ms",
-                timeout.as_millis()
+                effective_timeout.as_millis()
             )
         })?
         .map_err(|err| format!("transport_unavailable: keyring UDS worker panicked ({err})"))?

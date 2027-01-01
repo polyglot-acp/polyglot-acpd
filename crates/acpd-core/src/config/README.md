@@ -19,7 +19,7 @@ This top-level domain is the **sole authorized home** for runtime operational kn
 
 ## Submodules
 
-- `runtime.rs` — `RuntimeConfig`, `TimeoutBudget`, `BranchLimits`, `RuntimeLimits`, `TelemetryConfig`, `McpProtocolConfig`, and `IdleReaperConfig` (all operational limits, timeout budgets, backstop reaper defaults, and MCP protocol bounds).
+- `runtime.rs` — `RuntimeConfig`, `TimeoutBudget`, `BranchLimits`, `RuntimeLimits`, `TelemetryConfig`, `McpProtocolConfig`, `ExternalMcpBridgeConfig`, and `IdleReaperConfig` (all operational limits, timeout budgets, backstop reaper defaults, external MCP keyring Data Plane bounds, and MCP protocol bounds).
 - `host_policy.rs` — `HostPolicy` (Polyglot-specific vs. minimal SDK policy presets, MCP sanitization/scoping rules, permission allowlists, and branch prompt directives).
 
 ## Upstream / Downstream Map

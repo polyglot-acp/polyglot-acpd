@@ -12,12 +12,12 @@ use acpd_core::mcp::{
     build_protocol_spec, cot_visibility_extension_tool, external_mcp_extension_tools,
     standard_extension_tool_catalog, BoxMcpFuture, CompositeHostExtensionBridge,
     ExternalMcpApprovalDecision, ExternalMcpApprovalProvider, ExternalMcpDataTransport,
-    HostExtensionBridge, KeyringApprovalChallenge, KeyringExternalMcpBridge, McpCallContext,
-    McpCoreDelegate, McpCoreInvocation, McpDispatchOutcome, McpToolDefinition, McpToolResult,
-    PolyglotMcpServer, SyncCallbackKeyringDataTransport, UdsKeyringDataTransport,
-    JSONRPC_INVALID_PARAMS, KEYRING_DATA_PLANE, KEYRING_OP_EXTERNAL_MCP_CALL,
-    KEYRING_OP_EXTERNAL_MCP_SEARCH, KEYRING_PROTOCOL_VERSION, TOOL_EXTERNAL_MCP_CALL,
-    TOOL_EXTERNAL_MCP_SEARCH, TOOL_SET_COT_VISIBILITY,
+    HostExtensionBridge, KeyringApprovalChallenge, KeyringCallerContext, KeyringExternalMcpBridge,
+    McpCallContext, McpContentBlock, McpCoreDelegate, McpCoreInvocation, McpDispatchOutcome,
+    McpToolDefinition, McpToolResult, PolyglotMcpServer, SyncCallbackKeyringDataTransport,
+    UdsKeyringDataTransport, JSONRPC_INVALID_PARAMS, KEYRING_DATA_PLANE,
+    KEYRING_OP_EXTERNAL_MCP_CALL, KEYRING_OP_EXTERNAL_MCP_SEARCH, KEYRING_PROTOCOL_VERSION,
+    TOOL_EXTERNAL_MCP_CALL, TOOL_EXTERNAL_MCP_SEARCH, TOOL_SET_COT_VISIBILITY,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -625,7 +625,7 @@ async fn approval_required_replays_once_on_host_approval_and_maps_multimodal_res
                 "ok": true,
                 "result": {
                     "status": "completed",
-                    "isError": false,
+                    "is_error": false,
                     "content": [
                         { "type": "text", "text": "{\"ticketId\":\"ACME-42\"}" },
                         { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }
@@ -695,7 +695,8 @@ async fn approval_required_replays_once_on_host_approval_and_maps_multimodal_res
 
 #[tokio::test]
 async fn approval_denial_and_rejected_replay_return_structured_error_without_looping() {
-    // Part A: Denied by default DenyAllApprovalProvider (no replay).
+    // Part A: Denied by default DenyAllApprovalProvider (no replay), matching the exact 5-field
+    // first-party ApprovalChallenge wire contract.
     let deny_transport = Arc::new(ScriptedTransport::new(vec![Box::new(|req| {
         let id = req["id"].as_str().unwrap().to_string();
         Ok(json!({
@@ -709,8 +710,7 @@ async fn approval_denial_and_rejected_replay_return_structured_error_without_loo
                     "toolName": "delete_ticket",
                     "bindingDigest": "sha256:deny-digest",
                     "summary": "Delete ticket ACME-99",
-                    "destructiveHint": true,
-                    "argumentsPreview": { "id": "ACME-99" }
+                    "destructive": true
                 }
             }
         })
@@ -752,8 +752,11 @@ async fn approval_denial_and_rejected_replay_return_structured_error_without_loo
     assert!(is_err);
     assert_eq!(body["code"], "approval_required");
     assert_eq!(body["challenge"]["connectorId"], "acme_tracker");
+    assert_eq!(body["challenge"]["toolName"], "delete_ticket");
     assert_eq!(body["challenge"]["destructive"], true);
+    assert_eq!(body["challenge"]["summary"], "Delete ticket ACME-99");
     assert_eq!(body["challenge"]["bindingDigest"], "sha256:deny-digest");
+    assert!(body["challenge"].get("argumentsPreview").is_none());
     assert_eq!(deny_transport.recorded_requests().len(), 1);
 
     // Part B: Even if gateway returns approval_required a second time after replay, bridge stops
@@ -844,6 +847,220 @@ async fn approval_denial_and_rejected_replay_return_structured_error_without_loo
     assert!(!body.to_string().contains(secret_token));
     assert_eq!(approver.call_count(), 1);
     assert_eq!(loop_guard_transport.recorded_requests().len(), 2);
+
+    // Part C: Malformed ApprovalChallenge missing required `destructive` field MUST fail closed
+    // (no speculative alias/default fallback) and never invoke the host approval provider.
+    let malformed_transport = Arc::new(ScriptedTransport::new(vec![Box::new(|req| {
+        let id = req["id"].as_str().unwrap().to_string();
+        Ok(json!({
+            "version": 1,
+            "id": id,
+            "ok": true,
+            "result": {
+                "status": "approval_required",
+                "challenge": {
+                    "connectorId": "acme_tracker",
+                    "toolName": "delete_ticket",
+                    "bindingDigest": "sha256:missing-destructive",
+                    "summary": "Delete ticket",
+                    "destructiveHint": true
+                }
+            }
+        })
+        .to_string())
+    })]));
+    let never_approver = Arc::new(RecordingApprovalProvider::new(
+        ExternalMcpApprovalDecision::Approved {
+            approval_token: "should-never-be-requested".to_string(),
+        },
+    ));
+    let malformed_bridge = KeyringExternalMcpBridge::new(
+        Arc::clone(&malformed_transport) as Arc<dyn ExternalMcpDataTransport>,
+        ExternalMcpBridgeConfig::default(),
+    )
+    .with_approval_provider(Arc::clone(&never_approver) as Arc<dyn ExternalMcpApprovalProvider>);
+
+    let malformed_res = malformed_bridge
+        .invoke_extension_tool(
+            &scoped_ctx(false, false),
+            TOOL_EXTERNAL_MCP_CALL,
+            serde_json::from_value(json!({
+                "connectorId": "acme_tracker",
+                "toolName": "delete_ticket"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("handled");
+    assert!(malformed_res.is_error);
+    assert_eq!(malformed_res.status_code, Some(502));
+    let McpContentBlock::Text { text } = &malformed_res.content[0] else {
+        panic!("expected text error block");
+    };
+    let malformed_body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(malformed_body["code"], "invalid_gateway_response");
+    assert_eq!(never_approver.call_count(), 0);
+}
+
+#[tokio::test]
+async fn completed_outcome_preserves_snake_case_is_error_structured_content_debug_redaction_and_float_limit(
+) {
+    // Verify KeyringCallerContext redacts approval_token in Debug output.
+    let caller = KeyringCallerContext {
+        node_id: "node-example0001".to_string(),
+        session_id: "sess-example0001".to_string(),
+        provider_id: Some("agy".to_string()),
+        bypass_permissions: false,
+        approval_token: Some("tok-debug-secret-0001".to_string()),
+    };
+    let debug_str = format!("{caller:?}");
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("tok-debug-secret-0001"));
+
+    let transport = Arc::new(ScriptedTransport::new(vec![
+        // 1. Upstream `is_error: true` + both `content` and `structured_content` (real snake_case wire).
+        Box::new(|req| {
+            let id = req["id"].as_str().unwrap().to_string();
+            Ok(json!({
+                "version": 1,
+                "id": id,
+                "ok": true,
+                "result": {
+                    "status": "completed",
+                    "is_error": true,
+                    "content": [
+                        { "type": "text", "text": "Upstream rate limit exceeded" },
+                        { "type": "image", "data": "AAAA", "mime_type": "image/png" }
+                    ],
+                    "structured_content": {
+                        "reason": "rate_limited",
+                        "retryAfterSec": 42
+                    }
+                }
+            })
+            .to_string())
+        }),
+        // 2. Upstream `is_error: true` + empty `content` + non-empty `structured_content`.
+        Box::new(|req| {
+            let id = req["id"].as_str().unwrap().to_string();
+            Ok(json!({
+                "version": 1,
+                "id": id,
+                "ok": true,
+                "result": {
+                    "status": "completed",
+                    "is_error": true,
+                    "content": [],
+                    "structured_content": { "errorDetail": "invalid filter" }
+                }
+            })
+            .to_string())
+        }),
+        // 3. Search with integral floating-point JSON `limit: 5.0` (permitted by schema validator).
+        Box::new(|req| {
+            let id = req["id"].as_str().unwrap().to_string();
+            assert_eq!(req["payload"]["limit"], 5);
+            Ok(json!({
+                "version": 1,
+                "id": id,
+                "ok": true,
+                "result": { "tools": [], "totalMatched": 0 }
+            })
+            .to_string())
+        }),
+    ]));
+
+    let bridge = Arc::new(KeyringExternalMcpBridge::new(
+        Arc::clone(&transport) as Arc<dyn ExternalMcpDataTransport>,
+        ExternalMcpBridgeConfig::default(),
+    ));
+    let server = PolyglotMcpServer::with_extensions(
+        McpProtocolConfig::default(),
+        Arc::new(StubCoreDelegate),
+        Arc::clone(&bridge) as Arc<dyn HostExtensionBridge>,
+    )
+    .expect("construct server");
+
+    // Case 1: `is_error: true` and `structured_content` are both preserved; non-standard
+    // `mime_type` image field is NOT guessed as McpContentBlock::Image.
+    let res1 = bridge
+        .invoke_extension_tool(
+            &scoped_ctx(false, false),
+            TOOL_EXTERNAL_MCP_CALL,
+            serde_json::from_value(json!({
+                "connectorId": "acme_tracker",
+                "toolName": "list_issues"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("handled");
+    assert!(res1.is_error, "upstream is_error=true must be preserved");
+    assert_eq!(res1.status_code, Some(502));
+    assert_eq!(res1.content.len(), 3);
+    assert_eq!(
+        res1.content[0],
+        McpContentBlock::Text {
+            text: "Upstream rate limit exceeded".to_string()
+        }
+    );
+    assert!(
+        matches!(&res1.content[1], McpContentBlock::Text { text } if text.contains("mime_type")),
+        "non-standard mime_type must not be parsed as Image block"
+    );
+    let McpContentBlock::Text {
+        text: structured_text,
+    } = &res1.content[2]
+    else {
+        panic!("expected structured_content text block");
+    };
+    let parsed_structured: Value = serde_json::from_str(structured_text).unwrap();
+    assert_eq!(parsed_structured["reason"], "rate_limited");
+    assert_eq!(parsed_structured["retryAfterSec"], 42);
+
+    // Case 2: empty `content` + `structured_content` preserves `is_error: true` and JSON payload.
+    let res2 = bridge
+        .invoke_extension_tool(
+            &scoped_ctx(false, false),
+            TOOL_EXTERNAL_MCP_CALL,
+            serde_json::from_value(json!({
+                "connectorId": "acme_tracker",
+                "toolName": "list_issues"
+            }))
+            .unwrap(),
+        )
+        .await
+        .expect("handled");
+    assert!(res2.is_error);
+    assert_eq!(res2.status_code, Some(502));
+    assert_eq!(res2.content.len(), 1);
+    let McpContentBlock::Text { text: t2 } = &res2.content[0] else {
+        panic!("expected text block");
+    };
+    let parsed_t2: Value = serde_json::from_str(t2).unwrap();
+    assert_eq!(parsed_t2["errorDetail"], "invalid filter");
+
+    // Case 3: integral float `limit: 5.0` passes schema validation and forwards `limit: 5`.
+    let float_limit_resp = unwrap_response(
+        server
+            .handle_json_str(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {
+                        "name": TOOL_EXTERNAL_MCP_SEARCH,
+                        "arguments": { "query": "tickets", "limit": 5.0 }
+                    }
+                })
+                .to_string(),
+                &scoped_ctx(false, false),
+            )
+            .await,
+    );
+    let (is_err, _) = parse_tool_text_json(&float_limit_resp);
+    assert!(!is_err);
+    assert_eq!(transport.recorded_requests()[2]["payload"]["limit"], 5);
 }
 
 // -----------------------------------------------------------------------------
@@ -985,7 +1202,7 @@ fn mock_keyring_data_handler(req: &Value) -> Value {
                     "ok": true,
                     "result": {
                         "status": "completed",
-                        "isError": false,
+                        "is_error": false,
                         "content": [{
                             "type": "text",
                             "text": "{\"hits\":[\"https://example.com/docs/intro\"]}"
@@ -1315,4 +1532,88 @@ async fn real_af_unix_uds_end_to_end_search_call_errors_frame_cap_and_unreachabl
     let (is_err, unreach_body) = parse_tool_text_json(&unreach_resp);
     assert!(is_err);
     assert_eq!(unreach_body["code"], "vault_unavailable");
+}
+
+#[tokio::test]
+async fn real_af_unix_uds_timeout_returns_504_upstream_timeout_without_hanging() {
+    let sock_path = std::env::temp_dir().join(format!(
+        "plg8-timeout-keyring-{}.sock",
+        Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+
+    #[cfg(unix)]
+    let (release_tx, server_handle) = {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let listener = UnixListener::bind(&sock_path).expect("bind unix timeout socket");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let (reader, _writer) = stream.split();
+                let mut line = String::new();
+                let _ = BufReader::new(reader).read_line(&mut line).await;
+                // Hold the connection open silently until test releases it.
+                let _ = rx.await;
+            }
+        });
+        (tx, handle)
+    };
+
+    #[cfg(windows)]
+    let (release_tx, server_thread) = {
+        use std::io::{BufRead, BufReader};
+
+        let listener =
+            uds_windows::UnixListener::bind(&sock_path).expect("bind windows timeout socket");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("plg8-mock-keyring-timeout-uds".to_string())
+            .spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let reader_stream = stream.try_clone().expect("clone stream");
+                    let mut line = String::new();
+                    let _ = BufReader::new(reader_stream).read_line(&mut line);
+                    // Hold the connection open silently until test releases it.
+                    let _ = rx.recv();
+                }
+            })
+            .expect("spawn timeout mock uds thread");
+        (tx, thread)
+    };
+
+    let timeout_cfg = ExternalMcpBridgeConfig {
+        request_timeout: Duration::from_millis(100),
+        ..ExternalMcpBridgeConfig::default()
+    };
+    let bridge = KeyringExternalMcpBridge::new(
+        Arc::new(UdsKeyringDataTransport::new(&sock_path, &timeout_cfg)),
+        timeout_cfg,
+    );
+
+    let res = bridge
+        .invoke_extension_tool(
+            &scoped_ctx(false, false),
+            TOOL_EXTERNAL_MCP_SEARCH,
+            serde_json::from_value(json!({ "query": "stalled" })).unwrap(),
+        )
+        .await
+        .expect("handled by bridge");
+
+    // Release mock peer immediately so its thread/task terminates cleanly.
+    let _ = release_tx.send(());
+    #[cfg(unix)]
+    let _ = server_handle.await;
+    #[cfg(windows)]
+    let _ = server_thread.join();
+    let _ = std::fs::remove_file(&sock_path);
+
+    assert!(res.is_error);
+    assert_eq!(res.status_code, Some(504));
+    let McpContentBlock::Text { text } = &res.content[0] else {
+        panic!("expected text error block");
+    };
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["code"], "upstream_timeout");
 }
