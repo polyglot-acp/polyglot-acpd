@@ -134,7 +134,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      # Post-merge release build: omitted on pull_request and kept on push to main / manual dispatch.
       - name: Build release acpd-ffi and acpd-daemon
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         run: cargo build --release -p acpd-ffi -p acpd-daemon
 
   dispatch-integration:

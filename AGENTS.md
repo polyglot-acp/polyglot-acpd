@@ -47,4 +47,4 @@ Every top-level domain directory and every secondary subdirectory inside `crates
 - Treat this repository as a self-contained workspace (sibling `polyglot-*` repos may only be referenced during explicit cross-repo protocol sync).
 - Use only standards-reserved synthetic placeholders in tests, fixtures, docs, and commits (`example.com`, RFC 5737 IPs, `acme/demo-app`, `example0001`). Never commit real hostnames, tokens, credentials, or local filesystem user paths.
 - Respect all configured Git hooks (`pre-commit`, `pre-push`, secret scanners). **Never use `--no-verify` or `-n`.**
-- Before committing Rust changes, keep `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --workspace` green.
+- Before committing Rust changes, keep `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` green, and locally run only the tests for the code being edited; CI runs the full suite.
