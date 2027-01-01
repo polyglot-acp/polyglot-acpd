@@ -37,16 +37,20 @@ pub use keyring_bridge::{
     KEYRING_OP_EXTERNAL_MCP_SEARCH, KEYRING_PROTOCOL_VERSION,
 };
 pub use registry::{
-    build_core_tool_definitions, build_initialize_instructions, build_protocol_spec,
-    resolve_canonical_core_tool_name, resolve_implicit_bypass_permissions,
-    resolve_session_bypass_permissions, BypassPermissionEscalationError, McpRegistryError,
-    McpToolRegistry, CORE_TOOL_NAMES, SHARED_SESSION_CREATION_PARAMS,
+    build_core_tool_definitions, build_initialize_instructions,
+    build_mainline_branch_system_instruction, build_plan_server_spec, build_plan_tool_definition,
+    build_protocol_spec, is_disabling_reasoning_effort, resolve_canonical_core_tool_name,
+    resolve_implicit_bypass_permissions, resolve_session_bypass_permissions,
+    validate_plan_tool_arguments, BypassPermissionEscalationError, McpRegistryError,
+    McpToolRegistry, CORE_TOOL_NAMES, MAINLINE_BRANCH_SYSTEM_INSTRUCTION_TEMPLATE,
+    PLAN_PROTOCOL_INSTRUCTION, SHARED_SESSION_CREATION_PARAMS, TOOL_SET_REASONING_EFFORT,
 };
 pub use router::{normalize_core_arguments, PolyglotMcpServer};
 pub use types::{
     validate_tool_arguments, ArgumentValidationError, JsonRpcErrorObject, JsonRpcResponse,
-    McpCallContext, McpContentBlock, McpCoreInvocation, McpDispatchOutcome, McpProtocolSpec,
-    McpTargetRoute, McpToolAnnotations, McpToolDefinition, McpToolResult, JSONRPC_INTERNAL_ERROR,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    POLYGLOT_APP_MCP_SERVER_NAME,
+    McpCallContext, McpContentBlock, McpCoreInvocation, McpDispatchOutcome, McpPlanServerSpec,
+    McpProtocolSpec, McpTargetRoute, McpToolAnnotations, McpToolDefinition, McpToolResult,
+    JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, POLYGLOT_APP_MCP_SERVER_NAME,
+    POLYGLOT_PLAN_MCP_SERVER_NAME, TOOL_UPDATE_PLAN,
 };

@@ -30,8 +30,9 @@ This duplication produced concrete schema drift and production regressions:
 Introduce a dedicated top-level domain module `crates/acpd-core/src/mcp/` owning the standard Polyglot MCP protocol definition and transport-agnostic JSON-RPC 2.0 router:
 
 - **Canonical Schema Registry (`mcp/registry.rs`):**
-  - Owns all 18 cross-platform core orchestration tools (`polyglot_list_nodes`, `polyglot_list_projects`, `polyglot_add_project`, `polyglot_update_project`, `polyglot_remove_project`, `polyglot_list_worktrees`, `polyglot_create_worktree`, `polyglot_list_sessions`, `polyglot_create_session`, `polyglot_update_session`, `polyglot_delete_session`, `polyglot_read_session`, `polyglot_search_sessions`, `polyglot_read_session_diffs`, `polyglot_send_to_session`, `polyglot_branch_fanout`, `polyglot_branch_return`, `polyglot_branch_peek`).
-  - Automatically injects the canonical `nodeId` routing property onto every core tool except `polyglot_list_nodes`.
+  - Owns all 19 cross-platform core orchestration tools (`polyglot_list_nodes`, `polyglot_list_projects`, `polyglot_add_project`, `polyglot_update_project`, `polyglot_remove_project`, `polyglot_list_worktrees`, `polyglot_create_worktree`, `polyglot_list_sessions`, `polyglot_create_session`, `polyglot_update_session`, `polyglot_delete_session`, `polyglot_read_session`, `polyglot_search_sessions`, `polyglot_read_session_diffs`, `polyglot_send_to_session`, `polyglot_branch_fanout`, `polyglot_branch_return`, `polyglot_branch_peek`, `polyglot_set_reasoning_effort`).
+  - Automatically injects the canonical `nodeId` routing property onto every core tool except `polyglot_list_nodes`, and enforces the safe reasoning-effort lower bound (`is_disabling_reasoning_effort` rejecting `"none"`, `"off"`, `"disabled"`, `"0"`, and zero-token budgets).
+  - Also owns the independent `polyglot_plan` (`update_plan`) MCP server specification (`McpPlanServerSpec`, kept strictly separate from `polyglot_app` so side branches continue stripping `polyglot_plan` cleanly) together with the canonical `PLAN_PROTOCOL_INSTRUCTION` and `MAINLINE_BRANCH_SYSTEM_INSTRUCTION_TEMPLATE` prompt templates.
   - Guarantees every registered tool and every parameter carries a non-empty, semantically clear `description`.
   - Publishes the authoritative `initialize.instructions` guide covering:
     - **Async-First Dispatch Rule:** Long-running tasks (coding, debugging, builds, installs, multi-step workflows) MUST use `waitForTurn: false` and inspect progress non-blockingly via `polyglot_read_session`. `waitForTurn: true` is reserved strictly for short probes expected to finish in `<15s` with a tight `timeoutSec`.
@@ -50,7 +51,7 @@ Introduce a dedicated top-level domain module `crates/acpd-core/src/mcp/` owning
 
 `acpd-core` MUST NEVER hard-couple Desktop/Mobile UI state or platform automation into Rust core orchestration. Instead, `PolyglotMcpServer` separates execution behind two clean async delegate traits:
 
-- **`McpCoreDelegate`:** Executes the 18 standard core orchestration tools after `PolyglotMcpServer` completes JSON-RPC framing, schema validation, alias normalization, side-branch fan-out guardrails, and permission-inheritance resolution (`McpCoreInvocation`).
+- **`McpCoreDelegate`:** Executes the 19 standard core orchestration tools after `PolyglotMcpServer` completes JSON-RPC framing, schema validation, alias normalization, side-branch fan-out guardrails, reasoning-effort lower-bound checks, and permission-inheritance resolution (`McpCoreInvocation`).
 - **`HostExtensionBridge`:** Optional pluggable host capability bridge mounted per platform:
   - Advertises platform-specific extension tool definitions (`extension_tools()`), validated at registry build time so extensions cannot collide with reserved `polyglot_*` core names.
   - Dispatches calls for those extension tools (`invoke_extension_tool()`).
@@ -61,7 +62,7 @@ Introduce a dedicated top-level domain module `crates/acpd-core/src/mcp/` owning
 
 - `PolyglotMcpServer::handle_json_str` / `handle_value` processes MCP JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`, and notifications) purely over typed values without binding to any specific HTTP library, enforcing protocol-level guards (read-only side-branch write denial, side-branch fan-out depth, cross-session delegation depth/cycle/self-dispatch prevention, and no-escalation checks) identically across Desktop loopback HTTP, Mobile loopback HTTP, stdio proxies, and Relay Hub `node.mcp.call` forwarding.
 - `McpProtocolConfig` externalizes all protocol knobs (default/min/max `timeoutSec`, short-probe threshold, fan-out & delegation caps, and pagination min/default/max bounds) in `config/runtime.rs` with zero ungrounded magic constants in business logic (`AGENTS.md §3`).
-- `acpd-ffi` exports `acpd_mcp_protocol_spec_json`, `acpd_mcp_validate_tool_call_json` (core-only, enforcing opt-in extension isolation), and `acpd_mcp_validate_tool_call_with_extensions_json` (explicit host-mounted standard extensions) so Flutter Desktop and Mobile can immediately consume the Rust SoT schemas, `initialize.instructions`, and argument validation incrementally over existing `dart:ffi`.
+- `acpd-ffi` exports `acpd_mcp_protocol_spec_json` (including `coreTools`, `standardExtensionTools`, `instructions`, independent `planServer`, `planProtocolInstruction`, and `mainlineBranchSystemInstruction`), `acpd_mcp_validate_tool_call_json` (core-only, enforcing opt-in extension isolation and reasoning-effort lower-bound validation), and `acpd_mcp_validate_tool_call_with_extensions_json` (explicit host-mounted standard extensions) so Flutter Desktop and Mobile can immediately consume the Rust SoT schemas, `initialize.instructions`, system prompt templates, and argument validation incrementally over existing `dart:ffi`.
 
 ---
 

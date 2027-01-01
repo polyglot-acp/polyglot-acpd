@@ -13,10 +13,15 @@ use crate::config::McpProtocolConfig;
 
 use super::extensions::standard_extension_tool_catalog_with_config;
 use super::types::{
-    McpProtocolSpec, McpToolAnnotations, McpToolDefinition, POLYGLOT_APP_MCP_SERVER_NAME,
+    validate_tool_arguments, ArgumentValidationError, McpPlanServerSpec, McpProtocolSpec,
+    McpToolAnnotations, McpToolDefinition, POLYGLOT_APP_MCP_SERVER_NAME,
+    POLYGLOT_PLAN_MCP_SERVER_NAME, TOOL_UPDATE_PLAN,
 };
 
-/// Canonical names of the 18 cross-platform core orchestration tools (`ADR 0005`).
+/// Canonical core tool name for querying or updating live session reasoning effort (`PLG-77`).
+pub const TOOL_SET_REASONING_EFFORT: &str = "polyglot_set_reasoning_effort";
+
+/// Canonical names of the 19 cross-platform core orchestration tools (`ADR 0005`, `PLG-77`).
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "polyglot_list_nodes",
     "polyglot_list_projects",
@@ -36,7 +41,43 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "polyglot_branch_fanout",
     "polyglot_branch_return",
     "polyglot_branch_peek",
+    TOOL_SET_REASONING_EFFORT,
 ];
+
+/// Canonical system prompt instruction appended when `polyglot_plan` (`update_plan`) is attached
+/// (`ADR 0005`, `PLG-77`).
+///
+/// Origin: Aligned verbatim with Desktop `PolyglotPlanMcpServer.planProtocolInstruction` and
+/// Mobile `PdaMcpServer` plan protocol conventions.
+pub const PLAN_PROTOCOL_INSTRUCTION: &str = "\
+Polyglot Plan Protocol:\n\
+1. For any multi-step task (3+ steps) and whenever you are in Plan mode, \
+call the MCP tool `polyglot_plan:update_plan` with the full ordered `steps` \
+array (`{ \"title\": \"<concise imperative step>\", \"status\": \"pending\" | \
+\"in_progress\" | \"completed\" | \"skipped\" | \"failed\" }`) so the user sees live \
+progress in Polyglot's Plan panel.\n\
+2. Update `polyglot_plan:update_plan` as you move between steps (mark the \
+active step `in_progress` and finished steps `completed`).\n\
+3. When in Plan mode, ALWAYS call `polyglot_plan:update_plan` with all \
+planned steps as `pending` BEFORE presenting your final plan, AND include \
+a `## Steps` section in your proposed plan where each step is a single \
+numbered line (`1. <concise imperative step>`).";
+
+/// Canonical `<polyglot_branch_protocol>` system prompt template appended to mainline prompts
+/// when autonomous side-branch orchestration is enabled (`ADR 0007`, `PLG-77`).
+///
+/// Placeholders:
+/// - `{max_fanout_targets}`: populated from `McpProtocolConfig::branch_max_fanout_targets`.
+/// - `{available_agents}`: populated by the host with active agent profile IDs (preserved as a
+///   placeholder when rendered without host-specific agent IDs).
+/// - `{max_fanout_depth}`: populated from `McpProtocolConfig::branch_max_fanout_depth`.
+pub const MAINLINE_BRANCH_SYSTEM_INSTRUCTION_TEMPLATE: &str = "\
+<polyglot_branch_protocol>\n\
+You can orchestrate isolated side branches on this session using the Polyglot MCP tools:\n\
+- `polyglot_branch_fanout`: spawn 1–{max_fanout_targets} parallel read-only side branches (available agent IDs: {available_agents}). Set `returnPolicy` to `\"direct\"` for single-turn direct return onto `main`, or `\"manual\"` to keep side branches open where users can compare/adopt and branch agents can call `polyglot_branch_return` when ready. Nested fan-out depth is capped at `max_fanout_depth = {max_fanout_depth}`.\n\
+- `polyglot_branch_peek`: inspect mainline updates since fork and sibling branch summary previews without polluting context.\n\
+- `polyglot_branch_return`: land a branch conclusion onto canonical `main` (inside a side branch, `branchId` defaults to your own branch).\n\
+</polyglot_branch_protocol>";
 
 /// Session-creation parameters that MUST remain strictly symmetric between
 /// `polyglot_create_session` and `polyglot_send_to_session` (implicit creation path) (`ADR 0005`).
@@ -152,8 +193,87 @@ pub fn resolve_canonical_core_tool_name(raw_name: &str) -> Option<&'static str> 
         "polyglot_branch_fanout" => Some("polyglot_branch_fanout"),
         "polyglot_branch_return" => Some("polyglot_branch_return"),
         "polyglot_branch_peek" => Some("polyglot_branch_peek"),
+        "polyglot_set_reasoning_effort" => Some(TOOL_SET_REASONING_EFFORT),
         _ => None,
     }
+}
+
+/// Returns `true` when `raw_value` represents a disabling or zero-reasoning effort value rejected
+/// by the `polyglot_set_reasoning_effort` safe lower bound (`PLG-77`).
+///
+/// Origin: Cross-platform safety invariant preventing agents from silently turning off reasoning
+/// via `"none"`, `"off"`, `"disabled"`, `"0"`, `"0k"`, `"0 tokens"`, or `*_off`/`no_think*` tokens.
+pub fn is_disabling_reasoning_effort(raw_value: &str) -> bool {
+    let normalized = normalize_effort_token(raw_value);
+    if normalized.is_empty() {
+        return false;
+    }
+    if is_zero_budget_token(&normalized) {
+        return true;
+    }
+    if matches!(
+        normalized.as_str(),
+        "none"
+            | "off"
+            | "disabled"
+            | "disable"
+            | "zero"
+            | "false"
+            | "no"
+            | "nothink"
+            | "no_think"
+            | "nothinking"
+            | "no_thinking"
+            | "thinking_off"
+            | "reasoning_off"
+    ) {
+        return true;
+    }
+    if normalized.starts_with("no_think")
+        || normalized.starts_with("disable_")
+        || normalized.starts_with("zero_")
+    {
+        return true;
+    }
+    normalized.rsplit('_').next().is_some_and(|suffix| {
+        matches!(suffix, "off" | "none" | "disabled") || is_zero_budget_token(suffix)
+    })
+}
+
+fn normalize_effort_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_was_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() || ch == '-' || ch == '_' {
+            if !out.is_empty() && !last_was_sep {
+                out.push('_');
+                last_was_sep = true;
+            }
+        } else {
+            out.extend(ch.to_lowercase());
+            last_was_sep = false;
+        }
+    }
+    if out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn is_zero_budget_token(normalized: &str) -> bool {
+    let stripped = normalized
+        .strip_suffix("_tokens")
+        .or_else(|| normalized.strip_suffix("_token"))
+        .or_else(|| normalized.strip_suffix("tokens"))
+        .or_else(|| normalized.strip_suffix("token"))
+        .or_else(|| normalized.strip_suffix("_k"))
+        .or_else(|| normalized.strip_suffix('k'))
+        .unwrap_or(normalized);
+    if stripped.is_empty() {
+        return false;
+    }
+    let has_digit = stripped.bytes().any(|b| b.is_ascii_digit());
+    has_digit && stripped.parse::<f64>().is_ok_and(|n| n == 0.0)
 }
 
 /// Builds the authoritative MCP `initialize.instructions` document for `polyglot_app` (`ADR 0005`).
@@ -201,7 +321,7 @@ pub fn build_initialize_instructions(cfg: &McpProtocolConfig) -> String {
     )
 }
 
-/// Builds the canonical 18 cross-platform core orchestration tool definitions (`ADR 0005`).
+/// Builds the canonical 19 cross-platform core orchestration tool definitions (`ADR 0005`, `PLG-77`).
 ///
 /// Every tool except `polyglot_list_nodes` automatically receives the canonical `nodeId` routing
 /// property. All operational limits are derived from [`McpProtocolConfig`].
@@ -736,6 +856,26 @@ pub fn build_core_tool_definitions(cfg: &McpProtocolConfig) -> Vec<McpToolDefini
                 }
             }),
         },
+        McpToolDefinition {
+            name: TOOL_SET_REASONING_EFFORT.to_string(),
+            description: "Query or update the live reasoning / thought-level effort config option for a Polyglot session on the local node or a target remote node (Last-Write-Wins). Pass a canonical tier (\"low\", \"medium\", \"high\", \"xhigh\") or an exact value advertised by the session's reasoning config option. Omit \"effort\" to query the current effort and allowed values without mutating state. Disabling / zero-reasoning values (\"none\", \"off\", \"disabled\", \"0\", budget 0) are rejected.".to_string(),
+            annotations: McpToolAnnotations::idempotent_write(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "effort": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional target reasoning effort: canonical tier (\"low\", \"medium\", \"high\", \"xhigh\") or an exact advertised value from the session's reasoning config option. Omit to query without mutating state. Disabling / zero-reasoning values (\"none\", \"off\", \"disabled\", \"0\", budget 0) are rejected."
+                    },
+                    "sessionId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional target Polyglot session ID. Defaults to the calling session when invoked from a session-scoped MCP endpoint."
+                    }
+                }
+            }),
+        },
     ];
 
     for mut tool in base_tools {
@@ -921,7 +1061,108 @@ fn inject_node_id_property(tool: &mut McpToolDefinition) {
     );
 }
 
-/// Builds the complete serializable [`McpProtocolSpec`] exported over FFI/SDK (`ADR 0005`).
+/// Builds the canonical `update_plan` tool definition served by the independent `polyglot_plan`
+/// MCP server (`ADR 0005`, `PLG-77`).
+///
+/// Kept intentionally separate from `polyglot_app` core tools so side branches continue to strip
+/// `polyglot_plan` cleanly without interfering with mainline plan checklists.
+pub fn build_plan_tool_definition() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_UPDATE_PLAN.to_string(),
+        description: "Update the user-visible Polyglot execution plan checklist for the current task. Always pass the full ordered list of steps with their current status.".to_string(),
+        annotations: McpToolAnnotations::read_only(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["steps"],
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Full ordered list of steps (typically 3 to 10 concise imperative items).",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["title", "status"],
+                        "properties": {
+                            "title": {
+                                "type": "string",
+                                "minLength": 1,
+                                "description": "Concise imperative step title (2-8 words)."
+                            },
+                            "status": {
+                                "type": "string",
+                                "enum": [
+                                    "pending",
+                                    "in_progress",
+                                    "completed",
+                                    "skipped",
+                                    "failed"
+                                ],
+                                "description": "Current execution status of the step."
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    }
+}
+
+/// Builds the independent `polyglot_plan` MCP server specification (`ADR 0005`, `PLG-77`).
+pub fn build_plan_server_spec() -> McpPlanServerSpec {
+    McpPlanServerSpec {
+        server_name: POLYGLOT_PLAN_MCP_SERVER_NAME.to_string(),
+        tool_name: TOOL_UPDATE_PLAN.to_string(),
+        instructions: PLAN_PROTOCOL_INSTRUCTION.to_string(),
+        tools: vec![build_plan_tool_definition()],
+    }
+}
+
+/// Deterministically validates `polyglot_plan:update_plan` arguments against the canonical schema
+/// (`ADR 0005`, `PLG-77`).
+pub fn validate_plan_tool_arguments(
+    args: &Map<String, Value>,
+) -> Result<(), ArgumentValidationError> {
+    let tool = build_plan_tool_definition();
+    validate_tool_arguments(&tool.input_schema, args)
+}
+
+/// Builds the canonical `<polyglot_branch_protocol>` mainline system instruction rendered with
+/// [`McpProtocolConfig`] bounds and optional available agent IDs (`ADR 0007`, `PLG-77`).
+///
+/// When `available_agent_ids` is empty (e.g. inside the host-neutral protocol spec export),
+/// `{available_agents}` is preserved as a template placeholder for hosts to substitute per session.
+pub fn build_mainline_branch_system_instruction(
+    cfg: &McpProtocolConfig,
+    available_agent_ids: &[&str],
+) -> String {
+    let mut deduped = Vec::new();
+    for raw in available_agent_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !deduped.contains(&trimmed) {
+            deduped.push(trimmed);
+        }
+    }
+    let agents_replacement = if deduped.is_empty() {
+        "{available_agents}".to_string()
+    } else {
+        deduped.join(", ")
+    };
+
+    MAINLINE_BRANCH_SYSTEM_INSTRUCTION_TEMPLATE
+        .replace(
+            "{max_fanout_targets}",
+            &cfg.branch_max_fanout_targets.to_string(),
+        )
+        .replace("{available_agents}", &agents_replacement)
+        .replace(
+            "{max_fanout_depth}",
+            &cfg.branch_max_fanout_depth.to_string(),
+        )
+}
+
+/// Builds the complete serializable [`McpProtocolSpec`] exported over FFI/SDK (`ADR 0005`, `PLG-77`).
 pub fn build_protocol_spec(cfg: &McpProtocolConfig) -> McpProtocolSpec {
     McpProtocolSpec {
         server_name: POLYGLOT_APP_MCP_SERVER_NAME.to_string(),
@@ -929,11 +1170,14 @@ pub fn build_protocol_spec(cfg: &McpProtocolConfig) -> McpProtocolSpec {
         instructions: build_initialize_instructions(cfg),
         core_tools: build_core_tool_definitions(cfg),
         standard_extension_tools: standard_extension_tool_catalog_with_config(&cfg.external_mcp),
+        plan_server: build_plan_server_spec(),
+        plan_protocol_instruction: PLAN_PROTOCOL_INSTRUCTION.to_string(),
+        mainline_branch_system_instruction: build_mainline_branch_system_instruction(cfg, &[]),
     }
 }
 
-/// Assembled tool registry combining the 18 canonical core tools with optional host-mounted
-/// extension tools while guaranteeing collision-free ownership (`ADR 0005`).
+/// Assembled tool registry combining the 19 canonical core tools with optional host-mounted
+/// extension tools while guaranteeing collision-free ownership (`ADR 0005`, `PLG-77`).
 ///
 /// Origin: `PolyglotMcpServer` tool catalog management.
 /// Purpose / invariant: Core tools always retain authoritative ownership of their canonical names
@@ -996,7 +1240,7 @@ impl McpToolRegistry {
         out
     }
 
-    /// Returns the 18 canonical core tools only.
+    /// Returns the 19 canonical core tools only.
     pub fn core_tools(&self) -> &[McpToolDefinition] {
         &self.core_tools
     }

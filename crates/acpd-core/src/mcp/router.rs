@@ -18,8 +18,9 @@ use crate::config::McpProtocolConfig;
 
 use super::delegate::{HostExtensionBridge, McpCoreDelegate, NoopHostExtensionBridge};
 use super::registry::{
-    build_initialize_instructions, resolve_canonical_core_tool_name,
+    build_initialize_instructions, is_disabling_reasoning_effort, resolve_canonical_core_tool_name,
     resolve_session_bypass_permissions, McpRegistryError, McpToolRegistry,
+    TOOL_SET_REASONING_EFFORT,
 };
 use super::types::{
     validate_tool_arguments, JsonRpcResponse, McpCallContext, McpCoreInvocation,
@@ -446,7 +447,7 @@ pub fn normalize_core_arguments(canonical_tool: &str, args: &mut Map<String, Val
             move_alias(args, "id", "sessionId");
             move_alias(args, "message", "summary");
         }
-        "polyglot_branch_peek" => {
+        "polyglot_branch_peek" | "polyglot_set_reasoning_effort" => {
             move_alias(args, "id", "sessionId");
         }
         _ => {}
@@ -612,6 +613,21 @@ fn enforce_core_protocol_guards(
                     409,
                     "self_dispatch",
                     "Self-dispatch blocked: cannot send a prompt to the calling session itself.",
+                ));
+            }
+        }
+    }
+
+    // 5. Reasoning effort safe lower-bound guard: reject disabling / zero-reasoning values.
+    if canonical_tool == TOOL_SET_REASONING_EFFORT {
+        if let Some(effort) = args.get("effort").and_then(Value::as_str) {
+            if is_disabling_reasoning_effort(effort) {
+                return Some(McpToolResult::coded_error(
+                    400,
+                    "lower_bound_rejected",
+                    format!(
+                        "Disabling reasoning effort (\"{effort}\") is not allowed. Choose \"low\" (or the lowest non-off tier) or above."
+                    ),
                 ));
             }
         }

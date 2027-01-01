@@ -23,7 +23,7 @@ use super::types::{McpCallContext, McpCoreInvocation, McpToolDefinition, McpTool
 /// Boxed `Send` future type used across async MCP delegate trait boundaries.
 pub type BoxMcpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Async execution delegate for the 18 standard `polyglot_app` core orchestration tools (`ADR 0005`).
+/// Async execution delegate for the 19 standard `polyglot_app` core orchestration tools (`ADR 0005`, `PLG-77`).
 ///
 /// Origin: Unified replacement for Desktop `PolyglotLocalApiDelegate` and Mobile `PdaMcpDelegate`
 /// core orchestration dispatch.
