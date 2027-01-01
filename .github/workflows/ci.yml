@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: read
+  checks: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -24,15 +26,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Evaluate main duplicate-test skip gate
+        id: main_skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          CHECK_NAME: Validate JSON & YAML Specs
+        with:
+          script: |
+            const { runMainSkipGate } = require('./.github/scripts/check-main-skip.js');
+            await runMainSkipGate({ github, context, core, checkName: process.env.CHECK_NAME });
+
       - name: Set up Python
+        if: steps.main_skip.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install schema validators
+        if: steps.main_skip.outputs.skip != 'true'
         run: python -m pip install --upgrade pip jsonschema
 
       - name: Validate JSON Schemas and golden/NDJSON fixtures
+        if: steps.main_skip.outputs.skip != 'true'
         run: |
           python - <<'PY'
           import json
@@ -88,30 +105,52 @@ jobs:
           print(f"OK provider manifest count: {len(provider_yamls)} (validated by Rust acpd-daemon --check)")
           PY
 
+      - name: Test main duplicate-test skip gate
+        if: steps.main_skip.outputs.skip != 'true'
+        run: node --test .github/scripts/check-main-skip.test.js
+
   rust-workspace:
     name: Rust fmt, clippy, test (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      - name: Evaluate main duplicate-test skip gate
+        id: main_skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          CHECK_NAME: Rust fmt, clippy, test (Linux)
+        with:
+          script: |
+            const { runMainSkipGate } = require('./.github/scripts/check-main-skip.js');
+            await runMainSkipGate({ github, context, core, checkName: process.env.CHECK_NAME });
+
       - name: Install Rust toolchain
+        if: steps.main_skip.outputs.skip != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
+        if: steps.main_skip.outputs.skip != 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        if: steps.main_skip.outputs.skip != 'true'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
+        if: steps.main_skip.outputs.skip != 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
+        if: steps.main_skip.outputs.skip != 'true'
         run: cargo test --workspace
 
       - name: Dry-run polyglot-acpd --check
+        if: steps.main_skip.outputs.skip != 'true'
         run: cargo run -p acpd-daemon -- --check
 
   rust-windows:
@@ -119,6 +158,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Evaluate main duplicate-test skip gate
+        id: main_skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          CHECK_NAME: Rust clippy, test, FFI build (windows-latest)
+        with:
+          script: |
+            const { runMainSkipGate } = require('./.github/scripts/check-main-skip.js');
+            await runMainSkipGate({ github, context, core, checkName: process.env.CHECK_NAME });
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -129,12 +180,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
+        if: steps.main_skip.outputs.skip != 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
+        if: steps.main_skip.outputs.skip != 'true'
         run: cargo test --workspace
 
+      # Post-merge release build: omitted on pull_request and never skipped on push to main.
       - name: Build release acpd-ffi and acpd-daemon
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
         run: cargo build --release -p acpd-ffi -p acpd-daemon
 
   dispatch-integration:
