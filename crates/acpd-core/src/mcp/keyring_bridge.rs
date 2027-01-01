@@ -1,20 +1,23 @@
-//! Transport-agnostic external MCP gateway bridge speaking `keyring-protocol-v1` Data Plane (`PLG-8`).
+//! Transport-agnostic external MCP gateway bridge speaking `keyring-protocol-v1` Data Plane (`PLG-8`, `PLG-9`).
 //!
 //! Connects [`crate::mcp::PolyglotMcpServer`] to a local `polyglot-keyring` Data Plane endpoint
 //! (Desktop UDS `keyring-data.sock`, Mobile embedded FFI `keyring_call_data_json`, or in-memory
 //! test transports) without taking a Cargo dependency on `polyglot-keyring`.
 //!
 //! # Security Invariants
-//! 1. **Strict Data Plane Pinning:** Every outbound frame hardcodes `version: 1`, `plane: "data"`,
-//!    and `op` in `{"external_mcp.search", "external_mcp.call"}`. Control Plane sockets and ops are
-//!    never referenced or reachable from this bridge.
+//! 1. **Strict Data Plane Pinning:** Every outbound [`ExternalMcpDataTransport`] frame hardcodes
+//!    `version: 1`, `plane: "data"`, and `op` in `{"external_mcp.search", "external_mcp.call"}`.
+//!    Control Plane sockets and ops are never sent over [`ExternalMcpDataTransport`]; connector
+//!    configuration (`polyglot_external_mcp_configure`) is delegated exclusively to an optional
+//!    trusted host [`ExternalMcpConfigureHandler`].
 //! 2. **Trusted CallerContext Provenance:** `CallerContext` (`nodeId`, `sessionId`,
 //!    `bypassPermissions`, `approvalToken`) is derived exclusively from server-verified
 //!    [`crate::mcp::McpCallContext`] and the host [`ExternalMcpApprovalProvider`]—never from
 //!    untrusted agent tool arguments.
-//! 3. **Fail-Closed Identity & Read-Only Guards:** `polyglot_external_mcp_call` rejects missing or
-//!    blank `ctx.caller_session_id` and rejects `ctx.caller_read_only == true`; `polyglot_external_mcp_search`
-//!    forces `readOnlyOnly = true` whenever `ctx.caller_read_only == true`.
+//! 3. **Fail-Closed Identity & Read-Only Guards:** `polyglot_external_mcp_call` and
+//!    `polyglot_external_mcp_configure` reject missing or blank `ctx.caller_session_id` and reject
+//!    `ctx.caller_read_only == true`; `polyglot_external_mcp_search` forces `readOnlyOnly = true`
+//!    whenever `ctx.caller_read_only == true`.
 //! 4. **Single-Replay Approval Handshake:** When the gateway returns `status: "approval_required"`,
 //!    the bridge delegates the [`KeyringApprovalChallenge`] to [`ExternalMcpApprovalProvider`] and
 //!    replays the call at most once with the host-issued one-time `approvalToken`.
@@ -39,10 +42,13 @@ use crate::config::ExternalMcpBridgeConfig;
 
 use super::delegate::{BoxMcpFuture, HostExtensionBridge};
 use super::extensions::{
-    external_mcp_additional_instructions, external_mcp_extension_tools_with_config,
-    TOOL_EXTERNAL_MCP_CALL, TOOL_EXTERNAL_MCP_SEARCH,
+    external_mcp_additional_instructions, external_mcp_configure_extension_tool,
+    external_mcp_extension_tools_with_config, TOOL_EXTERNAL_MCP_CALL, TOOL_EXTERNAL_MCP_CONFIGURE,
+    TOOL_EXTERNAL_MCP_SEARCH,
 };
-use super::types::{McpCallContext, McpContentBlock, McpToolDefinition, McpToolResult};
+use super::types::{
+    validate_tool_arguments, McpCallContext, McpContentBlock, McpToolDefinition, McpToolResult,
+};
 
 /// Wire protocol version pinned by `keyring-protocol-v1.schema.json`.
 pub const KEYRING_PROTOCOL_VERSION: u32 = 1;
@@ -176,6 +182,88 @@ impl ExternalMcpApprovalProvider for DenyAllApprovalProvider {
     }
 }
 
+/// Canonical authentication mode accepted by `polyglot_external_mcp_configure` (`PLG-9`).
+///
+/// Origin: `PLG-9` external MCP connector configuration schema.
+/// Purpose / invariant: Restricts connector authentication modes to the two supported non-secret
+/// metadata protocols (`"oauth21"` and `"api_key"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalMcpAuthMode {
+    /// OAuth 2.1 interactive authorization managed by the trusted host.
+    #[serde(rename = "oauth21")]
+    Oauth21,
+    /// Static API key stored inside the trusted host keyring and injected via HTTP header.
+    #[serde(rename = "api_key")]
+    ApiKey,
+}
+
+/// Canonical connector execution policy accepted by `polyglot_external_mcp_configure` (`PLG-9`).
+///
+/// Origin: `PLG-9` external MCP connector policy guardrails.
+/// Purpose / invariant: Expresses whether a connector permits standard approval-gated writes
+/// (`"standard"`) or is locked to read-only tools (`"read_only"`). Host Control Plane handlers
+/// MUST never silently relax an existing `"read_only"` connector to `"standard"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalMcpConnectorPolicy {
+    /// Standard connector policy allowing read-only calls and approval-gated write calls.
+    #[serde(rename = "standard")]
+    Standard,
+    /// Read-only connector policy denying mutating upstream MCP tool invocations.
+    #[serde(rename = "read_only")]
+    ReadOnly,
+}
+
+/// Strictly validated non-secret connector metadata payload passed to
+/// [`ExternalMcpConfigureHandler::configure_connector`] (`PLG-9`).
+///
+/// Origin: `PLG-9` `polyglot_external_mcp_configure` tool contract.
+/// Purpose / invariant: Carries only validated connector metadata (never secret credentials or
+/// caller identity/privilege overrides) with `#[serde(deny_unknown_fields)]` so forged fields
+/// cannot bypass validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalMcpConfigureRequest {
+    /// Unique external MCP connector identifier (non-empty, guaranteed whitespace-free).
+    pub id: String,
+    /// Human-readable display name for the connector (trimmed, non-empty).
+    pub name: String,
+    /// Remote external MCP server endpoint URL (trimmed, non-empty, whitespace-free).
+    pub endpoint_url: String,
+    /// Connector authentication mode (`oauth21` or `api_key`).
+    pub auth_mode: ExternalMcpAuthMode,
+    /// Optional policy for new-connector defaults or explicitly confirmed policy updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ExternalMcpConnectorPolicy>,
+    /// Optional list of non-empty OAuth 2.1 scope strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_scopes: Option<Vec<String>>,
+    /// Optional HTTP header name used when `auth_mode` is `api_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_header_name: Option<String>,
+    /// Optional prefix prepended to the API key header value (trailing whitespace preserved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_prefix: Option<String>,
+    /// Optional static OAuth 2.1 client identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_client_id: Option<String>,
+}
+
+/// Pluggable trusted host Control Plane handler for `polyglot_external_mcp_configure` (`PLG-9`).
+///
+/// Origin: Keeps `acpd-core` strictly isolated from `polyglot-keyring` Control Plane sockets while
+/// allowing trusted hosts to process validated connector metadata registration/updates.
+/// Purpose / invariant: Receives server-verified [`McpCallContext`] and a strictly validated
+/// [`ExternalMcpConfigureRequest`] and returns a canonical [`McpToolResult`]. Never invoked over
+/// [`ExternalMcpDataTransport`].
+pub trait ExternalMcpConfigureHandler: Send + Sync {
+    /// Executes a validated external MCP connector metadata configuration request on the host Control Plane.
+    fn configure_connector<'a>(
+        &'a self,
+        ctx: &'a McpCallContext,
+        request: ExternalMcpConfigureRequest,
+    ) -> BoxMcpFuture<'a, McpToolResult>;
+}
+
 /// Transport-agnostic Data Plane client abstraction for `keyring-protocol-v1` (`PLG-8`).
 ///
 /// Origin: Allows identical bridge logic across Desktop (`UdsKeyringDataTransport` talking to
@@ -297,22 +385,26 @@ impl ExternalMcpDataTransport for SyncCallbackKeyringDataTransport {
 }
 
 /// [`HostExtensionBridge`] forwarding `polyglot_external_mcp_search` and
-/// `polyglot_external_mcp_call` over `keyring-protocol-v1` Data Plane (`PLG-8`).
+/// `polyglot_external_mcp_call` over `keyring-protocol-v1` Data Plane (`PLG-8`), and delegating
+/// `polyglot_external_mcp_configure` to an optional trusted host Control Plane handler (`PLG-9`).
 ///
-/// Origin: `PLG-8` external MCP gateway integration inside `polyglot-acpd`.
-/// Purpose / invariant: Exposes the two opt-in standard external MCP tools, builds server-verified
+/// Origin: `PLG-8` / `PLG-9` external MCP gateway integration inside `polyglot-acpd`.
+/// Purpose / invariant: Exposes the three opt-in standard external MCP tools, builds server-verified
 /// `CallerContext` from `McpCallContext`, enforces read-only branch and missing-session guards,
-/// executes at most one host-approved retry on `approval_required`, and maps all gateway outcomes
-/// into canonical [`McpToolResult`] values without leaking secrets.
+/// executes at most one host-approved retry on `approval_required`, maps all gateway outcomes into
+/// canonical [`McpToolResult`] values without leaking secrets, and strictly separates Data Plane
+/// transport from trusted host Control Plane configuration.
 pub struct KeyringExternalMcpBridge {
     transport: Arc<dyn ExternalMcpDataTransport>,
     approval_provider: Arc<dyn ExternalMcpApprovalProvider>,
+    configure_handler: Option<Arc<dyn ExternalMcpConfigureHandler>>,
     config: ExternalMcpBridgeConfig,
     default_provider_id: Option<String>,
 }
 
 impl KeyringExternalMcpBridge {
-    /// Creates a new bridge with the default fail-closed [`DenyAllApprovalProvider`].
+    /// Creates a new bridge with the default fail-closed [`DenyAllApprovalProvider`] and no
+    /// host configure handler mounted (`polyglot_external_mcp_configure` returns `501`).
     pub fn new(
         transport: Arc<dyn ExternalMcpDataTransport>,
         config: ExternalMcpBridgeConfig,
@@ -320,6 +412,7 @@ impl KeyringExternalMcpBridge {
         Self {
             transport,
             approval_provider: Arc::new(DenyAllApprovalProvider),
+            configure_handler: None,
             config,
             default_provider_id: None,
         }
@@ -331,6 +424,15 @@ impl KeyringExternalMcpBridge {
         approval_provider: Arc<dyn ExternalMcpApprovalProvider>,
     ) -> Self {
         self.approval_provider = approval_provider;
+        self
+    }
+
+    /// Attaches a trusted host [`ExternalMcpConfigureHandler`] for `polyglot_external_mcp_configure`.
+    pub fn with_configure_handler(
+        mut self,
+        configure_handler: Arc<dyn ExternalMcpConfigureHandler>,
+    ) -> Self {
+        self.configure_handler = Some(configure_handler);
         self
     }
 
@@ -718,6 +820,49 @@ impl KeyringExternalMcpBridge {
             )
         })
     }
+
+    async fn handle_configure(
+        &self,
+        ctx: &McpCallContext,
+        arguments: Map<String, Value>,
+    ) -> McpToolResult {
+        // Defense-in-depth secondary check alongside PolyglotMcpServer's read-only branch guard.
+        if ctx.caller_read_only {
+            return McpToolResult::coded_error(
+                403,
+                "read_only_branch_write_denied",
+                "read-only side branches cannot invoke polyglot_external_mcp_configure",
+            );
+        }
+
+        let has_verified_session = ctx
+            .caller_session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_verified_session {
+            return McpToolResult::coded_error(
+                403,
+                "missing_caller_session",
+                "polyglot_external_mcp_configure requires a verified caller sessionId",
+            );
+        }
+
+        let request = match parse_and_validate_configure_request(arguments) {
+            Ok(req) => req,
+            Err(err) => return err,
+        };
+
+        let Some(handler) = self.configure_handler.as_ref() else {
+            return McpToolResult::coded_error(
+                501,
+                "configure_not_supported",
+                "host has not mounted a trusted external MCP configure handler",
+            );
+        };
+
+        handler.configure_connector(ctx, request).await
+    }
 }
 
 impl HostExtensionBridge for KeyringExternalMcpBridge {
@@ -740,6 +885,7 @@ impl HostExtensionBridge for KeyringExternalMcpBridge {
             match target.as_str() {
                 TOOL_EXTERNAL_MCP_SEARCH => Some(self.handle_search(ctx, arguments).await),
                 TOOL_EXTERNAL_MCP_CALL => Some(self.handle_call(ctx, arguments).await),
+                TOOL_EXTERNAL_MCP_CONFIGURE => Some(self.handle_configure(ctx, arguments).await),
                 _ => None,
             }
         })
@@ -813,6 +959,98 @@ enum KeyringCallToolOutcome {
     ApprovalRequired {
         challenge: KeyringApprovalChallenge,
     },
+}
+
+fn parse_and_validate_configure_request(
+    arguments: Map<String, Value>,
+) -> Result<ExternalMcpConfigureRequest, McpToolResult> {
+    let schema = external_mcp_configure_extension_tool().input_schema;
+    if let Err(err) = validate_tool_arguments(&schema, &arguments) {
+        return Err(McpToolResult::coded_error(
+            400,
+            "invalid_request",
+            format!("invalid {TOOL_EXTERNAL_MCP_CONFIGURE} arguments: {err}"),
+        ));
+    }
+
+    let mut req: ExternalMcpConfigureRequest = serde_json::from_value(Value::Object(arguments))
+        .map_err(|_| {
+            McpToolResult::coded_error(
+                400,
+                "invalid_request",
+                "failed to parse polyglot_external_mcp_configure request payload",
+            )
+        })?;
+
+    if req.id.is_empty() || req.id.chars().any(char::is_whitespace) {
+        return Err(McpToolResult::coded_error(
+            400,
+            "invalid_request",
+            "id must be a non-empty string without whitespace",
+        ));
+    }
+
+    let trimmed_name = req.name.trim();
+    if trimmed_name.is_empty() {
+        return Err(McpToolResult::coded_error(
+            400,
+            "invalid_request",
+            "name must be a non-empty string",
+        ));
+    }
+    req.name = trimmed_name.to_string();
+
+    let trimmed_url = req.endpoint_url.trim();
+    if trimmed_url.is_empty() || trimmed_url.chars().any(char::is_whitespace) {
+        return Err(McpToolResult::coded_error(
+            400,
+            "invalid_request",
+            "endpointUrl must be a non-empty URL string without whitespace",
+        ));
+    }
+    req.endpoint_url = trimmed_url.to_string();
+
+    if let Some(scopes) = req.oauth_scopes.take() {
+        let mut normalized = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let trimmed = scope.trim();
+            if trimmed.is_empty() {
+                return Err(McpToolResult::coded_error(
+                    400,
+                    "invalid_request",
+                    "oauthScopes entries must be non-empty strings",
+                ));
+            }
+            normalized.push(trimmed.to_string());
+        }
+        req.oauth_scopes = Some(normalized);
+    }
+
+    if let Some(header_name) = req.api_key_header_name.take() {
+        let trimmed = header_name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return Err(McpToolResult::coded_error(
+                400,
+                "invalid_request",
+                "apiKeyHeaderName must be a non-empty HTTP header name without whitespace",
+            ));
+        }
+        req.api_key_header_name = Some(trimmed.to_string());
+    }
+
+    if let Some(client_id) = req.static_client_id.take() {
+        let trimmed = client_id.trim();
+        if trimmed.is_empty() {
+            return Err(McpToolResult::coded_error(
+                400,
+                "invalid_request",
+                "staticClientId must be a non-empty string",
+            ));
+        }
+        req.static_client_id = Some(trimmed.to_string());
+    }
+
+    Ok(req)
 }
 
 fn parse_positive_integer_arg(value: &Value) -> Option<usize> {

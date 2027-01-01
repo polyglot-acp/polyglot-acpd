@@ -1,10 +1,11 @@
-//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`, `PLG-8`).
+//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`, `PLG-8`, `PLG-9`).
 //!
 //! These tools cover host-local UI presentation (`polyglot_set_cot_visibility`,
 //! `polyglot_set_ui_mode`), Primary Knowledge Authority Stage 1 taxonomy curation
 //! (`polyglot_taxonomy_*`), Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation
-//! (`polyglot_kb_*`), and `PLG-8` external MCP gateway discovery/invocation
-//! (`polyglot_external_mcp_search`, `polyglot_external_mcp_call`) rather than headless session
+//! (`polyglot_kb_*`), and `PLG-8` / `PLG-9` external MCP gateway discovery, invocation, and
+//! host-controlled metadata configuration (`polyglot_external_mcp_search`,
+//! `polyglot_external_mcp_call`, `polyglot_external_mcp_configure`) rather than headless session
 //! orchestration, so they are intentionally excluded from the core `polyglot_app` toolset and
 //! mounted explicitly by hosts (Desktop, Mobile PDA, Web) through
 //! [`crate::mcp::HostExtensionBridge`].
@@ -62,6 +63,9 @@ pub const TOOL_EXTERNAL_MCP_SEARCH: &str = "polyglot_external_mcp_search";
 
 /// Canonical tool name for last-hop external MCP tool invocation via `polyglot-keyring` (`PLG-8`).
 pub const TOOL_EXTERNAL_MCP_CALL: &str = "polyglot_external_mcp_call";
+
+/// Canonical tool name for host-controlled external MCP connector metadata configuration (`PLG-9`).
+pub const TOOL_EXTERNAL_MCP_CONFIGURE: &str = "polyglot_external_mcp_configure";
 
 // ADR 0016 Stage 2 protocol schema bounds (mirrored in `spec/knowledge-v1.schema.json`).
 const KB_MAX_IDENTIFIER_LEN: usize = 128;
@@ -823,29 +827,102 @@ fn external_mcp_call_extension_tool() -> McpToolDefinition {
     }
 }
 
-/// Concise `initialize.instructions` addendum describing the two-step external MCP workflow (`PLG-8`).
+/// Standard host extension schema for `polyglot_external_mcp_configure` (`PLG-9`).
+///
+/// Origin: `PLG-9` agent-assisted external MCP connector registration/update routed strictly to a
+/// trusted host Control Plane handler (never over `keyring-data.sock`).
+/// Purpose / invariant: Declares connector metadata fields only, enforces
+/// `additionalProperties: false`, and strictly excludes secret or trusted-context fields
+/// (`apiKey`, `bypassPermissions`, `approvalToken`, `nodeId`, `sessionId`, `plane`). Annotated as
+/// [`McpToolAnnotations::idempotent_write()`] so read-only side branches fail closed automatically.
+pub fn external_mcp_configure_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_EXTERNAL_MCP_CONFIGURE.to_string(),
+        description: "Register or update non-secret metadata for an external MCP connector via the trusted host Control Plane (endpoint URL, authentication mode, OAuth scopes, or API key header settings). Plaintext secrets/credentials are never accepted by this tool and must be entered directly in the host's native UI; policy applies only to new-connector defaults or explicitly confirmed updates and cannot silently relax read_only to standard.".to_string(),
+        annotations: McpToolAnnotations::idempotent_write(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["id", "name", "endpointUrl", "authMode"],
+            "additionalProperties": false,
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Unique external MCP connector identifier (non-empty, must not contain whitespace)."
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Human-readable display name for the external MCP connector."
+                },
+                "endpointUrl": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Remote external MCP server endpoint URL."
+                },
+                "authMode": {
+                    "type": "string",
+                    "enum": ["oauth21", "api_key"],
+                    "description": "Connector authentication mode (\"oauth21\" or \"api_key\"). Secret material is collected separately by the trusted host UI."
+                },
+                "policy": {
+                    "type": "string",
+                    "enum": ["standard", "read_only"],
+                    "description": "Optional connector policy (\"standard\" or \"read_only\"). Used only as the default for newly created connectors or for explicitly user-confirmed updates; never silently relaxes \"read_only\" to \"standard\"."
+                },
+                "oauthScopes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "minLength": 1
+                    },
+                    "description": "Optional list of non-empty OAuth 2.1 scope strings requested when authMode is \"oauth21\"."
+                },
+                "apiKeyHeaderName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional HTTP header name carrying the API key when authMode is \"api_key\" (e.g. \"Authorization\" or \"X-API-Key\")."
+                },
+                "apiKeyPrefix": {
+                    "type": "string",
+                    "description": "Optional prefix prepended to the API key header value when authMode is \"api_key\" (e.g. \"Bearer \", or empty string for no prefix)."
+                },
+                "staticClientId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional static OAuth 2.1 client identifier when the upstream server does not support dynamic client registration."
+                }
+            }
+        }),
+    }
+}
+
+/// Concise `initialize.instructions` addendum describing the external MCP workflow (`PLG-8`, `PLG-9`).
 pub fn external_mcp_additional_instructions() -> String {
     format!(
         "External MCP Connectors (Two-Step On-Demand Flow):\n\
          - External connector catalogs are NOT preloaded into context.\n\
          - Step 1: Call `{search}` with a concise `query` or `connectorId` to discover matching tools and inspect their `inputSchema`.\n\
-         - Step 2: Call `{call}` with `connectorId`, `toolName`, and schema-compliant `arguments`. Credentials stay inside the local keyring; non-read-only tools follow host approval and connector policy.",
+         - Step 2: Call `{call}` with `connectorId`, `toolName`, and schema-compliant `arguments`. Credentials stay inside the local keyring; non-read-only tools follow host approval and connector policy.\n\
+         - Connector Setup: Call `{configure}` to register or update non-secret connector metadata through the trusted host Control Plane (never pass API keys or tokens in tool arguments).",
         search = TOOL_EXTERNAL_MCP_SEARCH,
         call = TOOL_EXTERNAL_MCP_CALL,
+        configure = TOOL_EXTERNAL_MCP_CONFIGURE,
     )
 }
 
-/// Returns the 2 `PLG-8` external MCP gateway host extension tool definitions with explicit config bounds.
+/// Returns the 3 `PLG-8`/`PLG-9` external MCP gateway host extension tool definitions with explicit config bounds.
 pub fn external_mcp_extension_tools_with_config(
     cfg: &ExternalMcpBridgeConfig,
 ) -> Vec<McpToolDefinition> {
     vec![
         external_mcp_search_extension_tool(cfg),
         external_mcp_call_extension_tool(),
+        external_mcp_configure_extension_tool(),
     ]
 }
 
-/// Returns the 2 `PLG-8` external MCP gateway host extension tool definitions using default bounds.
+/// Returns the 3 `PLG-8`/`PLG-9` external MCP gateway host extension tool definitions using default bounds.
 pub fn external_mcp_extension_tools() -> Vec<McpToolDefinition> {
     external_mcp_extension_tools_with_config(&ExternalMcpBridgeConfig::default())
 }
@@ -873,7 +950,7 @@ pub fn kb_extension_tools() -> Vec<McpToolDefinition> {
 }
 
 /// Returns all opt-in first-party host extension tool definitions keyed by tool name using
-/// configured external MCP bounds (`ADR 0005`, `ADR 0016`, `PLG-8`).
+/// configured external MCP bounds (`ADR 0005`, `ADR 0016`, `PLG-8`, `PLG-9`).
 pub fn standard_extension_tool_catalog_with_config(
     external_mcp_cfg: &ExternalMcpBridgeConfig,
 ) -> BTreeMap<String, McpToolDefinition> {
@@ -894,7 +971,7 @@ pub fn standard_extension_tool_catalog_with_config(
     map
 }
 
-/// Returns all opt-in first-party host extension tool definitions keyed by tool name (`ADR 0005`, `ADR 0016`, `PLG-8`).
+/// Returns all opt-in first-party host extension tool definitions keyed by tool name (`ADR 0005`, `ADR 0016`, `PLG-8`, `PLG-9`).
 pub fn standard_extension_tool_catalog() -> BTreeMap<String, McpToolDefinition> {
     standard_extension_tool_catalog_with_config(&ExternalMcpBridgeConfig::default())
 }

@@ -87,10 +87,10 @@ mod tests {
     }
 
     #[test]
-    fn polyglot_host_policy_derives_readonly_lists_from_mcp_catalogs_including_14_extensions() {
+    fn polyglot_host_policy_derives_readonly_lists_from_mcp_catalogs_including_15_extensions() {
         let pg = HostPolicy::polyglot();
         let ext_tools = crate::mcp::standard_extension_tool_catalog();
-        assert_eq!(ext_tools.len(), 14, "expected 14 standard extension tools");
+        assert_eq!(ext_tools.len(), 15, "expected 15 standard extension tools");
 
         let mut ro_count = 0usize;
         let mut mut_count = 0usize;
@@ -122,7 +122,8 @@ mod tests {
             }
         }
         assert_eq!(ro_count, 5);
-        assert_eq!(mut_count, 9);
+        assert_eq!(mut_count, 10);
+        assert!(pg.is_tool_forbidden_in_readonly(crate::mcp::TOOL_EXTERNAL_MCP_CONFIGURE));
 
         // Explicit protocol exception for returning findings from a read-only side branch.
         assert!(pg.is_tool_allowed_in_readonly("polyglot_branch_return"));

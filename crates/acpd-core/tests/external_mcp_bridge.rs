@@ -9,15 +9,17 @@ use std::time::Duration;
 
 use acpd_core::config::{ExternalMcpBridgeConfig, McpProtocolConfig};
 use acpd_core::mcp::{
-    build_protocol_spec, cot_visibility_extension_tool, external_mcp_extension_tools,
-    standard_extension_tool_catalog, BoxMcpFuture, CompositeHostExtensionBridge,
-    ExternalMcpApprovalDecision, ExternalMcpApprovalProvider, ExternalMcpDataTransport,
-    HostExtensionBridge, KeyringApprovalChallenge, KeyringCallerContext, KeyringExternalMcpBridge,
-    McpCallContext, McpContentBlock, McpCoreDelegate, McpCoreInvocation, McpDispatchOutcome,
-    McpToolDefinition, McpToolResult, PolyglotMcpServer, SyncCallbackKeyringDataTransport,
-    UdsKeyringDataTransport, JSONRPC_INVALID_PARAMS, KEYRING_DATA_PLANE,
-    KEYRING_OP_EXTERNAL_MCP_CALL, KEYRING_OP_EXTERNAL_MCP_SEARCH, KEYRING_PROTOCOL_VERSION,
-    TOOL_EXTERNAL_MCP_CALL, TOOL_EXTERNAL_MCP_SEARCH, TOOL_SET_COT_VISIBILITY,
+    build_protocol_spec, cot_visibility_extension_tool, external_mcp_configure_extension_tool,
+    external_mcp_extension_tools, standard_extension_tool_catalog, BoxMcpFuture,
+    CompositeHostExtensionBridge, ExternalMcpApprovalDecision, ExternalMcpApprovalProvider,
+    ExternalMcpAuthMode, ExternalMcpConfigureHandler, ExternalMcpConfigureRequest,
+    ExternalMcpConnectorPolicy, ExternalMcpDataTransport, HostExtensionBridge,
+    KeyringApprovalChallenge, KeyringCallerContext, KeyringExternalMcpBridge, McpCallContext,
+    McpContentBlock, McpCoreDelegate, McpCoreInvocation, McpDispatchOutcome, McpToolDefinition,
+    McpToolResult, PolyglotMcpServer, SyncCallbackKeyringDataTransport, UdsKeyringDataTransport,
+    JSONRPC_INVALID_PARAMS, KEYRING_DATA_PLANE, KEYRING_OP_EXTERNAL_MCP_CALL,
+    KEYRING_OP_EXTERNAL_MCP_SEARCH, KEYRING_PROTOCOL_VERSION, TOOL_EXTERNAL_MCP_CALL,
+    TOOL_EXTERNAL_MCP_CONFIGURE, TOOL_EXTERNAL_MCP_SEARCH, TOOL_SET_COT_VISIBILITY,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -189,6 +191,7 @@ async fn schema_contract_exposes_external_mcp_tools_and_blocks_forged_fields() {
     let catalog = standard_extension_tool_catalog();
     assert!(catalog.contains_key(TOOL_EXTERNAL_MCP_SEARCH));
     assert!(catalog.contains_key(TOOL_EXTERNAL_MCP_CALL));
+    assert!(catalog.contains_key(TOOL_EXTERNAL_MCP_CONFIGURE));
 
     let spec = build_protocol_spec(&McpProtocolConfig::default());
     assert!(spec
@@ -197,8 +200,17 @@ async fn schema_contract_exposes_external_mcp_tools_and_blocks_forged_fields() {
     assert!(spec
         .standard_extension_tools
         .contains_key(TOOL_EXTERNAL_MCP_CALL));
+    assert!(spec
+        .standard_extension_tools
+        .contains_key(TOOL_EXTERNAL_MCP_CONFIGURE));
+
+    let configure_tool = external_mcp_configure_extension_tool();
+    assert!(!configure_tool.annotations.read_only_hint);
+    assert!(configure_tool.annotations.idempotent_hint);
+    assert!(!configure_tool.annotations.destructive_hint);
 
     let forbidden_fields = [
+        "apiKey",
         "bypassPermissions",
         "approvalToken",
         "sessionId",
@@ -216,7 +228,7 @@ async fn schema_contract_exposes_external_mcp_tools_and_blocks_forged_fields() {
         for forbidden in forbidden_fields {
             assert!(
                 !props.contains_key(forbidden),
-                "tool {} inputSchema must never expose trusted field {}",
+                "tool {} inputSchema must never expose trusted or secret field {}",
                 tool.name,
                 forbidden
             );
@@ -299,6 +311,104 @@ async fn schema_contract_exposes_external_mcp_tools_and_blocks_forged_fields() {
                 "limit": 101
             }),
             "limit",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "api_key",
+                "apiKey": "sk-forged-secret"
+            }),
+            "apiKey",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "bypassPermissions": true
+            }),
+            "bypassPermissions",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "approvalToken": "forged-token"
+            }),
+            "approvalToken",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "nodeId": "node-spoofed"
+            }),
+            "nodeId",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "sessionId": "sess-spoofed"
+            }),
+            "sessionId",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "plane": "control"
+            }),
+            "plane",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "bearer_token"
+            }),
+            "authMode",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "policy": "admin"
+            }),
+            "policy",
+        ),
+        (
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            json!({
+                "id": "acme_tracker",
+                "name": "Acme Tracker",
+                "endpointUrl": "https://example.com/mcp",
+                "authMode": "oauth21",
+                "oauthScopes": ["read", "   "]
+            }),
+            "oauthScopes[1]",
         ),
     ];
 
@@ -1383,7 +1493,7 @@ async fn real_af_unix_uds_end_to_end_search_call_errors_frame_cap_and_unreachabl
     .expect("construct server");
     let ctx = scoped_ctx(false, false);
 
-    // 1. tools/list includes both external MCP tools.
+    // 1. tools/list includes all three external MCP tools.
     let list_resp = unwrap_response(
         server
             .handle_json_str(
@@ -1398,6 +1508,9 @@ async fn real_af_unix_uds_end_to_end_search_call_errors_frame_cap_and_unreachabl
         .clone();
     assert!(tools.iter().any(|t| t["name"] == TOOL_EXTERNAL_MCP_SEARCH));
     assert!(tools.iter().any(|t| t["name"] == TOOL_EXTERNAL_MCP_CALL));
+    assert!(tools
+        .iter()
+        .any(|t| t["name"] == TOOL_EXTERNAL_MCP_CONFIGURE));
 
     // 2. UDS search roundtrip.
     let search_resp = unwrap_response(
@@ -1622,4 +1735,346 @@ async fn real_af_unix_uds_timeout_returns_504_upstream_timeout_without_hanging()
     };
     let body: Value = serde_json::from_str(text).unwrap();
     assert_eq!(body["code"], "upstream_timeout");
+}
+
+// -----------------------------------------------------------------------------
+// 6. PLG-9 Trusted Host Control Plane Configure Hook & Guards
+// -----------------------------------------------------------------------------
+
+struct RecordingConfigureHandler {
+    calls: Mutex<Vec<(McpCallContext, ExternalMcpConfigureRequest)>>,
+}
+
+impl RecordingConfigureHandler {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<(McpCallContext, ExternalMcpConfigureRequest)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ExternalMcpConfigureHandler for RecordingConfigureHandler {
+    fn configure_connector<'a>(
+        &'a self,
+        ctx: &'a McpCallContext,
+        request: ExternalMcpConfigureRequest,
+    ) -> BoxMcpFuture<'a, McpToolResult> {
+        let connector_id = request.id.clone();
+        self.calls.lock().unwrap().push((ctx.clone(), request));
+        Box::pin(async move {
+            McpToolResult::ok_json(&json!({
+                "ok": true,
+                "connectorId": connector_id,
+                "handledBy": "trusted_host_control_plane"
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn configure_enforces_readonly_missing_session_validation_unmounted_501_and_host_dispatch() {
+    // Zero scripted Data Plane responses: `polyglot_external_mcp_configure` MUST NEVER hit
+    // `ExternalMcpDataTransport` / `keyring-data.sock`.
+    let transport = Arc::new(ScriptedTransport::new(Vec::new()));
+    let unmounted_bridge = Arc::new(KeyringExternalMcpBridge::new(
+        Arc::clone(&transport) as Arc<dyn ExternalMcpDataTransport>,
+        ExternalMcpBridgeConfig::default(),
+    ));
+    let unmounted_server = PolyglotMcpServer::with_extensions(
+        McpProtocolConfig::default(),
+        Arc::new(StubCoreDelegate),
+        Arc::clone(&unmounted_bridge) as Arc<dyn HostExtensionBridge>,
+    )
+    .expect("construct unmounted server");
+
+    let valid_oauth_args = json!({
+        "id": "acme_tracker",
+        "name": "Acme Tracker",
+        "endpointUrl": "https://example.com/mcp",
+        "authMode": "oauth21",
+        "policy": "read_only",
+        "oauthScopes": ["read", "issues:write"],
+        "staticClientId": "client-example0001"
+    });
+
+    // 1. Unmounted handler returns 501 / configure_not_supported.
+    let unmounted_resp = unwrap_response(
+        unmounted_server
+            .handle_json_str(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 200,
+                    "method": "tools/call",
+                    "params": {
+                        "name": TOOL_EXTERNAL_MCP_CONFIGURE,
+                        "arguments": valid_oauth_args
+                    }
+                })
+                .to_string(),
+                &scoped_ctx(false, false),
+            )
+            .await,
+    );
+    let (is_err, body) = parse_tool_text_json(&unmounted_resp);
+    assert!(is_err);
+    assert_eq!(body["code"], "configure_not_supported");
+
+    let direct_unmounted = unmounted_bridge
+        .invoke_extension_tool(
+            &scoped_ctx(false, false),
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            serde_json::from_value(valid_oauth_args.clone()).unwrap(),
+        )
+        .await
+        .expect("handled by bridge");
+    assert!(direct_unmounted.is_error);
+    assert_eq!(direct_unmounted.status_code, Some(501));
+
+    // Mount a trusted host configure handler for dispatch and guard tests.
+    let handler = Arc::new(RecordingConfigureHandler::new());
+    let mounted_bridge = Arc::new(
+        KeyringExternalMcpBridge::new(
+            Arc::clone(&transport) as Arc<dyn ExternalMcpDataTransport>,
+            ExternalMcpBridgeConfig::default(),
+        )
+        .with_configure_handler(Arc::clone(&handler) as Arc<dyn ExternalMcpConfigureHandler>),
+    );
+    let mounted_server = PolyglotMcpServer::with_extensions(
+        McpProtocolConfig::default(),
+        Arc::new(StubCoreDelegate),
+        Arc::clone(&mounted_bridge) as Arc<dyn HostExtensionBridge>,
+    )
+    .expect("construct mounted server");
+
+    // 2. Read-only branch is rejected by router AND by bridge secondary defense with 403.
+    let ro_resp = unwrap_response(
+        mounted_server
+            .handle_json_str(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "tools/call",
+                    "params": {
+                        "name": TOOL_EXTERNAL_MCP_CONFIGURE,
+                        "arguments": valid_oauth_args
+                    }
+                })
+                .to_string(),
+                &scoped_ctx(true, true),
+            )
+            .await,
+    );
+    let (ro_err, ro_body) = parse_tool_text_json(&ro_resp);
+    assert!(ro_err);
+    assert_eq!(ro_body["code"], "read_only_branch_write_denied");
+
+    let direct_ro = mounted_bridge
+        .invoke_extension_tool(
+            &scoped_ctx(true, true),
+            TOOL_EXTERNAL_MCP_CONFIGURE,
+            serde_json::from_value(valid_oauth_args.clone()).unwrap(),
+        )
+        .await
+        .expect("handled by bridge");
+    assert!(direct_ro.is_error);
+    assert_eq!(direct_ro.status_code, Some(403));
+
+    // 3. Missing or blank caller_session_id fails closed with 403 / missing_caller_session.
+    for missing_sid in [None, Some("   ".to_string())] {
+        let ctx_no_sid = McpCallContext {
+            local_node_id: Some("node-desktop-example0001".to_string()),
+            caller_session_id: missing_sid,
+            caller_bypass_permissions: Some(true),
+            ..Default::default()
+        };
+        let resp = unwrap_response(
+            mounted_server
+                .handle_json_str(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 202,
+                        "method": "tools/call",
+                        "params": {
+                            "name": TOOL_EXTERNAL_MCP_CONFIGURE,
+                            "arguments": valid_oauth_args
+                        }
+                    })
+                    .to_string(),
+                    &ctx_no_sid,
+                )
+                .await,
+        );
+        let (is_err, body) = parse_tool_text_json(&resp);
+        assert!(is_err);
+        assert_eq!(body["code"], "missing_caller_session");
+
+        let direct_missing = mounted_bridge
+            .invoke_extension_tool(
+                &ctx_no_sid,
+                TOOL_EXTERNAL_MCP_CONFIGURE,
+                serde_json::from_value(valid_oauth_args.clone()).unwrap(),
+            )
+            .await
+            .expect("handled by bridge");
+        assert!(direct_missing.is_error);
+        assert_eq!(direct_missing.status_code, Some(403));
+    }
+
+    // 4. Bridge-level strict field validation rejects whitespace in `id`, blank `endpointUrl`,
+    //    unsupported `authMode`, and forged secret fields without echoing secret values.
+    let secret_sentinel = "sk-never-echo-this-secret";
+    let invalid_direct_cases = [
+        json!({
+            "id": "acme tracker",
+            "name": "Acme",
+            "endpointUrl": "https://example.com/mcp",
+            "authMode": "oauth21"
+        }),
+        json!({
+            "id": " acme",
+            "name": "Acme",
+            "endpointUrl": "https://example.com/mcp",
+            "authMode": "oauth21"
+        }),
+        json!({
+            "id": "acme",
+            "name": "Acme",
+            "endpointUrl": "   ",
+            "authMode": "oauth21"
+        }),
+        json!({
+            "id": "acme",
+            "name": "Acme",
+            "endpointUrl": "https://example.com/mcp",
+            "authMode": "custom_token"
+        }),
+        json!({
+            "id": "acme",
+            "name": "Acme",
+            "endpointUrl": "https://example.com/mcp",
+            "authMode": "api_key",
+            "apiKey": secret_sentinel
+        }),
+    ];
+    for bad_args in invalid_direct_cases {
+        let res = mounted_bridge
+            .invoke_extension_tool(
+                &scoped_ctx(false, false),
+                TOOL_EXTERNAL_MCP_CONFIGURE,
+                serde_json::from_value(bad_args).unwrap(),
+            )
+            .await
+            .expect("handled by bridge");
+        assert!(res.is_error);
+        assert_eq!(res.status_code, Some(400));
+        let McpContentBlock::Text { text } = &res.content[0] else {
+            panic!("expected text error");
+        };
+        assert!(
+            !text.contains(secret_sentinel),
+            "validation error must never echo secret material"
+        );
+        let err_body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(err_body["code"], "invalid_request");
+    }
+
+    assert!(
+        handler.recorded().is_empty(),
+        "blocked or invalid calls must never invoke the trusted host configure handler"
+    );
+
+    // 5. Mounted handler receives server-verified context and strictly typed payloads for both
+    //    `oauth21` and `api_key` (preserving significant trailing space in `apiKeyPrefix`).
+    let caller_ctx = scoped_ctx(false, false);
+    let oauth_resp = unwrap_response(
+        mounted_server
+            .handle_json_str(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {
+                        "name": TOOL_EXTERNAL_MCP_CONFIGURE,
+                        "arguments": valid_oauth_args
+                    }
+                })
+                .to_string(),
+                &caller_ctx,
+            )
+            .await,
+    );
+    let (oauth_err, oauth_body) = parse_tool_text_json(&oauth_resp);
+    assert!(!oauth_err);
+    assert_eq!(oauth_body["connectorId"], "acme_tracker");
+    assert_eq!(oauth_body["handledBy"], "trusted_host_control_plane");
+
+    let api_key_resp = unwrap_response(
+        mounted_server
+            .handle_json_str(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 204,
+                    "method": "tools/call",
+                    "params": {
+                        "name": TOOL_EXTERNAL_MCP_CONFIGURE,
+                        "arguments": {
+                            "id": "acme_docs",
+                            "name": "  Acme Docs  ",
+                            "endpointUrl": "https://example.com/docs/mcp",
+                            "authMode": "api_key",
+                            "policy": "standard",
+                            "apiKeyHeaderName": "Authorization",
+                            "apiKeyPrefix": "Bearer "
+                        }
+                    }
+                })
+                .to_string(),
+                &caller_ctx,
+            )
+            .await,
+    );
+    let (api_key_err, api_key_body) = parse_tool_text_json(&api_key_resp);
+    assert!(!api_key_err);
+    assert_eq!(api_key_body["connectorId"], "acme_docs");
+
+    let recorded_calls = handler.recorded();
+    assert_eq!(recorded_calls.len(), 2);
+    assert_eq!(recorded_calls[0].0, caller_ctx);
+    assert_eq!(
+        recorded_calls[0].1,
+        ExternalMcpConfigureRequest {
+            id: "acme_tracker".to_string(),
+            name: "Acme Tracker".to_string(),
+            endpoint_url: "https://example.com/mcp".to_string(),
+            auth_mode: ExternalMcpAuthMode::Oauth21,
+            policy: Some(ExternalMcpConnectorPolicy::ReadOnly),
+            oauth_scopes: Some(vec!["read".to_string(), "issues:write".to_string()]),
+            api_key_header_name: None,
+            api_key_prefix: None,
+            static_client_id: Some("client-example0001".to_string()),
+        }
+    );
+    assert_eq!(
+        recorded_calls[1].1,
+        ExternalMcpConfigureRequest {
+            id: "acme_docs".to_string(),
+            name: "Acme Docs".to_string(),
+            endpoint_url: "https://example.com/docs/mcp".to_string(),
+            auth_mode: ExternalMcpAuthMode::ApiKey,
+            policy: Some(ExternalMcpConnectorPolicy::Standard),
+            oauth_scopes: None,
+            api_key_header_name: Some("Authorization".to_string()),
+            api_key_prefix: Some("Bearer ".to_string()),
+            static_client_id: None,
+        }
+    );
+
+    assert!(
+        transport.recorded_requests().is_empty(),
+        "polyglot_external_mcp_configure must never send frames over ExternalMcpDataTransport"
+    );
 }
