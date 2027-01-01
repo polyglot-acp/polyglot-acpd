@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::McpProtocolConfig;
 
-use super::extensions::standard_extension_tool_catalog;
+use super::extensions::standard_extension_tool_catalog_with_config;
 use super::types::{
     McpProtocolSpec, McpToolAnnotations, McpToolDefinition, POLYGLOT_APP_MCP_SERVER_NAME,
 };
@@ -928,7 +928,7 @@ pub fn build_protocol_spec(cfg: &McpProtocolConfig) -> McpProtocolSpec {
         default_protocol_version: cfg.default_protocol_version.clone(),
         instructions: build_initialize_instructions(cfg),
         core_tools: build_core_tool_definitions(cfg),
-        standard_extension_tools: standard_extension_tool_catalog(),
+        standard_extension_tools: standard_extension_tool_catalog_with_config(&cfg.external_mcp),
     }
 }
 

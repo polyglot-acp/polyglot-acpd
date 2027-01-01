@@ -8,8 +8,8 @@ mod runtime;
 
 pub use host_policy::HostPolicy;
 pub use runtime::{
-    BranchLimits, IdleReaperConfig, McpProtocolConfig, RuntimeConfig, RuntimeLimits,
-    TelemetryConfig, TimeoutBudget,
+    BranchLimits, ExternalMcpBridgeConfig, IdleReaperConfig, McpProtocolConfig, RuntimeConfig,
+    RuntimeLimits, TelemetryConfig, TimeoutBudget,
 };
 
 #[cfg(test)]
@@ -34,6 +34,10 @@ mod tests {
         assert_eq!(cfg.idle_reaper.idle_disconnect_ttl.as_secs(), 30 * 60);
         assert_eq!(cfg.idle_reaper.idle_evict_ttl.as_secs(), 60 * 60);
         assert_eq!(cfg.idle_reaper.max_recent_interventions, 64);
+        assert_eq!(cfg.mcp.external_mcp.default_search_limit, 10);
+        assert_eq!(cfg.mcp.external_mcp.max_search_limit, 100);
+        assert_eq!(cfg.mcp.external_mcp.request_timeout.as_secs(), 30);
+        assert_eq!(cfg.mcp.external_mcp.max_response_frame_bytes, 1024 * 1024);
     }
 
     #[test]
@@ -83,10 +87,10 @@ mod tests {
     }
 
     #[test]
-    fn polyglot_host_policy_derives_readonly_lists_from_mcp_catalogs_including_12_extensions() {
+    fn polyglot_host_policy_derives_readonly_lists_from_mcp_catalogs_including_14_extensions() {
         let pg = HostPolicy::polyglot();
         let ext_tools = crate::mcp::standard_extension_tool_catalog();
-        assert_eq!(ext_tools.len(), 12, "expected 12 standard extension tools");
+        assert_eq!(ext_tools.len(), 14, "expected 14 standard extension tools");
 
         let mut ro_count = 0usize;
         let mut mut_count = 0usize;
@@ -117,8 +121,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(ro_count, 4);
-        assert_eq!(mut_count, 8);
+        assert_eq!(ro_count, 5);
+        assert_eq!(mut_count, 9);
 
         // Explicit protocol exception for returning findings from a read-only side branch.
         assert!(pg.is_tool_allowed_in_readonly("polyglot_branch_return"));

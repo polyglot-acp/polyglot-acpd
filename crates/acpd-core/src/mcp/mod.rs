@@ -9,17 +9,31 @@
 
 pub mod delegate;
 pub mod extensions;
+pub mod keyring_bridge;
 pub mod registry;
 pub mod router;
 pub mod types;
 
-pub use delegate::{BoxMcpFuture, HostExtensionBridge, McpCoreDelegate, NoopHostExtensionBridge};
+pub use delegate::{
+    BoxMcpFuture, CompositeHostExtensionBridge, HostExtensionBridge, McpCoreDelegate,
+    NoopHostExtensionBridge,
+};
 pub use extensions::{
-    cot_visibility_extension_tool, kb_extension_tools, standard_extension_tool_catalog,
-    taxonomy_extension_tools, ui_mode_extension_tool, TOOL_KB_CONSOLIDATE, TOOL_KB_CRYSTALLIZE,
-    TOOL_KB_LINK_EDGE, TOOL_KB_READ, TOOL_KB_SEARCH, TOOL_SET_COT_VISIBILITY, TOOL_SET_UI_MODE,
-    TOOL_TAXONOMY_CATALOG, TOOL_TAXONOMY_COMPACT, TOOL_TAXONOMY_FILE_SESSION,
-    TOOL_TAXONOMY_LIST_SESSIONS, TOOL_TAXONOMY_UPSERT_FOLDER,
+    cot_visibility_extension_tool, external_mcp_additional_instructions,
+    external_mcp_extension_tools, external_mcp_extension_tools_with_config, kb_extension_tools,
+    standard_extension_tool_catalog, standard_extension_tool_catalog_with_config,
+    taxonomy_extension_tools, ui_mode_extension_tool, TOOL_EXTERNAL_MCP_CALL,
+    TOOL_EXTERNAL_MCP_SEARCH, TOOL_KB_CONSOLIDATE, TOOL_KB_CRYSTALLIZE, TOOL_KB_LINK_EDGE,
+    TOOL_KB_READ, TOOL_KB_SEARCH, TOOL_SET_COT_VISIBILITY, TOOL_SET_UI_MODE, TOOL_TAXONOMY_CATALOG,
+    TOOL_TAXONOMY_COMPACT, TOOL_TAXONOMY_FILE_SESSION, TOOL_TAXONOMY_LIST_SESSIONS,
+    TOOL_TAXONOMY_UPSERT_FOLDER,
+};
+pub use keyring_bridge::{
+    DenyAllApprovalProvider, ExternalMcpApprovalDecision, ExternalMcpApprovalProvider,
+    ExternalMcpDataTransport, KeyringApprovalChallenge, KeyringCallerContext,
+    KeyringExternalMcpBridge, SyncCallbackKeyringDataTransport, UdsKeyringDataTransport,
+    KEYRING_DATA_PLANE, KEYRING_OP_EXTERNAL_MCP_CALL, KEYRING_OP_EXTERNAL_MCP_SEARCH,
+    KEYRING_PROTOCOL_VERSION,
 };
 pub use registry::{
     build_core_tool_definitions, build_initialize_instructions, build_protocol_spec,

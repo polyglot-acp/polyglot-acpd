@@ -926,6 +926,63 @@ mod tests {
         assert_eq!(mounted_val["isCore"], false);
         assert_eq!(mounted_val["canonicalToolName"], "polyglot_set_ui_mode");
 
+        // PLG-8 external MCP extension tools are exported in protocol spec and strictly reject
+        // spoofed privilege/context fields through `additionalProperties: false`.
+        let ext_map = spec["spec"]["standardExtensionTools"]
+            .as_object()
+            .expect("standardExtensionTools object");
+        assert!(ext_map.contains_key("polyglot_external_mcp_search"));
+        assert!(ext_map.contains_key("polyglot_external_mcp_call"));
+
+        let ext_call_tool = CString::new("polyglot_external_mcp_call").unwrap();
+        let enabled_ext_mcp = CString::new(
+            json!(["polyglot_external_mcp_search", "polyglot_external_mcp_call"]).to_string(),
+        )
+        .unwrap();
+        let valid_ext_call_args = CString::new(
+            json!({
+                "connectorId": "acme_tracker",
+                "toolName": "list_tickets",
+                "arguments": { "limit": 5 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let valid_ext_call_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_with_extensions_json(
+                ext_call_tool.as_ptr(),
+                valid_ext_call_args.as_ptr(),
+                enabled_ext_mcp.as_ptr(),
+            ))
+        };
+        let valid_ext_call_val: Value = serde_json::from_str(&valid_ext_call_str).unwrap();
+        assert_eq!(valid_ext_call_val["ok"], true);
+        assert_eq!(
+            valid_ext_call_val["canonicalToolName"],
+            "polyglot_external_mcp_call"
+        );
+
+        let spoofed_ext_call_args = CString::new(
+            json!({
+                "connectorId": "acme_tracker",
+                "toolName": "delete_ticket",
+                "bypassPermissions": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let spoofed_ext_call_str = unsafe {
+            take_c_string(acpd_mcp_validate_tool_call_with_extensions_json(
+                ext_call_tool.as_ptr(),
+                spoofed_ext_call_args.as_ptr(),
+                enabled_ext_mcp.as_ptr(),
+            ))
+        };
+        let spoofed_ext_call_val: Value = serde_json::from_str(&spoofed_ext_call_str).unwrap();
+        assert_eq!(spoofed_ext_call_val["ok"], false);
+        assert_eq!(spoofed_ext_call_val["code"], -32602);
+        assert_eq!(spoofed_ext_call_val["field"], "bypassPermissions");
+
         // Invalid UTF-8 input returns structured error with JSON-RPC code -32602.
         let invalid_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
         let utf8_err_str = unsafe {

@@ -11,8 +11,10 @@
 //! - **Downstream callees:** Host-provided implementations in Desktop (`polyglot/app`), Mobile
 //!   (`polyglot-mobile`), headless `acpd-daemon`, or third-party SDK embedders.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -80,5 +82,90 @@ impl HostExtensionBridge for NoopHostExtensionBridge {
         _arguments: Map<String, Value>,
     ) -> BoxMcpFuture<'a, Option<McpToolResult>> {
         Box::pin(async { None })
+    }
+}
+
+/// Composes multiple independent [`HostExtensionBridge`] instances into one unified bridge (`PLG-8`).
+///
+/// Origin: Enables hosts to mount UI/Taxonomy/Knowledge Base extensions alongside the external MCP
+/// keyring bridge (`KeyringExternalMcpBridge`) without coupling their implementations.
+/// Purpose / invariant: Aggregates all declared extension tool definitions in registration order
+/// (allowing [`crate::mcp::McpToolRegistry`] to reject name collisions deterministically) and
+/// routes each `tools/call` strictly to the bridge that declared that tool name.
+#[derive(Default)]
+pub struct CompositeHostExtensionBridge {
+    bridges: Vec<Arc<dyn HostExtensionBridge>>,
+    routes: BTreeMap<String, usize>,
+}
+
+impl CompositeHostExtensionBridge {
+    /// Creates a composite bridge from an ordered list of child extension bridges.
+    pub fn new(bridges: Vec<Arc<dyn HostExtensionBridge>>) -> Self {
+        let mut composite = Self::default();
+        for bridge in bridges {
+            composite.push(bridge);
+        }
+        composite
+    }
+
+    /// Appends a child [`HostExtensionBridge`] and indexes its declared tool names for routing.
+    pub fn push(&mut self, bridge: Arc<dyn HostExtensionBridge>) {
+        let idx = self.bridges.len();
+        for tool in bridge.extension_tools() {
+            let key = tool.name.trim().to_string();
+            if !key.is_empty() {
+                self.routes.entry(key).or_insert(idx);
+            }
+        }
+        self.bridges.push(bridge);
+    }
+
+    /// Builder-style variant of [`Self::push`].
+    pub fn with_bridge(mut self, bridge: Arc<dyn HostExtensionBridge>) -> Self {
+        self.push(bridge);
+        self
+    }
+}
+
+impl HostExtensionBridge for CompositeHostExtensionBridge {
+    fn extension_tools(&self) -> Vec<McpToolDefinition> {
+        let mut out = Vec::new();
+        for bridge in &self.bridges {
+            out.extend(bridge.extension_tools());
+        }
+        out
+    }
+
+    fn additional_instructions(&self) -> Option<String> {
+        let mut sections = Vec::new();
+        for bridge in &self.bridges {
+            if let Some(extra) = bridge.additional_instructions() {
+                let trimmed = extra.trim();
+                if !trimmed.is_empty() {
+                    sections.push(trimmed.to_string());
+                }
+            }
+        }
+        if sections.is_empty() {
+            None
+        } else {
+            Some(sections.join("\n\n"))
+        }
+    }
+
+    fn invoke_extension_tool<'a>(
+        &'a self,
+        ctx: &'a McpCallContext,
+        tool_name: &'a str,
+        arguments: Map<String, Value>,
+    ) -> BoxMcpFuture<'a, Option<McpToolResult>> {
+        let trimmed = tool_name.trim();
+        let Some(&idx) = self.routes.get(trimmed) else {
+            return Box::pin(async { None });
+        };
+        let Some(bridge) = self.bridges.get(idx) else {
+            return Box::pin(async { None });
+        };
+        bridge.invoke_extension_tool(ctx, trimmed, arguments)
     }
 }

@@ -169,6 +169,41 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Operational bounds for the external MCP keyring Data Plane bridge (`PLG-8`, `AGENTS.md §3`).
+///
+/// Centralizes search pagination defaults/caps, Data Plane RPC timeouts, and NDJSON response frame
+/// memory ceilings so hosts and tests can tune or override them without scattered magic constants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMcpBridgeConfig {
+    /// Default number of tool descriptors returned by `polyglot_external_mcp_search` when the
+    /// caller omits `limit` (keeps on-demand tool discovery compact inside the model context).
+    pub default_search_limit: usize,
+    /// Hard upper bound for `polyglot_external_mcp_search.limit`, aligned with
+    /// `keyring-protocol-v1.schema.json` (`SearchToolsPayload.limit.maximum = 100`).
+    pub max_search_limit: usize,
+    /// End-to-end timeout applied to a single Data Plane request (`external_mcp.search` or
+    /// `external_mcp.call`), covering local IPC plus remote MCP upstream execution and OAuth refresh.
+    pub request_timeout: Duration,
+    /// Maximum UTF-8 byte length accepted for a single NDJSON response line from the keyring
+    /// Data Plane (1 MiB, matching `keyring-daemon`'s `MAX_NDJSON_FRAME_BYTES` OOM protection).
+    pub max_response_frame_bytes: usize,
+    /// Fallback non-empty `CallerContext.nodeId` used when [`crate::mcp::McpCallContext::local_node_id`]
+    /// is unset (`keyring-protocol-v1.schema.json` requires `nodeId.minLength >= 1`).
+    pub default_node_id: String,
+}
+
+impl Default for ExternalMcpBridgeConfig {
+    fn default() -> Self {
+        Self {
+            default_search_limit: 10,
+            max_search_limit: 100,
+            request_timeout: Duration::from_secs(30),
+            max_response_frame_bytes: 1024 * 1024,
+            default_node_id: "local".to_string(),
+        }
+    }
+}
+
 /// Standardized `polyglot_app` MCP protocol operational knobs (`ADR 0005`, `AGENTS.md §3`).
 ///
 /// Centralizes timeout clamps, short-probe guidance thresholds, and bounded transcript/diff
@@ -221,6 +256,8 @@ pub struct McpProtocolConfig {
     pub diff_default_max_chars: u32,
     /// Maximum `maxCharsPerDiff` accepted by `polyglot_read_session_diffs`.
     pub diff_max_chars: u32,
+    /// Operational bounds for the opt-in external MCP keyring Data Plane bridge (`PLG-8`).
+    pub external_mcp: ExternalMcpBridgeConfig,
 }
 
 impl Default for McpProtocolConfig {
@@ -251,6 +288,7 @@ impl Default for McpProtocolConfig {
             diff_min_chars: 256,
             diff_default_max_chars: 6_000,
             diff_max_chars: 24_000,
+            external_mcp: ExternalMcpBridgeConfig::default(),
         }
     }
 }
