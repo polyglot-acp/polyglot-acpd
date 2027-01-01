@@ -3,7 +3,7 @@
 //! - **Windows:** Assigns each child process to an anonymous Win32 Job Object configured with
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and an associated I/O Completion Port (IOCP), spawns
 //!   with `CREATE_NO_WINDOW`, and on `kill_tree()` explicitly calls `TerminateJobObject` and waits
-//!   (bounded) for `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` / `ActiveProcesses == 0` so grandchildren
+//!   (bounded) for `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` on the IOCP so grandchildren
 //!   (`dart.bat`/`npx` -> `cmd.exe` -> child) release CWD and file handles before return.
 //! - **Unix:** Places each child into its own process group (`setpgid(0, 0)`) and tears down the
 //!   entire process group via `killpg` on kill/drop.
@@ -149,7 +149,8 @@ fn resolve_candidate_file(candidate: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Bounded wall-clock wait for Win32 Job Object descendant termination (`ActiveProcesses == 0`).
+/// Bounded wall-clock wait for Win32 Job Object descendant termination
+/// (`JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` via IOCP).
 /// Combined with [`CHILD_WAIT_TIMEOUT`] (`1s`), keeps total `kill_tree()` <= `4s`, strictly
 /// below the client teardown RPC timeout (`5s`) and engine `shutdown_teardown_join` (`6s`).
 #[cfg(windows)]
@@ -157,6 +158,19 @@ const WIN32_JOB_TERMINATE_WAIT_TIMEOUT: std::time::Duration = std::time::Duratio
 
 /// Bounded wall-clock wait for direct child exit after kill signal / job termination.
 const CHILD_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Deterministic outcome reported by [`JobObjectGuard::terminate_and_wait`].
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobDrainOutcome {
+    /// Kernel posted `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` on the job's IOCP before the deadline.
+    Drained,
+    /// Deadline elapsed or `GetQueuedCompletionStatus` failed before observing
+    /// `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`.
+    TimedOutOrIocpError,
+    /// No IOCP was associated with the Job Object; `TerminateJobObject` was issued without waiting.
+    NoIocp,
+}
 
 #[cfg(windows)]
 struct JobObjectGuard {
@@ -246,95 +260,61 @@ impl JobObjectGuard {
         Some(Self { handle: job, iocp })
     }
 
-    fn active_processes(&self) -> Option<u32> {
-        use std::mem::{size_of, zeroed};
-        use windows_sys::Win32::System::JobObjects::{
-            JobObjectBasicAccountingInformation, QueryInformationJobObject,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        };
-
-        if self.handle.is_null() {
-            return Some(0);
-        }
-        // SAFETY: Zero-initializing POD Win32 struct.
-        let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-        // SAFETY: Valid job handle and matching output struct pointer/size.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                self.handle,
-                JobObjectBasicAccountingInformation,
-                (&mut acct as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok != 0 {
-            Some(acct.ActiveProcesses)
-        } else {
-            None
-        }
-    }
-
     /// Explicitly terminates all processes in the Job Object and waits (bounded by `timeout`)
-    /// until the kernel reports `ActiveProcesses == 0` via IOCP / accounting query.
-    fn terminate_and_wait(self, timeout: std::time::Duration) {
-        use std::time::{Duration, Instant};
+    /// strictly for `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` on the associated IOCP.
+    ///
+    /// Note: `TerminateJobObject` synchronously zeroes `ActiveProcesses` in job accounting
+    /// *before* member processes finish kernel handle-table teardown (including CWD directory
+    /// handles). Only `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` on the IOCP guarantees that every
+    /// member process has completed exit rundown.
+    fn terminate_and_wait(self, timeout: std::time::Duration) -> JobDrainOutcome {
+        use std::time::Instant;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO;
         use windows_sys::Win32::System::IO::GetQueuedCompletionStatus;
 
         if self.handle.is_null() {
-            return;
+            return JobDrainOutcome::Drained;
         }
         // SAFETY: Valid job handle; terminates every direct and descendant process in the job.
         let _ = unsafe { TerminateJobObject(self.handle, 1) };
 
-        if self.active_processes() == Some(0) {
-            return;
+        if self.iocp.is_null() {
+            tracing::warn!(
+                "Win32 Job Object has no associated IOCP; TerminateJobObject issued without waiting for JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO"
+            );
+            return JobDrainOutcome::NoIocp;
         }
 
         let deadline = Instant::now() + timeout;
-        if !self.iocp.is_null() {
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let timeout_ms = remaining.as_millis().min(u32::MAX as u128).max(1) as u32;
-                let mut msg_id: u32 = 0;
-                let mut key: usize = 0;
-                let mut overlapped: *mut windows_sys::Win32::System::IO::OVERLAPPED =
-                    std::ptr::null_mut();
-                // SAFETY: Valid IOCP handle and stack-allocated output pointers.
-                let ok = unsafe {
-                    GetQueuedCompletionStatus(
-                        self.iocp,
-                        &mut msg_id,
-                        &mut key,
-                        &mut overlapped,
-                        timeout_ms,
-                    )
-                };
-                if ok == 0 {
-                    // Timeout or IOCP error; exit bounded.
-                    break;
-                }
-                if (msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && key == self.handle as usize)
-                    || self.active_processes() == Some(0)
-                {
-                    break;
-                }
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return JobDrainOutcome::TimedOutOrIocpError;
             }
-        } else {
-            // Fallback only if IOCP creation/association failed.
-            while Instant::now() < deadline {
-                if self.active_processes() == Some(0) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            let timeout_ms = remaining.as_millis().min(u32::MAX as u128).max(1) as u32;
+            let mut msg_id: u32 = 0;
+            let mut key: usize = 0;
+            let mut overlapped: *mut windows_sys::Win32::System::IO::OVERLAPPED =
+                std::ptr::null_mut();
+            // SAFETY: Valid IOCP handle and stack-allocated output pointers.
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    self.iocp,
+                    &mut msg_id,
+                    &mut key,
+                    &mut overlapped,
+                    timeout_ms,
+                )
+            };
+            if ok == 0 {
+                return JobDrainOutcome::TimedOutOrIocpError;
+            }
+            if msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && key == self.handle as usize {
+                return JobDrainOutcome::Drained;
             }
         }
-        // `self` drops here, closing both `handle` and `iocp`.
+        // `self` drops on every return path, closing both `handle` and `iocp`.
     }
 }
 
@@ -473,7 +453,13 @@ impl ManagedChild {
         {
             if let Some(job) = self.job.take() {
                 let _ = tokio::task::spawn_blocking(move || {
-                    job.terminate_and_wait(WIN32_JOB_TERMINATE_WAIT_TIMEOUT);
+                    let outcome = job.terminate_and_wait(WIN32_JOB_TERMINATE_WAIT_TIMEOUT);
+                    if outcome == JobDrainOutcome::TimedOutOrIocpError {
+                        tracing::warn!(
+                            timeout_ms = WIN32_JOB_TERMINATE_WAIT_TIMEOUT.as_millis() as u64,
+                            "timed out waiting for Win32 Job Object JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO"
+                        );
+                    }
                 })
                 .await;
             }
@@ -810,5 +796,151 @@ mod tests {
                 )
             });
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win32_terminate_and_wait_signals_all_member_process_handles() {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicProcessIdList, QueryInformationJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+
+        #[repr(C)]
+        struct JobProcessIdListBuf {
+            header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+            extra_pids: [usize; 63],
+        }
+
+        struct OwnedHandles(Vec<(u32, HANDLE)>);
+        impl Drop for OwnedHandles {
+            fn drop(&mut self) {
+                for (_, handle) in self.0.drain(..) {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            std::mem::offset_of!(JobProcessIdListBuf, extra_pids),
+            size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>(),
+            "JobProcessIdListBuf must have contiguous ProcessIdList storage"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "acpd_win32_job_member_handles_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let mut child = spawn_test_grandchild(&tmp)
+            .await
+            .expect("spawn grandchild tree");
+        let job = child
+            .job
+            .take()
+            .expect("Windows child must be assigned to a Job Object");
+
+        // Snapshot live member PIDs and open SYNCHRONIZE handles in test code ONLY before
+        // TerminateJobObject clears JobObjectBasicProcessIdList.
+        let mut buf: JobProcessIdListBuf = unsafe { zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.handle,
+                JobObjectBasicProcessIdList,
+                (&mut buf as *mut JobProcessIdListBuf).cast(),
+                size_of::<JobProcessIdListBuf>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok, 0,
+            "QueryInformationJobObject(JobObjectBasicProcessIdList) failed"
+        );
+
+        let count = buf.header.NumberOfProcessIdsInList as usize;
+        assert!(
+            count >= 2,
+            "expected direct child plus at least one descendant in Job Object, got {count}"
+        );
+        let mut pids = Vec::with_capacity(count);
+        pids.push(buf.header.ProcessIdList[0] as u32);
+        for pid in &buf.extra_pids[..count - 1] {
+            pids.push(*pid as u32);
+        }
+
+        let mut member_handles = OwnedHandles(Vec::with_capacity(pids.len()));
+        for pid in pids {
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(
+                !handle.is_null(),
+                "OpenProcess(PROCESS_SYNCHRONIZE) failed for live job member pid {pid}"
+            );
+            member_handles.0.push((pid, handle));
+        }
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            job.terminate_and_wait(WIN32_JOB_TERMINATE_WAIT_TIMEOUT)
+        })
+        .await
+        .expect("terminate_and_wait task panicked");
+        assert_eq!(
+            outcome,
+            JobDrainOutcome::Drained,
+            "terminate_and_wait must observe JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO"
+        );
+
+        for &(pid, handle) in &member_handles.0 {
+            let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
+            assert_eq!(
+                wait_rc, WAIT_OBJECT_0,
+                "job member pid {pid} was not signaled immediately upon terminate_and_wait return (wait_rc={wait_rc})"
+            );
+        }
+        drop(member_handles);
+
+        let _ = child.wait().await;
+        std::fs::remove_dir_all(&tmp).expect("immediate remove_dir_all after terminate_and_wait");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win32_terminate_and_wait_drains_already_exited_child_deterministically() {
+        // Block the child on stdin EOF so AssignProcessToJobObject is guaranteed to succeed
+        // before the child exits naturally (no timing races or sleeps).
+        let mut child = ManagedChild::spawn(&SpawnConfig {
+            command: "cmd.exe".to_string(),
+            args: vec!["/d".to_string(), "/c".to_string(), "set /p _=".to_string()],
+            working_dir: None,
+            env: BTreeMap::new(),
+            fallback_search_paths: vec![],
+        })
+        .expect("spawn cmd.exe waiting on stdin EOF");
+
+        let job = child
+            .job
+            .take()
+            .expect("Windows child must be assigned to a Job Object while stdin is open");
+
+        // Close stdin so the child exits naturally BEFORE terminate_and_wait is called.
+        drop(child.take_stdin());
+        let _ = child.wait().await;
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            job.terminate_and_wait(WIN32_JOB_TERMINATE_WAIT_TIMEOUT)
+        })
+        .await
+        .expect("terminate_and_wait task panicked");
+        assert_eq!(
+            outcome,
+            JobDrainOutcome::Drained,
+            "already-exited job must deterministically drain queued JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO"
+        );
     }
 }
