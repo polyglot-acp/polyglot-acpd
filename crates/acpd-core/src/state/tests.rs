@@ -1964,3 +1964,97 @@ fn subagent_regression_guards_tool_id_collisions_running_survival_and_mainline_r
         SubagentStatus::Failed
     );
 }
+
+#[test]
+fn inferred_agy_subagent_metadata_stamps_role_without_breaking_turn_settlement() {
+    use crate::hub::SubagentStatus;
+    use crate::providers::agy::{normalize_flat_subagent_update, AgySubagentCorrelator};
+
+    let t0 = "2027-01-01T03:00:00Z";
+    let t1 = "2027-01-01T03:00:01Z";
+    let t2 = "2027-01-01T03:00:02Z";
+    let mut state = SessionState::new(
+        "sess-agy-meta",
+        None,
+        None,
+        "/workspace/demo-app",
+        "agy",
+        "AGY Meta",
+        t0,
+    );
+    state.apply_user_prompt("Audit PLG-23", t0, false, None, None, None);
+
+    let mut corr = AgySubagentCorrelator::new();
+    let mut parent_tc = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_parent_spawn",
+        "name": "invoke_subagent",
+        "title": "Run invoke_subagent",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "Role": "PLG-23 Client Auditor",
+            "TypeName": "research",
+            "Prompt": "Verify Desktop subagent contract"
+        }
+    }));
+    normalize_flat_subagent_update(&mut parent_tc);
+    assert!(corr.correlate_update(&parent_tc).is_none());
+    state.apply_update(&parent_tc, t1);
+
+    let mut child_tc = parse_session_update(&serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "449a4fe6-841f-4972-971b-66ec155dee50:call_1",
+        "title": "git log -n 5 --oneline",
+        "kind": "execute",
+        "status": "completed"
+    }));
+    normalize_flat_subagent_update(&mut child_tc);
+    let meta = corr
+        .correlate_update(&child_tc)
+        .expect("single pending invoke_subagent must bind to child UUID");
+    state.apply_update(&child_tc, t1);
+    let updated_before_meta = state.header.updated_at.clone();
+    let meta_op = state.apply_inferred_subagent_metadata(
+        &meta.subagent_id,
+        meta.title.as_deref(),
+        meta.description.as_deref(),
+        meta.parent_tool_call_id.as_deref(),
+        t2,
+    );
+    assert!(matches!(
+        meta_op,
+        Some(TranscriptDeltaOp::SubagentsReplace { .. })
+    ));
+    assert_eq!(
+        state.header.updated_at, updated_before_meta,
+        "inferred metadata must never bump header.updated_at"
+    );
+
+    // Must still settle on parent EndTurn because AGY subagents are inferred, not explicit.
+    state.apply_turn_result(
+        &SessionPromptResult {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            meta: None,
+        },
+        t2,
+        Some(500),
+    );
+    let rec = state
+        .subagents
+        .iter()
+        .find(|s| s.id == "449a4fe6-841f-4972-971b-66ec155dee50")
+        .expect("subagent record");
+    assert_eq!(rec.title.as_deref(), Some("PLG-23 Client Auditor"));
+    assert_eq!(
+        rec.description.as_deref(),
+        Some("research · Verify Desktop subagent contract")
+    );
+    assert_eq!(
+        rec.parent_tool_call_id.as_deref(),
+        Some("call_parent_spawn")
+    );
+    assert_eq!(rec.status, SubagentStatus::Completed);
+    assert_eq!(rec.entry_count, 1);
+}

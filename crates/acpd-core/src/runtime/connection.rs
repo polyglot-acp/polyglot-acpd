@@ -717,6 +717,9 @@ impl AcpdEngine {
     ) {
         let engine = self.clone();
         tokio::spawn(async move {
+            let mut agy_subagent_correlator = crate::providers::agy::AgySubagentCorrelator::new();
+            let mut agy_correlator_seeded = false;
+            let mut last_seen_turn_gen: u64 = 0;
             while let Some(ev) = events.recv().await {
                 match ev {
                     PeerEvent::Notification { method, params } => {
@@ -811,6 +814,31 @@ impl AcpdEngine {
                                     {
                                         continue;
                                     }
+                                    let agy_subagent_meta = if manifest.provider_kind
+                                        == crate::hub::AgentProviderKind::Antigravity
+                                        && matches!(
+                                            parsed,
+                                            crate::acp::ParsedSessionUpdate::ToolCall { .. }
+                                                | crate::acp::ParsedSessionUpdate::ToolCallUpdate { .. }
+                                        ) {
+                                        if !agy_correlator_seeded {
+                                            agy_subagent_correlator.seed_known_subagents(
+                                                sess.state.subagents.iter().map(|s| s.id.as_str()),
+                                            );
+                                            last_seen_turn_gen = sess.active_turn_gen;
+                                            agy_correlator_seeded = true;
+                                        } else if sess.active_turn_gen != last_seen_turn_gen {
+                                            if !sess.state.subagents.iter().any(|s| {
+                                                s.status == crate::hub::SubagentStatus::Running
+                                            }) {
+                                                agy_subagent_correlator.clear_pending();
+                                            }
+                                            last_seen_turn_gen = sess.active_turn_gen;
+                                        }
+                                        agy_subagent_correlator.correlate_update(&parsed)
+                                    } else {
+                                        None
+                                    };
                                     sess.last_update_tick = sess.last_update_tick.wrapping_add(1);
                                     if let crate::acp::ParsedSessionUpdate::UsageUpdate {
                                         turn_usage: Some(ref tu),
@@ -1006,6 +1034,19 @@ impl AcpdEngine {
                                             &manifest.config_slots,
                                             &now,
                                         ));
+                                        if let Some(meta) = agy_subagent_meta {
+                                            if let Some(sub_op) =
+                                                sess.state.apply_inferred_subagent_metadata(
+                                                    &meta.subagent_id,
+                                                    meta.title.as_deref(),
+                                                    meta.description.as_deref(),
+                                                    meta.parent_tool_call_id.as_deref(),
+                                                    &now,
+                                                )
+                                            {
+                                                ops.push(sub_op);
+                                            }
+                                        }
                                     }
                                     if matches!(
                                         parsed,
