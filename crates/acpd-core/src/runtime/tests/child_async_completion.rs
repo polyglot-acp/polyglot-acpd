@@ -3448,3 +3448,195 @@ async fn mid_turn_auto_compaction_empty_force_interrupt_escalation_interrupts_an
     assert_eq!(arr_len(&parent_snap.payload["backgroundTasks"]), 0);
     engine.shutdown().await;
 }
+
+/// Regression: When a parent creates a child with `notifyParentOnComplete: true` (via explicit
+/// `session.create` + delegated first turn or implicit `orchestration.send_to_session`),
+/// subsequent human-initiated turns (`prompt.send` with no `sourceSessionId` and no explicit
+/// `notifyParentOnComplete`) MUST still emit `orchestration.child_completed` for UI updates,
+/// MUST set `notifyParentOnComplete: false`, and MUST NOT wake the parent LLM; later delegated
+/// turns carrying `sourceSessionId` continue to wake the parent as configured.
+#[tokio::test]
+async fn non_delegated_human_followup_emits_child_completed_without_waking_parent() {
+    let mut cx = Cx::new(None).await;
+    // ACP allocation order:
+    // - acp-1: child-sticky (4 turns: delegated #1, human #2, delegated prompt.send #3, send_to_session #4)
+    // - acp-2: parent-sticky (3 wakeups: after child turn #1, #3, #4 — NEVER after human turn #2)
+    // - acp-3: implicit child via send_to_session (2 turns: delegated #1, human #2)
+    let f = &cx.factory;
+    f.push_imm("acp-1", "Initial delegated answer.").await;
+    f.push_imm("acp-1", "Human follow-up answer.").await;
+    f.push_imm("acp-1", "Delegated default-wakeup answer.")
+        .await;
+    f.push_imm("acp-1", "Delegated explicit-wakeup answer.")
+        .await;
+    f.push_imm("acp-2", "Parent ack 1.").await;
+    f.push_imm("acp-2", "Parent ack 3.").await;
+    f.push_imm("acp-2", "Parent ack 4.").await;
+    f.push_imm("acp-2", "Parent ack implicit 1.").await;
+    f.push_imm("acp-3", "Implicit child delegated answer.")
+        .await;
+    f.push_imm("acp-3", "Implicit child human answer.").await;
+
+    cx.hydrate("parent-sticky", "Sticky Guard Parent").await;
+    let _ = cx.wait_ack("hyd-parent-sticky").await;
+
+    // 1. Create child with session-level `notifyParentOnComplete: true`, then send initial
+    //    delegated prompt with `sourceSessionId` (omitting per-turn `notifyParentOnComplete`
+    //    so it exercises session-default inheritance).
+    cx.send(
+        "mk-child-sticky",
+        "session.create",
+        json!({
+            "sessionId": "child-sticky",
+            "title": "Sticky Guard Child",
+            "workspacePath": "/repo",
+            "agentId": "agy",
+            "parentSessionId": "parent-sticky",
+            "parentNodeId": "node-desktop-1",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("mk-child-sticky").await;
+
+    let (stop_tx, collector) = spawn_child_completed_collector(&cx.engine);
+
+    cx.send(
+        "p-delegated-1",
+        "prompt.send",
+        json!({
+            "sessionId": "child-sticky",
+            "prompt": "Initial delegated task",
+            "sourceSessionId": "parent-sticky",
+            "sourceNodeId": "node-desktop-1"
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("p-delegated-1").await;
+    let ev1 = cx.wait_child_completed("child-sticky").await;
+    assert_eq!(ev1.payload["status"], "completed");
+    assert_eq!(ev1.payload["notifyParentOnComplete"], true);
+    assert_eq!(ev1.payload["summary"], "Initial delegated answer.");
+    cx.wait_idle("parent-sticky").await;
+    assert_eq!(cx.factory.prompts_for("acp-2").await.len(), 1);
+    let parent_updated_after_turn1 = cx
+        .snapshot("sub-parent-after-1", "parent-sticky")
+        .await
+        .payload["header"]["updatedAt"]
+        .as_str()
+        .map(str::to_string);
+
+    // 2. Human enters child UI directly and sends a non-delegated `prompt.send` (no
+    //    `sourceSessionId`, no `notifyParentOnComplete`): MUST still emit
+    //    `orchestration.child_completed`, MUST carry `notifyParentOnComplete: false`, and
+    //    MUST NOT wake `parent-sticky`.
+    cx.prompt("p-human-2", "child-sticky", "Human direct question")
+        .await;
+    let _ = cx.wait_ack("p-human-2").await;
+    let ev2 = cx.wait_child_completed("child-sticky").await;
+    assert_eq!(ev2.payload["parentSessionId"], "parent-sticky");
+    assert_eq!(ev2.payload["status"], "completed");
+    assert_eq!(
+        ev2.payload["notifyParentOnComplete"], false,
+        "non-delegated human turn must not wake parent even when session notifyParentOnComplete=true"
+    );
+    assert_eq!(ev2.payload["summary"], "Human follow-up answer.");
+    cx.wait_bg_empty("parent-sticky").await;
+
+    let parent_snap_after_human = cx.snapshot("sub-parent-after-2", "parent-sticky").await;
+    assert_eq!(parent_snap_after_human.payload["header"]["status"], "idle");
+    assert_eq!(
+        parent_snap_after_human.payload["header"]["updatedAt"].as_str(),
+        parent_updated_after_turn1.as_deref(),
+        "non-delegated child completion must not wake parent or advance parent updatedAt"
+    );
+    assert_eq!(
+        cx.factory.prompts_for("acp-2").await.len(),
+        1,
+        "parent LLM must not receive a wakeup turn from human chat in child"
+    );
+    assert_eq!(
+        parent_snap_after_human.payload["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "child_completion")
+            .count(),
+        1
+    );
+
+    // 3. Parent delegates again via `prompt.send` with `sourceSessionId` (inheriting session
+    //    default `true`) -> MUST wake parent again.
+    cx.send(
+        "p-delegated-3",
+        "prompt.send",
+        json!({
+            "sessionId": "child-sticky",
+            "prompt": "Second delegated task via prompt.send",
+            "sourceSessionId": "parent-sticky",
+            "sourceNodeId": "node-desktop-1"
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("p-delegated-3").await;
+    let ev3 = cx.wait_child_completed("child-sticky").await;
+    assert_eq!(ev3.payload["status"], "completed");
+    assert_eq!(ev3.payload["notifyParentOnComplete"], true);
+    assert_eq!(ev3.payload["summary"], "Delegated default-wakeup answer.");
+    cx.wait_idle("parent-sticky").await;
+    assert_eq!(cx.factory.prompts_for("acp-2").await.len(), 2);
+
+    // 4. Parent delegates via `orchestration.send_to_session` with explicit `notifyParentOnComplete: true`.
+    cx.send(
+        "p-delegated-4",
+        "orchestration.send_to_session",
+        json!({
+            "callerNodeId": "node-desktop-1",
+            "callerSessionId": "parent-sticky",
+            "sessionId": "child-sticky",
+            "prompt": "Third delegated task via send_to_session",
+            "notifyParentOnComplete": true
+        }),
+    )
+    .await;
+    let _ = cx.wait_ack("p-delegated-4").await;
+    let ev4 = cx.wait_child_completed("child-sticky").await;
+    assert_eq!(ev4.payload["status"], "completed");
+    assert_eq!(ev4.payload["notifyParentOnComplete"], true);
+    assert_eq!(ev4.payload["summary"], "Delegated explicit-wakeup answer.");
+    cx.wait_idle("parent-sticky").await;
+    assert_eq!(cx.factory.prompts_for("acp-2").await.len(), 3);
+
+    // 5. Implicit child created via `orchestration.send_to_session(..., notifyParentOnComplete: true)`
+    //    wakes parent on Turn 1, then does NOT wake parent on a subsequent direct human prompt.
+    let implicit_child = cx
+        .dispatch_child(
+            "disp-implicit-sticky",
+            "parent-sticky",
+            "Implicit delegated work",
+            Some(true),
+        )
+        .await;
+    let ev_imp_1 = cx.wait_child_completed(&implicit_child).await;
+    assert_eq!(ev_imp_1.payload["notifyParentOnComplete"], true);
+    cx.wait_idle("parent-sticky").await;
+    assert_eq!(cx.factory.prompts_for("acp-2").await.len(), 4);
+
+    cx.prompt(
+        "p-imp-human",
+        &implicit_child,
+        "Human chat on implicit child",
+    )
+    .await;
+    let _ = cx.wait_ack("p-imp-human").await;
+    let ev_imp_2 = cx.wait_child_completed(&implicit_child).await;
+    assert_eq!(ev_imp_2.payload["status"], "completed");
+    assert_eq!(ev_imp_2.payload["notifyParentOnComplete"], false);
+    cx.wait_bg_empty("parent-sticky").await;
+    assert_eq!(cx.factory.prompts_for("acp-2").await.len(), 4);
+
+    let _ = stop_tx.send(());
+    let collected = collector.await.expect("collector");
+    assert_eq!(collected.len(), 6);
+    cx.shutdown().await;
+}

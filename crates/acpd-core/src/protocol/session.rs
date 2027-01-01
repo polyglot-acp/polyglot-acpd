@@ -76,7 +76,7 @@ pub struct PromptSendRequest {
     /// Orchestration caller appends ancestor session IDs for cycle detection; engine validates it read-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegation_chain: Vec<String>,
-    /// Caller optionally authorizes parent LLM auto-wakeup on `orchestration.child_completed` (`TD-002a`); engine inherits the session default when `None`.
+    /// Caller optionally authorizes parent LLM auto-wakeup on delegated `orchestration.child_completed` turns (`TD-002a`); engine inherits the session default when `None` on delegated turns and forces `false` on non-delegated turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_parent_on_complete: Option<bool>,
     /// Caller optionally supplies a unique per-dispatch ID echoed back on `orchestration.child_completed` for First-Wins dedup (`PLG-44`).
