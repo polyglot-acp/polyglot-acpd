@@ -1,11 +1,13 @@
-//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`).
+//! Opt-in standard host extension tool schema definitions (`ADR 0005`, `ADR 0016`, `PLG-8`).
 //!
 //! These tools cover host-local UI presentation (`polyglot_set_cot_visibility`,
 //! `polyglot_set_ui_mode`), Primary Knowledge Authority Stage 1 taxonomy curation
-//! (`polyglot_taxonomy_*`), and Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation
-//! (`polyglot_kb_*`) rather than headless session orchestration, so they are intentionally
-//! excluded from the core `polyglot_app` toolset and mounted explicitly by hosts (Desktop, Mobile
-//! PDA, Web) through [`crate::mcp::HostExtensionBridge`].
+//! (`polyglot_taxonomy_*`), Stage 2 Wave 4B Knowledge Base capture/retrieval/consolidation
+//! (`polyglot_kb_*`), and `PLG-8` external MCP gateway discovery/invocation
+//! (`polyglot_external_mcp_search`, `polyglot_external_mcp_call`) rather than headless session
+//! orchestration, so they are intentionally excluded from the core `polyglot_app` toolset and
+//! mounted explicitly by hosts (Desktop, Mobile PDA, Web) through
+//! [`crate::mcp::HostExtensionBridge`].
 //!
 //! - **Upstream callers:** Desktop/Mobile hosts, `acpd-ffi` (`acpd_mcp_protocol_spec_json`), and
 //!   protocol contract tests (`tests/mcp_contract.rs`, `tests/knowledge_contract.rs`).
@@ -14,6 +16,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::json;
+
+use crate::config::ExternalMcpBridgeConfig;
 
 use super::types::{McpToolAnnotations, McpToolDefinition};
 
@@ -52,6 +56,12 @@ pub const TOOL_KB_LINK_EDGE: &str = "polyglot_kb_link_edge";
 
 /// Canonical tool name for O(1) two-stage KB consolidation / Auto-MOC synthesis and undo (`ADR 0016` Stage 2).
 pub const TOOL_KB_CONSOLIDATE: &str = "polyglot_kb_consolidate";
+
+/// Canonical tool name for on-demand external MCP tool discovery via `polyglot-keyring` (`PLG-8`).
+pub const TOOL_EXTERNAL_MCP_SEARCH: &str = "polyglot_external_mcp_search";
+
+/// Canonical tool name for last-hop external MCP tool invocation via `polyglot-keyring` (`PLG-8`).
+pub const TOOL_EXTERNAL_MCP_CALL: &str = "polyglot_external_mcp_call";
 
 // ADR 0016 Stage 2 protocol schema bounds (mirrored in `spec/knowledge-v1.schema.json`).
 const KB_MAX_IDENTIFIER_LEN: usize = 128;
@@ -732,6 +742,114 @@ fn kb_consolidate_extension_tool() -> McpToolDefinition {
     }
 }
 
+/// Standard host extension schema for `polyglot_external_mcp_search` (`PLG-8`).
+///
+/// Origin: `PLG-8` two-step on-demand external MCP discovery through the `polyglot-keyring` Data Plane.
+/// Purpose / invariant: Lets agents discover bounded external connector tools on demand instead of
+/// injecting every external tool schema into the prompt context. Enforces `additionalProperties: false`
+/// and intentionally omits caller identity/privilege fields (`sessionId`, `nodeId`, `bypassPermissions`,
+/// `approvalToken`, `plane`) so untrusted agent inputs cannot spoof trusted `CallerContext` values.
+fn external_mcp_search_extension_tool(cfg: &ExternalMcpBridgeConfig) -> McpToolDefinition {
+    let max_limit = cfg.max_search_limit.max(1);
+    let default_limit = cfg.default_search_limit.clamp(1, max_limit);
+    McpToolDefinition {
+        name: TOOL_EXTERNAL_MCP_SEARCH.to_string(),
+        description: "Search locally cached external MCP tools managed by the local keyring gateway on demand (step 1 of 2 before calling polyglot_external_mcp_call). Returns compact tool descriptors with connectorId, tool name, inputSchema, and permission annotations without dumping every external catalog into context.".to_string(),
+        annotations: McpToolAnnotations::read_only(),
+        input_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional free-text keywords matched against external tool names, descriptions, and connector names."
+                },
+                "connectorId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional connector identifier restricting tool search to a single configured external MCP connector."
+                },
+                "readOnlyOnly": {
+                    "type": "boolean",
+                    "description": "When true, restrict results to external tools explicitly annotated as read-only (automatically forced true inside read-only side branches)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": max_limit,
+                    "description": format!(
+                        "Maximum number of matching external tool descriptors to return (1..={max_limit}, default {default_limit})."
+                    )
+                }
+            }
+        }),
+    }
+}
+
+/// Standard host extension schema for `polyglot_external_mcp_call` (`PLG-8`).
+///
+/// Origin: `PLG-8` last-hop external MCP invocation through the `polyglot-keyring` Data Plane.
+/// Purpose / invariant: Forwards only `(connectorId, toolName, arguments)` while the trusted host
+/// bridge populates server-verified `CallerContext` (`nodeId`, `sessionId`, `bypassPermissions`,
+/// and any host-issued one-time `approvalToken`). Enforces `additionalProperties: false` so spoofed
+/// privilege or plane fields are rejected at schema validation time.
+fn external_mcp_call_extension_tool() -> McpToolDefinition {
+    McpToolDefinition {
+        name: TOOL_EXTERNAL_MCP_CALL.to_string(),
+        description: "Invoke a specific external MCP tool discovered via polyglot_external_mcp_search through the local keyring Data Plane gateway (step 2 of 2). Credentials remain isolated inside the local keyring; write tools may trigger host user approval or fail with auth_required/policy_denied according to connector policy.".to_string(),
+        annotations: McpToolAnnotations::non_idempotent_write(true),
+        input_schema: json!({
+            "type": "object",
+            "required": ["connectorId", "toolName"],
+            "additionalProperties": false,
+            "properties": {
+                "connectorId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Target external MCP connector identifier returned by polyglot_external_mcp_search."
+                },
+                "toolName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Exact upstream MCP tool name returned by polyglot_external_mcp_search."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "Optional JSON object of tool arguments matching the tool's inputSchema (defaults to {})."
+                }
+            }
+        }),
+    }
+}
+
+/// Concise `initialize.instructions` addendum describing the two-step external MCP workflow (`PLG-8`).
+pub fn external_mcp_additional_instructions() -> String {
+    format!(
+        "External MCP Connectors (Two-Step On-Demand Flow):\n\
+         - External connector catalogs are NOT preloaded into context.\n\
+         - Step 1: Call `{search}` with a concise `query` or `connectorId` to discover matching tools and inspect their `inputSchema`.\n\
+         - Step 2: Call `{call}` with `connectorId`, `toolName`, and schema-compliant `arguments`. Credentials stay inside the local keyring; non-read-only tools follow host approval and connector policy.",
+        search = TOOL_EXTERNAL_MCP_SEARCH,
+        call = TOOL_EXTERNAL_MCP_CALL,
+    )
+}
+
+/// Returns the 2 `PLG-8` external MCP gateway host extension tool definitions with explicit config bounds.
+pub fn external_mcp_extension_tools_with_config(
+    cfg: &ExternalMcpBridgeConfig,
+) -> Vec<McpToolDefinition> {
+    vec![
+        external_mcp_search_extension_tool(cfg),
+        external_mcp_call_extension_tool(),
+    ]
+}
+
+/// Returns the 2 `PLG-8` external MCP gateway host extension tool definitions using default bounds.
+pub fn external_mcp_extension_tools() -> Vec<McpToolDefinition> {
+    external_mcp_extension_tools_with_config(&ExternalMcpBridgeConfig::default())
+}
+
 /// Returns the 5 ADR 0016 Stage 1 taxonomy host extension tool definitions in deterministic order.
 pub fn taxonomy_extension_tools() -> Vec<McpToolDefinition> {
     vec![
@@ -754,8 +872,11 @@ pub fn kb_extension_tools() -> Vec<McpToolDefinition> {
     ]
 }
 
-/// Returns all opt-in first-party host extension tool definitions keyed by tool name (`ADR 0005`, `ADR 0016`).
-pub fn standard_extension_tool_catalog() -> BTreeMap<String, McpToolDefinition> {
+/// Returns all opt-in first-party host extension tool definitions keyed by tool name using
+/// configured external MCP bounds (`ADR 0005`, `ADR 0016`, `PLG-8`).
+pub fn standard_extension_tool_catalog_with_config(
+    external_mcp_cfg: &ExternalMcpBridgeConfig,
+) -> BTreeMap<String, McpToolDefinition> {
     let mut map = BTreeMap::new();
     let cot = cot_visibility_extension_tool();
     map.insert(cot.name.clone(), cot);
@@ -767,5 +888,13 @@ pub fn standard_extension_tool_catalog() -> BTreeMap<String, McpToolDefinition> 
     for tool in kb_extension_tools() {
         map.insert(tool.name.clone(), tool);
     }
+    for tool in external_mcp_extension_tools_with_config(external_mcp_cfg) {
+        map.insert(tool.name.clone(), tool);
+    }
     map
+}
+
+/// Returns all opt-in first-party host extension tool definitions keyed by tool name (`ADR 0005`, `ADR 0016`, `PLG-8`).
+pub fn standard_extension_tool_catalog() -> BTreeMap<String, McpToolDefinition> {
+    standard_extension_tool_catalog_with_config(&ExternalMcpBridgeConfig::default())
 }

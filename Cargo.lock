@@ -15,6 +15,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uds_windows",
  "uuid",
  "windows-sys 0.59.0",
 ]
