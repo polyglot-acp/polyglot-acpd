@@ -1320,6 +1320,31 @@ impl SessionState {
         ops
     }
 
+    /// Attaches inferred provider-normalized metadata (such as AGY `invoke_subagent` `Role`,
+    /// `TypeName`, and `parent_tool_call_id`, `PLG-25`) without registering the subagent in
+    /// `explicit_subagent_ids` or advancing `header.updated_at`.
+    pub fn apply_inferred_subagent_metadata(
+        &mut self,
+        subagent_id: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        parent_tool_call_id: Option<&str>,
+        now: &str,
+    ) -> Option<TranscriptDeltaOp> {
+        if subagent_id.trim().is_empty() {
+            return None;
+        }
+        self.upsert_subagent_metadata(
+            subagent_id,
+            title,
+            description,
+            None,
+            parent_tool_call_id,
+            None,
+            now,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upsert_subagent_metadata(
         &mut self,
