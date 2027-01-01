@@ -265,10 +265,10 @@ mod tests {
     }
 
     #[test]
-    fn readonly_branch_permission_enforces_all_14_extension_tools_from_annotations() {
+    fn readonly_branch_permission_enforces_all_15_extension_tools_from_annotations() {
         let policy = HostPolicy::polyglot();
         let ext_tools = crate::mcp::standard_extension_tool_catalog();
-        assert_eq!(ext_tools.len(), 14);
+        assert_eq!(ext_tools.len(), 15);
 
         for tool in ext_tools.values() {
             let decision = decide_side_branch_permission(perm_for_tool(&tool.name), true, &policy);
