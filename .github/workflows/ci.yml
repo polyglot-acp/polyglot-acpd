@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: read
+  checks: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -24,15 +26,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check main duplicate-test skip
+        id: main_skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: polyglot-acp/.github/actions/check-main-skip@main
+        with:
+          check-name: Validate JSON & YAML Specs
+
       - name: Set up Python
+        if: steps.main_skip.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install schema validators
+        if: steps.main_skip.outputs.skip != 'true'
         run: python -m pip install --upgrade pip jsonschema
 
       - name: Validate JSON Schemas and golden/NDJSON fixtures
+        if: steps.main_skip.outputs.skip != 'true'
         run: |
           python - <<'PY'
           import json
@@ -100,18 +112,30 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
+        id: cargo_cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Check main duplicate-test skip
+        id: main_skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: polyglot-acp/.github/actions/check-main-skip@main
+        with:
+          check-name: Rust fmt, clippy, test (Linux)
+
       - name: Check formatting
+        if: ${{ !(steps.cargo_cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
+        if: ${{ !(steps.cargo_cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
+        if: ${{ !(steps.cargo_cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
         run: cargo test --workspace
 
       - name: Dry-run polyglot-acpd --check
+        if: ${{ !(steps.cargo_cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
         run: cargo run -p acpd-daemon -- --check
 
   rust-windows:
@@ -126,12 +150,22 @@ jobs:
           components: clippy
 
       - name: Cache Cargo artifacts
+        id: cargo_cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Check main duplicate-test skip
+        id: main_skip
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: polyglot-acp/.github/actions/check-main-skip@main
+        with:
+          check-name: Rust clippy, test, FFI build (windows-latest)
+
       - name: Run Clippy
+        if: ${{ !(steps.cargo_cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
+        if: ${{ !(steps.cargo_cache.outputs.cache-hit == 'true' && steps.main_skip.outputs.skip == 'true') }}
         run: cargo test --workspace
 
       # Post-merge release build: omitted on pull_request and kept on push to main / manual dispatch.
