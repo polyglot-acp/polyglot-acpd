@@ -18,9 +18,9 @@ use acpd_core::config::McpProtocolConfig;
 use acpd_core::engine::{AcpdEngine, EngineConfig};
 use acpd_core::hub::{EngineLaggedEvent, Envelope, NodeKind};
 use acpd_core::mcp::{
-    build_protocol_spec, normalize_core_arguments, resolve_canonical_core_tool_name,
-    standard_extension_tool_catalog, validate_tool_arguments, McpProtocolSpec, McpToolRegistry,
-    JSONRPC_INVALID_PARAMS,
+    build_protocol_spec, is_disabling_reasoning_effort, normalize_core_arguments,
+    resolve_canonical_core_tool_name, standard_extension_tool_catalog, validate_tool_arguments,
+    McpProtocolSpec, McpToolRegistry, JSONRPC_INVALID_PARAMS, TOOL_SET_REASONING_EFFORT,
 };
 use acpd_core::process::resolve_executable;
 use acpd_core::provider::{load_provider_manifest_str, ProviderManifest};
@@ -513,9 +513,10 @@ pub unsafe extern "C" fn acpd_engine_poll_event(
     }
 }
 
-/// Returns the canonical `polyglot_app` MCP protocol specification (`initialize.instructions`,
-/// default protocol version, 18 core tool schemas, and opt-in standard host extension schemas)
-/// as a freshly allocated UTF-8 JSON string (`ADR 0005`).
+/// Returns the canonical `polyglot_app` and `polyglot_plan` MCP protocol specification
+/// (`initialize.instructions`, default protocol version, 19 core tool schemas, opt-in standard
+/// host extension schemas, independent `planServer` spec, and standard plan/branch instructions)
+/// as a freshly allocated UTF-8 JSON string (`ADR 0005`, `PLG-77`).
 ///
 /// Upstream callers: Desktop (`polyglot/app`) and Mobile (`polyglot-mobile`) FFI bridges.
 /// Downstream callees: `acpd_core::mcp::build_protocol_spec`.
@@ -555,8 +556,8 @@ pub unsafe extern "C" fn acpd_mcp_validate_tool_call_json(
     }
 }
 
-/// Validates and canonicalizes a `polyglot_app` MCP `tools/call` invocation against the 18 core
-/// tools plus an explicit host-selected list of opt-in standard extension tool names (`ADR 0005`).
+/// Validates and canonicalizes a `polyglot_app` MCP `tools/call` invocation against the 19 core
+/// tools plus an explicit host-selected list of opt-in standard extension tool names (`ADR 0005`, `PLG-77`).
 ///
 /// `enabled_extensions_json` may be null/empty (core tools only) or a JSON string array naming
 /// standard extensions mounted by the host (e.g. `["polyglot_set_cot_visibility"]`).
@@ -691,6 +692,21 @@ pub unsafe extern "C" fn acpd_mcp_validate_tool_call_with_extensions_json(
                 error: &msg,
                 field: Some(&err.field),
             });
+        }
+        if canonical == TOOL_SET_REASONING_EFFORT {
+            if let Some(effort) = args_map.get("effort").and_then(serde_json::Value::as_str) {
+                if is_disabling_reasoning_effort(effort) {
+                    let msg = format!(
+                        "Invalid arguments for \"{canonical}\": disabling reasoning effort (\"{effort}\") is not allowed"
+                    );
+                    return serialize_c_string(&FfiMcpValidateErr {
+                        ok: false,
+                        code: JSONRPC_INVALID_PARAMS,
+                        error: &msg,
+                        field: Some("effort"),
+                    });
+                }
+            }
         }
         return serialize_c_string(&FfiMcpValidateOk {
             ok: true,
@@ -861,7 +877,7 @@ mod tests {
         assert!(spec["spec"]["instructions"]
             .as_str()
             .is_some_and(|s| s.contains("waitForTurn") && s.contains("bypassPermissions")));
-        assert_eq!(spec["spec"]["coreTools"].as_array().unwrap().len(), 18);
+        assert_eq!(spec["spec"]["coreTools"].as_array().unwrap().len(), 19);
 
         let tool_name = CString::new("polyglot_send_to_session").unwrap();
         let valid_args = CString::new(

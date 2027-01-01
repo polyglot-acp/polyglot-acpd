@@ -12,6 +12,10 @@ use serde_json::{json, Map, Value};
 
 /// Standard MCP server name for the unified cross-platform Polyglot application server (`ADR 0005`).
 pub const POLYGLOT_APP_MCP_SERVER_NAME: &str = "polyglot_app";
+/// Standard MCP server name for the independent Polyglot execution-plan server (`ADR 0005`, `PLG-77`).
+pub const POLYGLOT_PLAN_MCP_SERVER_NAME: &str = "polyglot_plan";
+/// Canonical tool name exposed by the independent `polyglot_plan` MCP server (`ADR 0005`, `PLG-77`).
+pub const TOOL_UPDATE_PLAN: &str = "update_plan";
 
 /// JSON-RPC 2.0 standard error code: invalid JSON received by the server.
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
@@ -333,7 +337,29 @@ pub enum McpDispatchOutcome {
     Response(JsonRpcResponse),
 }
 
-/// Serializable snapshot of the canonical `polyglot_app` MCP protocol specification (`ADR 0005`).
+/// Independent specification for the built-in `polyglot_plan` MCP server (`update_plan`)
+/// (`ADR 0005`, `PLG-77`).
+///
+/// Origin: Unifies Desktop `PolyglotPlanMcpServer` and Mobile `PdaMcpServer` (`/plan`) schemas
+/// under the Rust Single Source of Truth while keeping `polyglot_plan` strictly separate from
+/// `polyglot_app` so side branches continue stripping `polyglot_plan` cleanly.
+/// Purpose / invariant: Exposes the canonical server name, tool name, plan protocol instruction,
+/// and `update_plan` tool schema with zero HTTP listener or persistence coupling.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPlanServerSpec {
+    /// Canonical MCP server name (`"polyglot_plan"`).
+    pub server_name: String,
+    /// Canonical tool name (`"update_plan"`).
+    pub tool_name: String,
+    /// Canonical `polyglot_plan` system prompt instruction (`planProtocolInstruction`).
+    pub instructions: String,
+    /// Canonical tool definitions advertised by `polyglot_plan` `tools/list` (`[update_plan]`).
+    pub tools: Vec<McpToolDefinition>,
+}
+
+/// Serializable snapshot of the canonical `polyglot_app` and `polyglot_plan` MCP protocol
+/// specification (`ADR 0005`, `PLG-77`).
 ///
 /// Origin: FFI/SDK export (`acpd_mcp_protocol_spec_json`) enabling Desktop, Mobile, and Web hosts
 /// to consume the Rust Single Source of Truth directly without hand-copying schemas or instructions.
@@ -346,10 +372,19 @@ pub struct McpProtocolSpec {
     pub default_protocol_version: String,
     /// Authoritative `initialize.instructions` document (Async-First dispatch, permission symmetry, JSON examples).
     pub instructions: String,
-    /// Canonical cross-platform core tool definitions (18 tools).
+    /// Canonical cross-platform core tool definitions (19 tools).
     pub core_tools: Vec<McpToolDefinition>,
     /// Opt-in standard host extension tool definitions keyed by canonical tool name.
     pub standard_extension_tools: BTreeMap<String, McpToolDefinition>,
+    /// Independent `polyglot_plan` MCP server specification (`update_plan` tool and instructions).
+    #[serde(default)]
+    pub plan_server: McpPlanServerSpec,
+    /// Standard `planProtocolInstruction` system prompt text aligned across Desktop and Mobile.
+    #[serde(default)]
+    pub plan_protocol_instruction: String,
+    /// Standard `mainlineBranchSystemInstruction` template aligned across Desktop and Mobile.
+    #[serde(default)]
+    pub mainline_branch_system_instruction: String,
 }
 
 /// Structured validation failure returned by [`validate_tool_arguments`] (`ADR 0005`).
