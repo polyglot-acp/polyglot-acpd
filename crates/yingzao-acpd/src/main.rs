@@ -4,7 +4,7 @@ mod process;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-use yingzao_envelope::{Envelope, EnvelopeCodec, EnvelopeFrameDecoder, MAX_SAFE_JS_INT};
+use yingzao_envelope::{Envelope, EnvelopeFrameDecoder, MAX_SAFE_JS_INT};
 
 use crate::engine::{create_outbound_channels, Engine};
 
@@ -28,29 +28,27 @@ async fn main() {
     let (outbound, mut fact_rx, mut live_rx) = create_outbound_channels();
     let (inbound_tx, inbound_rx) = mpsc::channel::<Envelope>(INBOUND_CMD_CAP);
 
-    // Outbound binary frame writer: prioritizes durable facts over droppable live deltas.
+    // Outbound binary frame writer: receives already-validated wire bytes and
+    // prioritizes durable facts over droppable live deltas.
     let writer_handle = tokio::spawn(async move {
-        let codec = EnvelopeCodec::default();
         let mut stdout = tokio::io::stdout();
         loop {
-            let env = tokio::select! {
+            let bytes = tokio::select! {
                 biased;
                 maybe_fact = fact_rx.recv() => match maybe_fact {
-                    Some(e) => e,
+                    Some(b) => b,
                     None => break,
                 },
                 maybe_live = live_rx.recv() => match maybe_live {
-                    Some(e) => e,
+                    Some(b) => b,
                     None => break,
                 },
             };
-            if let Ok(bytes) = codec.encode(&env) {
-                if stdout.write_all(&bytes).await.is_err() {
-                    break;
-                }
-                if stdout.flush().await.is_err() {
-                    break;
-                }
+            if stdout.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
             }
         }
     });
@@ -81,10 +79,12 @@ async fn main() {
     });
 
     let engine = Engine::new(boot_epoch, outbound);
-    engine.run(inbound_rx).await;
+    let fatal_abort = engine.run(inbound_rx).await;
 
-    // Engine dropped outbound channels; let writer flush any pending final frame briefly.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(250), writer_handle).await;
+    // Exit explicitly after child process-tree teardown so a host-stalled
+    // blocking stdout WriteFile thread cannot hang tokio::Runtime::drop().
+    std::process::exit(if fatal_abort { 1 } else { 0 });
 }
 
 fn parse_boot_epoch() -> Result<u64, String> {

@@ -1,18 +1,22 @@
-//! Minimal bidirectional NDJSON JSON-RPC 2.0 peer for driving an ACP child
-//! process over `stdin`/`stdout`.
+//! Strictly single-FIFO bidirectional NDJSON JSON-RPC 2.0 peer for driving an
+//! ACP child process over OS pipe handles.
+//!
+//! All inbound messages from child stdout — notifications, incoming requests,
+//! RPC responses, and EOF — are delivered in exact wire order through ONE
+//! bounded FIFO channel, eliminating last-delta vs prompt-completion races.
 
-use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::mpsc;
 
-/// Bounded outgoing JSON-RPC queue; sized to absorb bursts of host responses.
+/// Bounded outgoing JSON-RPC queue for requests/notifications/responses to child.
 const OUTGOING_CAP: usize = 128;
 
-/// Bounded inbound event channel from child stdout reader.
+/// Bounded single-FIFO inbound event queue from child stdout.
 const EVENT_CAP: usize = 512;
 
 pub struct RequestResponder {
@@ -22,7 +26,7 @@ pub struct RequestResponder {
 }
 
 impl RequestResponder {
-    pub async fn reply_result(mut self, result: Value) -> Result<(), String> {
+    pub fn reply_result(mut self, result: Value) -> Result<(), String> {
         self.replied = true;
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -31,12 +35,11 @@ impl RequestResponder {
         }))
         .map_err(|e| e.to_string())?;
         self.outgoing_tx
-            .send(line)
-            .await
-            .map_err(|_| "acp child stdin closed".to_string())
+            .try_send(line)
+            .map_err(|_| "acp child stdin queue full or closed".to_string())
     }
 
-    pub async fn reply_error(mut self, code: i64, message: &str) -> Result<(), String> {
+    pub fn reply_error(mut self, code: i64, message: &str) -> Result<(), String> {
         self.replied = true;
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -45,9 +48,8 @@ impl RequestResponder {
         }))
         .map_err(|e| e.to_string())?;
         self.outgoing_tx
-            .send(line)
-            .await
-            .map_err(|_| "acp child stdin closed".to_string())
+            .try_send(line)
+            .map_err(|_| "acp child stdin queue full or closed".to_string())
     }
 }
 
@@ -65,6 +67,7 @@ impl Drop for RequestResponder {
     }
 }
 
+/// All inbound child stdout frames in exact wire FIFO order.
 pub enum AcpEvent {
     Notification {
         method: String,
@@ -75,45 +78,48 @@ pub enum AcpEvent {
         params: Option<Value>,
         responder: RequestResponder,
     },
+    Response {
+        id: i64,
+        result: Result<Value, String>,
+    },
     Closed,
 }
-
-type PendingCalls = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
 
 #[derive(Clone)]
 pub struct AcpPeer {
     next_id: Arc<AtomicI64>,
-    pending: PendingCalls,
     outgoing_tx: mpsc::Sender<String>,
 }
 
 impl AcpPeer {
-    pub fn spawn<R, W>(reader: R, mut writer: W) -> (Self, mpsc::Receiver<AcpEvent>)
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
+    pub fn spawn(stdout_file: File, mut stdin_file: File) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<String>(OUTGOING_CAP);
         let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CAP);
-        let pending: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
 
-        tokio::spawn(async move {
-            while let Some(mut line) = outgoing_rx.recv().await {
+        // Blocking writer thread over anonymous child stdin pipe.
+        std::thread::spawn(move || {
+            while let Some(mut line) = outgoing_rx.blocking_recv() {
                 line.push('\n');
-                if writer.write_all(line.as_bytes()).await.is_err() {
+                if stdin_file.write_all(line.as_bytes()).is_err() {
                     break;
                 }
-                if writer.flush().await.is_err() {
+                if stdin_file.flush().is_err() {
                     break;
                 }
             }
         });
 
-        let pending_reader = Arc::clone(&pending);
+        // Single-FIFO blocking reader thread over child stdout pipe.
         let outgoing_for_req = outgoing_tx.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout_file);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -128,68 +134,53 @@ impl AcpPeer {
                 let has_method = obj.get("method").and_then(Value::as_str);
                 let has_id = obj.get("id");
 
-                match (has_method, has_id) {
-                    (Some(method), Some(id)) if !id.is_null() => {
-                        let responder = RequestResponder {
+                let event = match (has_method, has_id) {
+                    (Some(method), Some(id)) if !id.is_null() => Some(AcpEvent::IncomingRequest {
+                        method: method.to_string(),
+                        params: obj.get("params").cloned(),
+                        responder: RequestResponder {
                             id: id.clone(),
                             outgoing_tx: outgoing_for_req.clone(),
                             replied: false,
+                        },
+                    }),
+                    (Some(method), _) => Some(AcpEvent::Notification {
+                        method: method.to_string(),
+                        params: obj.get("params").cloned(),
+                    }),
+                    (None, Some(id)) => id.as_i64().map(|num_id| {
+                        let result = if let Some(err) = obj.get("error") {
+                            Err(err.to_string())
+                        } else {
+                            Ok(obj.get("result").cloned().unwrap_or(Value::Null))
                         };
-                        let _ = event_tx
-                            .send(AcpEvent::IncomingRequest {
-                                method: method.to_string(),
-                                params: obj.get("params").cloned(),
-                                responder,
-                            })
-                            .await;
+                        AcpEvent::Response { id: num_id, result }
+                    }),
+                    _ => None,
+                };
+
+                if let Some(ev) = event {
+                    if event_tx.blocking_send(ev).is_err() {
+                        return;
                     }
-                    (Some(method), _) => {
-                        let _ = event_tx
-                            .send(AcpEvent::Notification {
-                                method: method.to_string(),
-                                params: obj.get("params").cloned(),
-                            })
-                            .await;
-                    }
-                    (None, Some(id)) => {
-                        if let Some(num_id) = id.as_i64() {
-                            if let Some(tx) = pending_reader.lock().await.remove(&num_id) {
-                                if let Some(err) = obj.get("error") {
-                                    let _ = tx.send(Err(err.to_string()));
-                                } else {
-                                    let _ = tx.send(Ok(
-                                        obj.get("result").cloned().unwrap_or(Value::Null),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
-
-            let mut map = pending_reader.lock().await;
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err("acp child closed".to_string()));
-            }
-            let _ = event_tx.send(AcpEvent::Closed).await;
+            let _ = event_tx.blocking_send(AcpEvent::Closed);
         });
 
         (
             Self {
                 next_id: Arc::new(AtomicI64::new(1)),
-                pending,
                 outgoing_tx,
             },
             event_rx,
         )
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+    /// Sends a JSON-RPC request and returns its correlation `id`; the matching
+    /// `AcpEvent::Response` arrives on the single FIFO event channel in wire order.
+    pub async fn send_request(&self, method: &str, params: Value) -> Result<i64, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -197,13 +188,11 @@ impl AcpPeer {
             "params": params,
         }))
         .map_err(|e| e.to_string())?;
-
-        if self.outgoing_tx.send(line).await.is_err() {
-            self.pending.lock().await.remove(&id);
-            return Err("acp child stdin closed".to_string());
-        }
-
-        rx.await.map_err(|_| "acp child dropped pending call".to_string())?
+        self.outgoing_tx
+            .send(line)
+            .await
+            .map_err(|_| "acp child stdin closed".to_string())?;
+        Ok(id)
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {

@@ -1,16 +1,18 @@
 //! Single-owner minimal Yingzao session engine bridging `v2.1` envelopes to a
-//! supervised ACP child process.
+//! supervised ACP child process over ONE strictly-ordered ACP event channel.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use uuid::Uuid;
 use yingzao_envelope::{
-    Envelope, EnvelopeHeader, EnvelopeKind, HookKind, TerminalStatus, DEFAULT_MAX_FRAME_BYTES,
+    Envelope, EnvelopeCodec, EnvelopeHeader, EnvelopeKind, HookKind, TerminalStatus,
+    DEFAULT_MAX_FRAME_BYTES,
 };
 
 use crate::acp_peer::{AcpEvent, AcpPeer, RequestResponder};
@@ -19,22 +21,28 @@ use crate::process::SupervisedChild;
 /// Bounded per-process idempotency window (hot-process retry guard).
 const IDEMPOTENCY_WINDOW_CAP: usize = 256;
 
-/// Bounded unacknowledged fact ring cap; ACKs free early, cap prevents unbounded RAM.
-const UNACKED_RING_CAP: usize = 256;
-
-/// Bounded durable-fact send queue; if host stdout stalls past capacity, dropped
-/// fact sequences are tracked and surfaced via an explicit `gap` envelope.
+/// Bounded durable-fact wire queue; non-lifecycle facts shed into an explicit
+/// `gap` on saturation, while critical lifecycle facts wait up to
+/// [`LIFECYCLE_SEND_TIMEOUT`] before tearing down to avoid silent deadlock.
 const FACT_QUEUE_CAP: usize = 256;
 
-/// Bounded live-delta send queue; if host stdout lags, oldest `evt.live` drops
-/// first so reading the ACP child stdout is NEVER backpressured.
+/// Bounded live-delta queue; drops immediately when full so child stdout never stalls.
 const LIVE_QUEUE_CAP: usize = 64;
 
 /// Maximum UTF-8 bytes per `text.final` fact body (half of the 1 MiB unified
 /// frame cap) so huge replies never violate frame limits or break `seq`.
 const MAX_TEXT_FACT_BODY_BYTES: usize = DEFAULT_MAX_FRAME_BYTES / 2;
 
+/// Bounded handshake timeout for `initialize` + `session/new` / `session/load`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded wait before aborting when host stdout is completely stalled on a
+/// critical lifecycle fact (`turn.started`, `hook.opened`, `hook.closed`,
+/// `turn.ended`, `resume.updated`, `session.ready`).
+const LIFECYCLE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionOpenPayload {
     command: String,
     #[serde(default)]
@@ -46,6 +54,7 @@ struct SessionOpenPayload {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PromptSendPayload {
     text: String,
 }
@@ -58,6 +67,7 @@ struct PendingHook {
 }
 
 struct ActiveTurn {
+    prompt_rpc_id: i64,
     turn_id: String,
     exec_id: String,
     req_id: String,
@@ -66,48 +76,66 @@ struct ActiveTurn {
     cancelled: bool,
 }
 
+enum SessionPhase {
+    Initializing {
+        rpc_id: i64,
+        open_req_id: String,
+        cwd: String,
+        resume_id: Option<String>,
+        deadline: Instant,
+    },
+    Opening {
+        rpc_id: i64,
+        open_req_id: String,
+        resume_id: Option<String>,
+        deadline: Instant,
+    },
+    Ready {
+        provider_session_id: String,
+    },
+}
+
 struct SessionRuntime {
     session_id: String,
-    provider_session_id: String,
     child: SupervisedChild,
     peer: AcpPeer,
+    phase: SessionPhase,
     active_turn: Option<ActiveTurn>,
     pending_hooks: HashMap<String, PendingHook>,
-    unacked_facts: VecDeque<u64>,
     pending_gap: Option<(u64, u64)>,
 }
 
-struct PromptFinished {
-    session_id: String,
-    exec_id: String,
-    result: Result<Value, String>,
-}
-
-/// Outbound frame wrapper separating bounded durable facts from droppable live deltas.
+/// Pre-encoded binary wire frames separated into durable facts and droppable live deltas.
 pub struct OutboundSender {
-    fact_tx: mpsc::Sender<Envelope>,
-    live_tx: mpsc::Sender<Envelope>,
+    codec: EnvelopeCodec,
+    fact_tx: mpsc::Sender<Vec<u8>>,
+    live_tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl OutboundSender {
-    pub fn new(fact_tx: mpsc::Sender<Envelope>, live_tx: mpsc::Sender<Envelope>) -> Self {
-        Self { fact_tx, live_tx }
+    pub fn new(fact_tx: mpsc::Sender<Vec<u8>>, live_tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            codec: EnvelopeCodec::default(),
+            fact_tx,
+            live_tx,
+        }
     }
 
-    pub fn try_send_fact(&self, env: Envelope) -> bool {
-        self.fact_tx.try_send(env).is_ok()
+    pub fn encode(&self, env: &Envelope) -> Result<Vec<u8>, String> {
+        self.codec.encode(env).map_err(|e| e.to_string())
     }
 
-    /// Non-blocking live send: drops on full queue so child stdout never stalls.
-    pub fn try_send_live(&self, env: Envelope) {
-        let _ = self.live_tx.try_send(env);
+    pub fn try_send_live(&self, env: &Envelope) {
+        if let Ok(bytes) = self.codec.encode(env) {
+            let _ = self.live_tx.try_send(bytes);
+        }
     }
 }
 
 pub fn create_outbound_channels() -> (
     OutboundSender,
-    mpsc::Receiver<Envelope>,
-    mpsc::Receiver<Envelope>,
+    mpsc::Receiver<Vec<u8>>,
+    mpsc::Receiver<Vec<u8>>,
 ) {
     let (fact_tx, fact_rx) = mpsc::channel(FACT_QUEUE_CAP);
     let (live_tx, live_rx) = mpsc::channel(LIVE_QUEUE_CAP);
@@ -120,39 +148,39 @@ pub struct Engine {
     session: Option<SessionRuntime>,
     session_next_seq: HashMap<String, u64>,
     acp_events: Option<mpsc::Receiver<AcpEvent>>,
-    prompt_done_tx: mpsc::UnboundedSender<PromptFinished>,
-    prompt_done_rx: mpsc::UnboundedReceiver<PromptFinished>,
     seen_req_ids: HashSet<String>,
     seen_req_order: VecDeque<String>,
+    fatal_abort: bool,
 }
 
 impl Engine {
     pub fn new(boot_epoch: u64, outbound: OutboundSender) -> Self {
-        let (prompt_done_tx, prompt_done_rx) = mpsc::unbounded_channel();
         Self {
             boot_epoch,
             outbound,
             session: None,
             session_next_seq: HashMap::new(),
             acp_events: None,
-            prompt_done_tx,
-            prompt_done_rx,
             seen_req_ids: HashSet::new(),
             seen_req_order: VecDeque::new(),
+            fatal_abort: false,
         }
     }
 
-    pub async fn run(mut self, mut inbound_rx: mpsc::Receiver<Envelope>) {
-        loop {
+    pub async fn run(mut self, mut inbound_rx: mpsc::Receiver<Envelope>) -> bool {
+        while !self.fatal_abort {
+            let handshake_deadline = self.active_handshake_deadline();
+            let has_pending_gap = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.pending_gap.is_some());
+
             tokio::select! {
                 maybe_env = inbound_rx.recv() => {
                     match maybe_env {
                         Some(env) => self.handle_inbound(env).await,
                         None => break, // stdin EOF -> tear down child trees and exit cleanly.
                     }
-                }
-                Some(done) = self.prompt_done_rx.recv() => {
-                    self.handle_prompt_finished(done);
                 }
                 maybe_acp = recv_optional(&mut self.acp_events) => {
                     match maybe_acp {
@@ -162,11 +190,24 @@ impl Engine {
                         Some(AcpEvent::IncomingRequest { method, params, responder }) => {
                             self.handle_acp_request(&method, params, responder).await;
                         }
+                        Some(AcpEvent::Response { id, result }) => {
+                            self.handle_acp_response(id, result).await;
+                        }
                         Some(AcpEvent::Closed) => {
-                            self.handle_acp_closed();
+                            self.handle_acp_closed().await;
                             self.acp_events = None;
                         }
                         None => {}
+                    }
+                }
+                _ = sleep_until_optional(handshake_deadline) => {
+                    self.handle_handshake_timeout().await;
+                }
+                permit = reserve_if_pending_gap(&self.outbound.fact_tx, has_pending_gap) => {
+                    if let Ok(permit) = permit {
+                        self.flush_pending_gap_with_permit(permit);
+                    } else {
+                        break;
                     }
                 }
             }
@@ -176,25 +217,45 @@ impl Engine {
             sess.pending_hooks.clear();
             sess.child.kill_tree().await;
         }
+        self.fatal_abort
+    }
+
+    fn active_handshake_deadline(&self) -> Option<Instant> {
+        match self.session.as_ref().map(|s| &s.phase) {
+            Some(SessionPhase::Initializing { deadline, .. })
+            | Some(SessionPhase::Opening { deadline, .. }) => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    fn flush_pending_gap_with_permit(&mut self, permit: mpsc::OwnedPermit<Vec<u8>>) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let Some((gap_from, gap_to)) = sess.pending_gap else {
+            return;
+        };
+        let gap_seq = gap_to + 1;
+        let mut gap_hdr = EnvelopeHeader::new(EnvelopeKind::Gap, sess.session_id.clone(), now_ms());
+        gap_hdr.boot_epoch = Some(self.boot_epoch);
+        gap_hdr.seq = Some(gap_seq);
+        gap_hdr.gap_from = Some(gap_from);
+        gap_hdr.gap_to = Some(gap_to);
+        if let Ok(bytes) = self.outbound.encode(&Envelope::new(gap_hdr, Vec::new())) {
+            permit.send(bytes);
+            sess.pending_gap = None;
+            let next_counter = self
+                .session_next_seq
+                .entry(sess.session_id.clone())
+                .or_insert(1);
+            *next_counter = gap_seq + 1;
+        }
     }
 
     async fn handle_inbound(&mut self, env: Envelope) {
         match env.header.kind {
             EnvelopeKind::EngineAck => {
-                if env.header.boot_epoch == Some(self.boot_epoch) {
-                    if let (Some(ack_seq), Some(sess)) = (env.header.ack_seq, self.session.as_mut())
-                    {
-                        if sess.session_id == env.header.session_id {
-                            while sess
-                                .unacked_facts
-                                .front()
-                                .is_some_and(|&seq| seq <= ack_seq)
-                            {
-                                sess.unacked_facts.pop_front();
-                            }
-                        }
-                    }
-                }
+                // ACK is advisory in this minimal slice (never blocks lifecycle or exit).
             }
             EnvelopeKind::Cmd => {
                 let Some(req_id) = env.header.req_id.clone() else {
@@ -208,7 +269,14 @@ impl Engine {
                     Some("prompt.send") => self.handle_prompt_send(env).await,
                     Some("hook.resolve") => self.handle_hook_resolve(env).await,
                     Some("turn.cancel") => self.handle_turn_cancel(env).await,
-                    _ => {}
+                    other => {
+                        self.emit_cmd_rejected(
+                            &env.header.session_id,
+                            Some(req_id),
+                            format!("unsupported cmd type: {other:?}"),
+                        )
+                        .await;
+                    }
                 }
             }
             _ => {}
@@ -217,11 +285,28 @@ impl Engine {
 
     async fn handle_session_open(&mut self, env: Envelope) {
         let session_id = env.header.session_id.clone();
-        let req_id = env.header.req_id.clone();
+        let req_id = env.header.req_id.clone().unwrap_or_default();
+
+        // Refuse to kill an active running turn or in-flight handshake silently.
+        if let Some(existing) = self.session.as_ref() {
+            let busy = existing.active_turn.is_some()
+                || !matches!(existing.phase, SessionPhase::Ready { .. });
+            if busy {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    Some(req_id),
+                    "cannot open session while another turn or handshake is active".to_string(),
+                )
+                .await;
+                return;
+            }
+        }
+
         let cfg = match serde_json::from_slice::<SessionOpenPayload>(&env.body) {
             Ok(c) => c,
             Err(e) => {
-                self.emit_open_failed(&session_id, req_id, format!("invalid session.open body: {e}"));
+                self.emit_open_failed(&session_id, Some(req_id), format!("invalid session.open JSON: {e}"))
+                    .await;
                 return;
             }
         };
@@ -229,24 +314,22 @@ impl Engine {
         if let Some(mut prev) = self.session.take() {
             prev.pending_hooks.clear();
             prev.child.kill_tree().await;
+            self.acp_events = None;
         }
 
         let cwd_path = cfg.cwd.as_deref().map(PathBuf::from);
-        let (mut child, stdin, stdout) =
+        let (mut child, stdin_file, stdout_file) =
             match SupervisedChild::spawn(&cfg.command, &cfg.args, cwd_path.as_deref()) {
                 Ok(v) => v,
                 Err(err) => {
-                    self.emit_open_failed(&session_id, req_id, err);
+                    self.emit_open_failed(&session_id, Some(req_id), err).await;
                     return;
                 }
             };
-        let child_pid = child.pid();
 
-        let (peer, rx) = AcpPeer::spawn(stdout, stdin);
-
-        // ACP initialize handshake.
-        if let Err(err) = peer
-            .call(
+        let (peer, rx) = AcpPeer::spawn(stdout_file, stdin_file);
+        let init_rpc_id = match peer
+            .send_request(
                 "initialize",
                 json!({
                     "protocolVersion": 1,
@@ -256,262 +339,284 @@ impl Engine {
             )
             .await
         {
-            child.kill_tree().await;
-            self.emit_open_failed(&session_id, req_id, format!("initialize failed: {err}"));
-            return;
-        }
-
-        // Open or resume ACP session.
-        let cwd_str = cfg.cwd.unwrap_or_else(|| ".".to_string());
-        let provider_session_id = if let Some(resume_id) = cfg.resume_id.filter(|s| !s.is_empty()) {
-            match peer
-                .call(
-                    "session/load",
-                    json!({ "sessionId": resume_id, "cwd": cwd_str, "mcpServers": [] }),
-                )
-                .await
-            {
-                Ok(res) => res
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or(resume_id),
-                Err(err) => {
-                    child.kill_tree().await;
-                    self.emit_open_failed(
-                        &session_id,
-                        req_id,
-                        format!("session/load failed (missing material, turn not started): {err}"),
-                    );
-                    return;
-                }
-            }
-        } else {
-            match peer
-                .call("session/new", json!({ "cwd": cwd_str, "mcpServers": [] }))
-                .await
-            {
-                Ok(res) => match res.get("sessionId").and_then(Value::as_str) {
-                    Some(id) if !id.is_empty() => id.to_string(),
-                    _ => {
-                        child.kill_tree().await;
-                        self.emit_open_failed(
-                            &session_id,
-                            req_id,
-                            "session/new returned empty sessionId".to_string(),
-                        );
-                        return;
-                    }
-                },
-                Err(err) => {
-                    child.kill_tree().await;
-                    self.emit_open_failed(&session_id, req_id, format!("session/new failed: {err}"));
-                    return;
-                }
+            Ok(id) => id,
+            Err(err) => {
+                child.kill_tree().await;
+                self.emit_open_failed(&session_id, Some(req_id), format!("initialize send failed: {err}"))
+                    .await;
+                return;
             }
         };
 
-        let mut sess = SessionRuntime {
-            session_id: session_id.clone(),
-            provider_session_id: provider_session_id.clone(),
+        let cwd_str = cfg.cwd.unwrap_or_else(|| ".".to_string());
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        self.session = Some(SessionRuntime {
+            session_id,
             child,
             peer,
+            phase: SessionPhase::Initializing {
+                rpc_id: init_rpc_id,
+                open_req_id: req_id,
+                cwd: cwd_str,
+                resume_id: cfg.resume_id.filter(|s| !s.is_empty()),
+                deadline,
+            },
             active_turn: None,
             pending_hooks: HashMap::new(),
-            unacked_facts: VecDeque::new(),
             pending_gap: None,
-        };
-
-        // Emit resume.updated with raw UTF-8 provider session ID bytes (zero base64).
-        let resume_hdr =
-            EnvelopeHeader::new(EnvelopeKind::ResumeUpdated, sess.session_id.clone(), now_ms());
-        emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            &mut sess,
-            resume_hdr,
-            provider_session_id.into_bytes(),
-        );
-
-        // Emit session.ready fact (carries childPid for observability / zero-orphan audit).
-        let mut ready_hdr =
-            EnvelopeHeader::new(EnvelopeKind::EvtFact, sess.session_id.clone(), now_ms());
-        ready_hdr.event_type = Some("session.ready".to_string());
-        ready_hdr.req_id = req_id;
-        let ready_body = json!({
-            "providerSessionId": sess.provider_session_id,
-            "childPid": child_pid,
-        })
-        .to_string()
-        .into_bytes();
-        emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            &mut sess,
-            ready_hdr,
-            ready_body,
-        );
-
-        self.session = Some(sess);
+        });
         self.acp_events = Some(rx);
     }
 
-    fn emit_open_failed(&mut self, session_id: &str, req_id: Option<String>, error: String) {
-        let entry = self
-            .session_next_seq
-            .entry(session_id.to_string())
-            .or_insert(1);
-        let seq = *entry;
-        *entry += 1;
-        let mut hdr = EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id.to_string(), now_ms());
-        hdr.event_type = Some("session.open_failed".to_string());
-        hdr.req_id = req_id;
-        hdr.boot_epoch = Some(self.boot_epoch);
-        hdr.seq = Some(seq);
-        let body = json!({ "error": error }).to_string().into_bytes();
-        let _ = self.outbound.try_send_fact(Envelope::new(hdr, body));
+    async fn handle_handshake_timeout(&mut self) {
+        let Some(mut sess) = self.session.take() else {
+            return;
+        };
+        let req_id = match &sess.phase {
+            SessionPhase::Initializing { open_req_id, .. }
+            | SessionPhase::Opening { open_req_id, .. } => open_req_id.clone(),
+            SessionPhase::Ready { .. } => {
+                self.session = Some(sess);
+                return;
+            }
+        };
+        let sid = sess.session_id.clone();
+        sess.child.kill_tree().await;
+        self.acp_events = None;
+        self.emit_open_failed(&sid, Some(req_id), "ACP handshake timed out".to_string())
+            .await;
     }
 
     async fn handle_prompt_send(&mut self, env: Envelope) {
-        let Some(sess) = self.session.as_mut() else {
-            return;
+        let session_id = env.header.session_id.clone();
+        let req_id = env.header.req_id.clone().unwrap_or_default();
+
+        // Strict first-party JSON parsing — no speculative raw-text fallback.
+        let payload = match serde_json::from_slice::<PromptSendPayload>(&env.body) {
+            Ok(p) => p,
+            Err(e) => {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    Some(req_id),
+                    format!("invalid prompt.send JSON: {e}"),
+                )
+                .await;
+                return;
+            }
         };
-        if sess.session_id != env.header.session_id || sess.active_turn.is_some() {
-            return;
-        }
-        let text = match serde_json::from_slice::<PromptSendPayload>(&env.body) {
-            Ok(p) => p.text,
-            Err(_) => match String::from_utf8(env.body) {
-                Ok(s) => s,
-                Err(_) => return,
+
+        let provider_sid = match self.session.as_ref() {
+            Some(s) if s.session_id == session_id && s.active_turn.is_none() => match &s.phase {
+                SessionPhase::Ready { provider_session_id } => provider_session_id.clone(),
+                _ => {
+                    self.emit_cmd_rejected(
+                        &session_id,
+                        Some(req_id),
+                        "session handshake not ready yet".to_string(),
+                    )
+                    .await;
+                    return;
+                }
             },
+            Some(s) if s.session_id == session_id => {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    Some(req_id),
+                    "session is busy with an active turn".to_string(),
+                )
+                .await;
+                return;
+            }
+            _ => {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    Some(req_id),
+                    "session is not open".to_string(),
+                )
+                .await;
+                return;
+            }
+        };
+
+        let peer = self.session.as_ref().unwrap().peer.clone();
+        let prompt_rpc_id = match peer
+            .send_request(
+                "session/prompt",
+                json!({
+                    "sessionId": provider_sid,
+                    "prompt": [{ "type": "text", "text": payload.text }],
+                }),
+            )
+            .await
+        {
+            Ok(id) => id,
+            Err(err) => {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    Some(req_id),
+                    format!("failed to write session/prompt: {err}"),
+                )
+                .await;
+                return;
+            }
         };
 
         let turn_id = Uuid::new_v4().to_string();
         let exec_id = Uuid::new_v4().to_string();
-        let req_id = env.header.req_id.unwrap_or_default();
 
         let mut start_hdr =
-            EnvelopeHeader::new(EnvelopeKind::TurnStarted, sess.session_id.clone(), now_ms());
+            EnvelopeHeader::new(EnvelopeKind::TurnStarted, session_id.clone(), now_ms());
         start_hdr.turn_id = Some(turn_id.clone());
         start_hdr.exec_id = Some(exec_id.clone());
-        start_hdr.req_id = if req_id.is_empty() {
-            None
-        } else {
-            Some(req_id.clone())
-        };
-        emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            sess,
-            start_hdr,
-            Vec::new(),
-        );
+        start_hdr.req_id = Some(req_id.clone());
+        if !self.emit_lifecycle_fact(start_hdr, Vec::new()).await {
+            return;
+        }
 
-        sess.active_turn = Some(ActiveTurn {
-            turn_id,
-            exec_id: exec_id.clone(),
-            req_id,
-            accumulated_text: String::new(),
-            live_no: 0,
-            cancelled: false,
-        });
-
-        let peer = sess.peer.clone();
-        let session_id = sess.session_id.clone();
-        let provider_sid = sess.provider_session_id.clone();
-        let done_tx = self.prompt_done_tx.clone();
-
-        tokio::spawn(async move {
-            let result = peer
-                .call(
-                    "session/prompt",
-                    json!({
-                        "sessionId": provider_sid,
-                        "prompt": [{ "type": "text", "text": text }],
-                    }),
-                )
-                .await;
-            let _ = done_tx.send(PromptFinished {
-                session_id,
+        if let Some(sess) = self.session.as_mut() {
+            sess.active_turn = Some(ActiveTurn {
+                prompt_rpc_id,
+                turn_id,
                 exec_id,
-                result,
+                req_id,
+                accumulated_text: String::new(),
+                live_no: 0,
+                cancelled: false,
             });
-        });
+        }
     }
 
     async fn handle_hook_resolve(&mut self, env: Envelope) {
-        let Some(sess) = self.session.as_mut() else {
-            return;
+        let session_id = env.header.session_id.clone();
+        let req_id = env.header.req_id.clone();
+
+        // Strict first-party JSON parsing — never silently coerce malformed JSON to cancel.
+        let response_val: Value = match serde_json::from_slice(&env.body) {
+            Ok(v) => v,
+            Err(e) => {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    req_id,
+                    format!("invalid hook.resolve JSON: {e}"),
+                )
+                .await;
+                return;
+            }
         };
-        if sess.session_id != env.header.session_id {
-            return;
-        }
+
         let Some(hook_id) = env.header.hook_id.clone() else {
             return;
         };
-        let Some(hook) = sess.pending_hooks.get(&hook_id) else {
-            return;
+        let removed = {
+            let Some(sess) = self.session.as_mut() else {
+                self.emit_cmd_rejected(&session_id, req_id, "no open session".to_string())
+                    .await;
+                return;
+            };
+            if sess.session_id != session_id {
+                self.emit_cmd_rejected(&session_id, req_id, "session mismatch".to_string())
+                    .await;
+                return;
+            }
+            let valid = sess.pending_hooks.get(&hook_id).is_some_and(|hook| {
+                env.header.exec_id.as_deref() == Some(hook.exec_id.as_str())
+                    && env.header.hook_kind == Some(hook.hook_kind)
+                    && sess
+                        .active_turn
+                        .as_ref()
+                        .is_some_and(|t| t.exec_id == hook.exec_id)
+            });
+            if !valid {
+                None
+            } else {
+                sess.pending_hooks.remove(&hook_id)
+            }
         };
-        if env.header.exec_id.as_deref() != Some(hook.exec_id.as_str())
-            || env.header.hook_kind != Some(hook.hook_kind)
-        {
-            return;
-        }
-        // Only resolve hooks belonging to the currently active execution.
-        if sess
-            .active_turn
-            .as_ref()
-            .map_or(true, |t| t.exec_id != hook.exec_id)
-        {
-            return;
-        }
-        let Some(hook) = sess.pending_hooks.remove(&hook_id) else {
+
+        let Some(hook) = removed else {
+            self.emit_cmd_rejected(
+                &session_id,
+                req_id,
+                format!("hook \"{hook_id}\" not open on active execution"),
+            )
+            .await;
             return;
         };
 
-        let response_val: Value = serde_json::from_slice(&env.body)
-            .unwrap_or_else(|_| json!({ "outcome": { "outcome": "cancelled" } }));
-        let _ = hook.responder.reply_result(response_val).await;
+        if let Err(err) = hook.responder.reply_result(response_val) {
+            self.emit_cmd_rejected(
+                &session_id,
+                req_id,
+                format!("failed to reply to ACP permission request: {err}"),
+            )
+            .await;
+            return;
+        }
 
-        let mut closed_hdr =
-            EnvelopeHeader::new(EnvelopeKind::HookClosed, sess.session_id.clone(), now_ms());
+        let mut closed_hdr = EnvelopeHeader::new(EnvelopeKind::HookClosed, session_id, now_ms());
         closed_hdr.turn_id = Some(hook.turn_id);
         closed_hdr.exec_id = Some(hook.exec_id);
         closed_hdr.hook_id = Some(hook_id);
         closed_hdr.hook_kind = Some(hook.hook_kind);
-        emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            sess,
-            closed_hdr,
-            Vec::new(),
-        );
+        let _ = self.emit_lifecycle_fact(closed_hdr, Vec::new()).await;
     }
 
     async fn handle_turn_cancel(&mut self, env: Envelope) {
-        let Some(sess) = self.session.as_mut() else {
+        let session_id = env.header.session_id.clone();
+        let req_id = env.header.req_id.clone();
+        let Some(target_exec_id) = env.header.exec_id.as_deref() else {
+            self.emit_cmd_rejected(
+                &session_id,
+                req_id,
+                "turn.cancel requires exec_id to prevent cancelling a newer turn".to_string(),
+            )
+            .await;
             return;
         };
-        if sess.session_id != env.header.session_id {
+
+        let cancel_target = {
+            let Some(sess) = self.session.as_mut() else {
+                self.emit_cmd_rejected(&session_id, req_id, "no open session".to_string())
+                    .await;
+                return;
+            };
+            if sess.session_id != session_id {
+                self.emit_cmd_rejected(&session_id, req_id, "session mismatch".to_string())
+                    .await;
+                return;
+            }
+            let matched = sess
+                .active_turn
+                .as_mut()
+                .filter(|t| t.exec_id == target_exec_id);
+            match (matched, &sess.phase) {
+                (Some(turn), SessionPhase::Ready { provider_session_id }) => {
+                    turn.cancelled = true;
+                    sess.pending_hooks.clear();
+                    Some((sess.peer.clone(), provider_session_id.clone()))
+                }
+                _ => None,
+            }
+        };
+
+        let Some((peer, provider_sid)) = cancel_target else {
+            self.emit_cmd_rejected(
+                &session_id,
+                req_id,
+                format!("exec_id \"{target_exec_id}\" is not active"),
+            )
+            .await;
             return;
-        }
-        if let Some(turn) = sess.active_turn.as_mut() {
-            turn.cancelled = true;
-        }
-        // Drop any open pending hooks so child unblocks without emitting late hook.closed.
-        sess.pending_hooks.clear();
-        let _ = sess
-            .peer
-            .notify("session/cancel", json!({ "sessionId": sess.provider_session_id }))
+        };
+
+        let _ = peer
+            .notify("session/cancel", json!({ "sessionId": provider_sid }))
             .await;
     }
 
     fn handle_acp_notification(&mut self, method: &str, params: Option<Value>) {
+        // Notifications during session/load history replay are drained cleanly here
+        // without blocking the single FIFO reader.
         if method != "session/update" {
             return;
         }
@@ -524,11 +629,7 @@ impl Engine {
         let Some(update) = params.as_ref().and_then(|p| p.get("update")) else {
             return;
         };
-        let kind = update
-            .get("sessionUpdate")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if kind != "agent_message_chunk" {
+        if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
             return;
         }
         let Some(text) = update
@@ -561,7 +662,7 @@ impl Engine {
         live_hdr.seq = Some(anchor_seq);
         live_hdr.live_no = Some(turn.live_no);
         self.outbound
-            .try_send_live(Envelope::new(live_hdr, text.as_bytes().to_vec()));
+            .try_send_live(&Envelope::new(live_hdr, text.as_bytes().to_vec()));
     }
 
     async fn handle_acp_request(
@@ -571,89 +672,211 @@ impl Engine {
         responder: RequestResponder,
     ) {
         if method != "session/request_permission" {
-            let _ = responder
-                .reply_error(-32601, &format!("unsupported client method: {method}"))
-                .await;
+            let _ = responder.reply_error(-32601, &format!("unsupported client method: {method}"));
             return;
         }
-        let Some(sess) = self.session.as_mut() else {
-            let _ = responder.reply_error(-32000, "no active session").await;
+        let Some((session_id, turn_id, exec_id)) = self.session.as_ref().and_then(|s| {
+            s.active_turn
+                .as_ref()
+                .map(|t| (s.session_id.clone(), t.turn_id.clone(), t.exec_id.clone()))
+        }) else {
+            let _ = responder.reply_error(-32000, "no active turn");
             return;
         };
-        let Some(turn) = sess.active_turn.as_ref() else {
-            let _ = responder.reply_error(-32000, "no active turn").await;
-            return;
-        };
-        let turn_id = turn.turn_id.clone();
-        let exec_id = turn.exec_id.clone();
 
-        // Globally unique UUIDv4 hook_id (never reuse CLI's local JSON-RPC id).
+        let body = serde_json::to_vec(&params.unwrap_or(Value::Null)).unwrap_or_default();
         let hook_id = Uuid::new_v4().to_string();
+
+        // Pre-validate size budget BEFORE registering the hook or allocating seq!
         let mut open_hdr =
-            EnvelopeHeader::new(EnvelopeKind::HookOpened, sess.session_id.clone(), now_ms());
+            EnvelopeHeader::new(EnvelopeKind::HookOpened, session_id.clone(), now_ms());
         open_hdr.turn_id = Some(turn_id.clone());
         open_hdr.exec_id = Some(exec_id.clone());
         open_hdr.hook_id = Some(hook_id.clone());
         open_hdr.hook_kind = Some(HookKind::Approval);
+        open_hdr.boot_epoch = Some(self.boot_epoch);
+        open_hdr.seq = Some(1); // placeholder for budget validation only
+        if let Err(err) = self.outbound.encode(&Envelope::new(open_hdr.clone(), body.clone())) {
+            let _ = responder.reply_error(-32000, &format!("permission payload exceeds frame limit: {err}"));
+            self.emit_cmd_rejected(
+                &session_id,
+                None,
+                format!("hook.opened exceeded frame limit and was rejected: {err}"),
+            )
+            .await;
+            return;
+        }
 
-        let body = serde_json::to_vec(&params.unwrap_or(Value::Null)).unwrap_or_default();
-        sess.pending_hooks.insert(
-            hook_id,
-            PendingHook {
-                exec_id,
-                turn_id,
-                hook_kind: HookKind::Approval,
-                responder,
-            },
-        );
-        emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            sess,
-            open_hdr,
-            body,
-        );
+        if let Some(sess) = self.session.as_mut() {
+            sess.pending_hooks.insert(
+                hook_id,
+                PendingHook {
+                    exec_id,
+                    turn_id,
+                    hook_kind: HookKind::Approval,
+                    responder,
+                },
+            );
+        }
+
+        let _ = self.emit_lifecycle_fact(open_hdr, body).await;
     }
 
-    fn handle_prompt_finished(&mut self, done: PromptFinished) {
-        let Some(sess) = self.session.as_mut() else {
+    async fn handle_acp_response(&mut self, id: i64, result: Result<Value, String>) {
+        // 1. Check handshake phases first.
+        let phase_action = match self.session.as_ref().map(|s| &s.phase) {
+            Some(SessionPhase::Initializing {
+                rpc_id,
+                open_req_id,
+                cwd,
+                resume_id,
+                deadline,
+            }) if *rpc_id == id => Some((
+                0u8,
+                open_req_id.clone(),
+                cwd.clone(),
+                resume_id.clone(),
+                *deadline,
+            )),
+            Some(SessionPhase::Opening {
+                rpc_id,
+                open_req_id,
+                resume_id,
+                deadline,
+            }) if *rpc_id == id => Some((
+                1u8,
+                open_req_id.clone(),
+                String::new(),
+                resume_id.clone(),
+                *deadline,
+            )),
+            _ => None,
+        };
+
+        if let Some((stage, open_req_id, cwd, resume_id, deadline)) = phase_action {
+            if stage == 0 {
+                // `initialize` response.
+                if let Err(err) = result {
+                    self.abort_opening(open_req_id, format!("initialize failed: {err}"))
+                        .await;
+                    return;
+                }
+                let peer = self.session.as_ref().unwrap().peer.clone();
+                let rpc_res = if let Some(ref rid) = resume_id {
+                    peer.send_request(
+                        "session/load",
+                        json!({ "sessionId": rid, "cwd": cwd, "mcpServers": [] }),
+                    )
+                    .await
+                } else {
+                    peer.send_request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+                        .await
+                };
+                match rpc_res {
+                    Ok(open_rpc_id) => {
+                        if let Some(sess) = self.session.as_mut() {
+                            sess.phase = SessionPhase::Opening {
+                                rpc_id: open_rpc_id,
+                                open_req_id,
+                                resume_id,
+                                deadline,
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        self.abort_opening(open_req_id, format!("session open RPC send failed: {err}"))
+                            .await;
+                    }
+                }
+                return;
+            } else {
+                // `session/new` or `session/load` response.
+                let provider_sid = match result {
+                    Ok(val) => val
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(resume_id)
+                        .filter(|s| !s.is_empty()),
+                    Err(err) => {
+                        self.abort_opening(
+                            open_req_id,
+                            format!("session open/load failed (turn not started): {err}"),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let Some(provider_sid) = provider_sid else {
+                    self.abort_opening(open_req_id, "provider returned empty sessionId".to_string())
+                        .await;
+                    return;
+                };
+
+                let (session_id, child_pid) = {
+                    let sess = self.session.as_mut().unwrap();
+                    sess.phase = SessionPhase::Ready {
+                        provider_session_id: provider_sid.clone(),
+                    };
+                    (sess.session_id.clone(), sess.child.pid())
+                };
+
+                let resume_hdr =
+                    EnvelopeHeader::new(EnvelopeKind::ResumeUpdated, session_id.clone(), now_ms());
+                if !self
+                    .emit_lifecycle_fact(resume_hdr, provider_sid.clone().into_bytes())
+                    .await
+                {
+                    return;
+                }
+
+                let mut ready_hdr =
+                    EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id, now_ms());
+                ready_hdr.event_type = Some("session.ready".to_string());
+                ready_hdr.req_id = Some(open_req_id);
+                let ready_body = json!({
+                    "providerSessionId": provider_sid,
+                    "childPid": child_pid,
+                })
+                .to_string()
+                .into_bytes();
+                let _ = self.emit_lifecycle_fact(ready_hdr, ready_body).await;
+                return;
+            }
+        }
+
+        // 2. Check active `session/prompt` response (guaranteed AFTER all preceding notifications).
+        let finished_turn = self.session.as_mut().and_then(|sess| {
+            if sess
+                .active_turn
+                .as_ref()
+                .is_some_and(|t| t.prompt_rpc_id == id)
+            {
+                sess.pending_hooks.clear();
+                sess.active_turn
+                    .take()
+                    .map(|turn| (sess.session_id.clone(), turn))
+            } else {
+                None
+            }
+        });
+
+        let Some((session_id, turn)) = finished_turn else {
             return;
         };
-        if sess.session_id != done.session_id {
-            return;
-        }
-        if sess
-            .active_turn
-            .as_ref()
-            .map_or(true, |t| t.exec_id != done.exec_id)
-        {
-            return;
-        }
-        let Some(turn) = sess.active_turn.take() else {
-            return;
-        };
-        sess.pending_hooks.clear();
 
         if !turn.accumulated_text.is_empty() {
             for chunk in split_utf8_chunks(&turn.accumulated_text, MAX_TEXT_FACT_BODY_BYTES) {
                 let mut fact_hdr =
-                    EnvelopeHeader::new(EnvelopeKind::EvtFact, sess.session_id.clone(), now_ms());
+                    EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id.clone(), now_ms());
                 fact_hdr.event_type = Some("text.final".to_string());
                 fact_hdr.turn_id = Some(turn.turn_id.clone());
                 fact_hdr.exec_id = Some(turn.exec_id.clone());
-                emit_fact(
-                    &self.outbound,
-                    self.boot_epoch,
-                    &mut self.session_next_seq,
-                    sess,
-                    fact_hdr,
-                    chunk.as_bytes().to_vec(),
-                );
+                self.emit_best_effort_fact(fact_hdr, chunk.as_bytes().to_vec());
             }
         }
 
-        let terminal = match (&done.result, turn.cancelled) {
+        let terminal = match (&result, turn.cancelled) {
             (_, true) => TerminalStatus::Cancelled,
             (Ok(val), false) => match val.get("stopReason").and_then(Value::as_str) {
                 Some("cancelled") => TerminalStatus::Cancelled,
@@ -662,8 +885,7 @@ impl Engine {
             (Err(_), false) => TerminalStatus::Failed,
         };
 
-        let mut end_hdr =
-            EnvelopeHeader::new(EnvelopeKind::TurnEnded, sess.session_id.clone(), now_ms());
+        let mut end_hdr = EnvelopeHeader::new(EnvelopeKind::TurnEnded, session_id, now_ms());
         end_hdr.turn_id = Some(turn.turn_id);
         end_hdr.exec_id = Some(turn.exec_id);
         end_hdr.req_id = if turn.req_id.is_empty() {
@@ -673,24 +895,37 @@ impl Engine {
         };
         end_hdr.terminal = Some(terminal);
         end_hdr.bg_open = Some(false);
-        emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            sess,
-            end_hdr,
-            Vec::new(),
-        );
+        let _ = self.emit_lifecycle_fact(end_hdr, Vec::new()).await;
     }
 
-    fn handle_acp_closed(&mut self) {
+    async fn abort_opening(&mut self, open_req_id: String, reason: String) {
+        if let Some(mut sess) = self.session.take() {
+            let sid = sess.session_id.clone();
+            sess.child.kill_tree().await;
+            self.acp_events = None;
+            self.emit_open_failed(&sid, Some(open_req_id), reason).await;
+        }
+    }
+
+    async fn handle_acp_closed(&mut self) {
         let Some(sess) = self.session.as_mut() else {
             return;
         };
         sess.pending_hooks.clear();
+
+        // If closed during handshake, emit open_failed and clear session.
+        if let SessionPhase::Initializing { open_req_id, .. }
+        | SessionPhase::Opening { open_req_id, .. } = &sess.phase
+        {
+            let req_id = open_req_id.clone();
+            self.abort_opening(req_id, "ACP child closed during handshake".to_string())
+                .await;
+            return;
+        }
+
+        let sid = sess.session_id.clone();
         if let Some(turn) = sess.active_turn.take() {
-            let mut end_hdr =
-                EnvelopeHeader::new(EnvelopeKind::TurnEnded, sess.session_id.clone(), now_ms());
+            let mut end_hdr = EnvelopeHeader::new(EnvelopeKind::TurnEnded, sid, now_ms());
             end_hdr.turn_id = Some(turn.turn_id);
             end_hdr.exec_id = Some(turn.exec_id);
             end_hdr.req_id = if turn.req_id.is_empty() {
@@ -700,15 +935,143 @@ impl Engine {
             };
             end_hdr.terminal = Some(TerminalStatus::Unknown);
             end_hdr.bg_open = Some(false);
-            emit_fact(
-            &self.outbound,
-            self.boot_epoch,
-            &mut self.session_next_seq,
-            sess,
-            end_hdr,
-            Vec::new(),
-        );
+            let _ = self.emit_lifecycle_fact(end_hdr, Vec::new()).await;
         }
+    }
+
+    async fn emit_open_failed(&mut self, session_id: &str, req_id: Option<String>, error: String) {
+        let mut hdr = EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id.to_string(), now_ms());
+        hdr.event_type = Some("session.open_failed".to_string());
+        hdr.req_id = req_id;
+        let body = json!({ "error": error }).to_string().into_bytes();
+        let _ = self.emit_lifecycle_fact(hdr, body).await;
+    }
+
+    async fn emit_cmd_rejected(
+        &mut self,
+        session_id: &str,
+        req_id: Option<String>,
+        reason: String,
+    ) {
+        let mut hdr = EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id.to_string(), now_ms());
+        hdr.event_type = Some("cmd.rejected".to_string());
+        hdr.req_id = req_id;
+        let body = json!({ "reason": reason }).to_string().into_bytes();
+        let _ = self.emit_lifecycle_fact(hdr, body).await;
+    }
+
+    /// Emits a non-lifecycle fact non-blockingly; on queue saturation, tracks
+    /// an explicit `gap` range that is proactively drained as soon as capacity
+    /// returns.
+    fn emit_best_effort_fact(&mut self, mut header: EnvelopeHeader, body: Vec<u8>) {
+        let sid = header.session_id.clone();
+        if let Some(sess) = self.session.as_mut().filter(|s| s.session_id == sid) {
+            if let Some((gap_from, gap_to)) = sess.pending_gap {
+                let gap_seq = gap_to + 1;
+                let mut gap_hdr = EnvelopeHeader::new(EnvelopeKind::Gap, sid.clone(), now_ms());
+                gap_hdr.boot_epoch = Some(self.boot_epoch);
+                gap_hdr.seq = Some(gap_seq);
+                gap_hdr.gap_from = Some(gap_from);
+                gap_hdr.gap_to = Some(gap_to);
+                if let Ok(bytes) = self.outbound.encode(&Envelope::new(gap_hdr, Vec::new())) {
+                    if self.outbound.fact_tx.try_send(bytes).is_ok() {
+                        sess.pending_gap = None;
+                        *self.session_next_seq.entry(sid.clone()).or_insert(1) = gap_seq + 1;
+                    } else {
+                        let next_counter = self.session_next_seq.entry(sid).or_insert(1);
+                        let dropped = *next_counter;
+                        *next_counter += 1;
+                        sess.pending_gap = Some((gap_from, dropped));
+                        return;
+                    }
+                }
+            }
+        }
+
+        let seq = {
+            let entry = self.session_next_seq.entry(sid.clone()).or_insert(1);
+            let s = *entry;
+            *entry += 1;
+            s
+        };
+        header.boot_epoch = Some(self.boot_epoch);
+        header.seq = Some(seq);
+        let Ok(bytes) = self.outbound.encode(&Envelope::new(header, body)) else {
+            if let Some(sess) = self.session.as_mut().filter(|s| s.session_id == sid) {
+                sess.pending_gap = Some(match sess.pending_gap {
+                    Some((from, _)) => (from, seq),
+                    None => (seq, seq),
+                });
+            }
+            return;
+        };
+        if self.outbound.fact_tx.try_send(bytes).is_err() {
+            if let Some(sess) = self.session.as_mut().filter(|s| s.session_id == sid) {
+                sess.pending_gap = Some(match sess.pending_gap {
+                    Some((from, _)) => (from, seq),
+                    None => (seq, seq),
+                });
+            }
+        }
+    }
+
+    /// Emits a critical lifecycle fact (flushing any pending `gap` first) with a
+    /// bounded send timeout. If host stdout is permanently wedged or encoding
+    /// fails, sets `fatal_abort` so `yingzao-acpd` tears down cleanly and host
+    /// sees EOF instead of hanging on a lost approval or terminal state.
+    async fn emit_lifecycle_fact(&mut self, mut header: EnvelopeHeader, body: Vec<u8>) -> bool {
+        let sid = header.session_id.clone();
+
+        // Flush pending gap before any lifecycle fact so seq stays strictly contiguous.
+        if let Some((gap_from, gap_to)) = self
+            .session
+            .as_ref()
+            .filter(|s| s.session_id == sid)
+            .and_then(|s| s.pending_gap)
+        {
+            let gap_seq = gap_to + 1;
+            let mut gap_hdr = EnvelopeHeader::new(EnvelopeKind::Gap, sid.clone(), now_ms());
+            gap_hdr.boot_epoch = Some(self.boot_epoch);
+            gap_hdr.seq = Some(gap_seq);
+            gap_hdr.gap_from = Some(gap_from);
+            gap_hdr.gap_to = Some(gap_to);
+            let Ok(gap_bytes) = self.outbound.encode(&Envelope::new(gap_hdr, Vec::new())) else {
+                self.fatal_abort = true;
+                return false;
+            };
+            if tokio::time::timeout(LIFECYCLE_SEND_TIMEOUT, self.outbound.fact_tx.send(gap_bytes))
+                .await
+                .map_or(true, |r| r.is_err())
+            {
+                self.fatal_abort = true;
+                return false;
+            }
+            if let Some(sess) = self.session.as_mut().filter(|s| s.session_id == sid) {
+                sess.pending_gap = None;
+            }
+            *self.session_next_seq.entry(sid.clone()).or_insert(1) = gap_seq + 1;
+        }
+
+        let seq = {
+            let entry = self.session_next_seq.entry(sid).or_insert(1);
+            let s = *entry;
+            *entry += 1;
+            s
+        };
+        header.boot_epoch = Some(self.boot_epoch);
+        header.seq = Some(seq);
+        let Ok(bytes) = self.outbound.encode(&Envelope::new(header, body)) else {
+            self.fatal_abort = true;
+            return false;
+        };
+        if tokio::time::timeout(LIFECYCLE_SEND_TIMEOUT, self.outbound.fact_tx.send(bytes))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            self.fatal_abort = true;
+            return false;
+        }
+        true
     }
 
     fn record_req_id(&mut self, req_id: &str) -> bool {
@@ -724,61 +1087,6 @@ impl Engine {
         self.seen_req_order.push_back(req_id.to_string());
         true
     }
-}
-
-/// Allocates the next `seq`, flushes any pending `gap` envelope first, and
-/// enqueues the fact non-blockingly (recording a gap if the bounded fact queue
-/// is saturated so host stdout stalls never deadlock child stdout reads).
-fn emit_fact(
-    outbound: &OutboundSender,
-    boot_epoch: u64,
-    session_next_seq: &mut HashMap<String, u64>,
-    sess: &mut SessionRuntime,
-    mut header: EnvelopeHeader,
-    body: Vec<u8>,
-) {
-    let next_counter = session_next_seq
-        .entry(sess.session_id.clone())
-        .or_insert(1);
-
-    if let Some((gap_from, gap_to)) = sess.pending_gap {
-        let gap_seq = gap_to + 1;
-        let mut gap_hdr =
-            EnvelopeHeader::new(EnvelopeKind::Gap, sess.session_id.clone(), now_ms());
-        gap_hdr.boot_epoch = Some(boot_epoch);
-        gap_hdr.seq = Some(gap_seq);
-        gap_hdr.gap_from = Some(gap_from);
-        gap_hdr.gap_to = Some(gap_to);
-        if outbound.try_send_fact(Envelope::new(gap_hdr, Vec::new())) {
-            sess.pending_gap = None;
-            *next_counter = gap_seq + 1;
-        } else {
-            let dropped_seq = *next_counter;
-            *next_counter += 1;
-            sess.pending_gap = Some((gap_from, dropped_seq));
-            return;
-        }
-    }
-
-    let seq = alloc_seq(next_counter, sess);
-    header.boot_epoch = Some(boot_epoch);
-    header.seq = Some(seq);
-    if !outbound.try_send_fact(Envelope::new(header, body)) {
-        sess.pending_gap = Some(match sess.pending_gap {
-            Some((from, _)) => (from, seq),
-            None => (seq, seq),
-        });
-    }
-}
-
-fn alloc_seq(next_counter: &mut u64, sess: &mut SessionRuntime) -> u64 {
-    let seq = *next_counter;
-    *next_counter += 1;
-    if sess.unacked_facts.len() >= UNACKED_RING_CAP {
-        sess.unacked_facts.pop_front();
-    }
-    sess.unacked_facts.push_back(seq);
-    seq
 }
 
 fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
@@ -800,6 +1108,23 @@ async fn recv_optional(rx: &mut Option<mpsc::Receiver<AcpEvent>>) -> Option<AcpE
         Some(channel) => channel.recv().await,
         None => std::future::pending().await,
     }
+}
+
+async fn sleep_until_optional(deadline: Option<Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn reserve_if_pending_gap(
+    tx: &mpsc::Sender<Vec<u8>>,
+    has_pending_gap: bool,
+) -> Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>> {
+    if !has_pending_gap {
+        return std::future::pending().await;
+    }
+    tx.clone().reserve_owned().await
 }
 
 fn now_ms() -> i64 {

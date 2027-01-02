@@ -3,6 +3,7 @@
 Minimal stateless-disk **Polyglot Yingzao** ACP execution engine speaking the `v2.1` binary-framed envelope protocol over `stdin` / `stdout`.
 
 ## Responsibilities
-- Spawn and supervise the target ACP CLI child process inside a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + IOCP drain) or Unix process group (`setpgid` + `killpg`) so force-killing `yingzao-acpd` or closing `stdin` leaves **zero orphan CLI processes**.
-- Adapt ACP NDJSON JSON-RPC 2.0 (`initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/update`, `session/request_permission`) to `v2.1` envelopes (`turn.started`, `evt.live`, `evt.fact`, `hook.opened`, `hook.closed`, `resume.updated`, `turn.ended`).
-- Never hold sole copies of durable history, never block reading child `stdout` when host output lags (sheds oldest `evt.live` fragments first), and never wait on `engine.ack` before exiting.
+- **Race-free Windows supervision**: spawns ACP child processes with `CREATE_SUSPENDED | CREATE_NO_WINDOW`, assigns the suspended process to an anonymous Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + IOCP `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`), refuses to run if Job Object assignment fails, and only then calls `ResumeThread`. Hard-killing `yingzao-acpd` or closing `stdin` terminates the child and all grandchildren with zero orphans.
+- **Linux supervision**: places the child in its own process group (`setpgid(0, 0)`, checked) and sets `PR_SET_PDEATHSIG(SIGKILL)`. *(Note: macOS hard-kill parent-death supervision requires a parent-exit watchdog and is not yet claimed.)*
+- **Single-FIFO ACP ordering**: one stdout reader delivers notifications, incoming requests, RPC responses, and EOF in exact wire order — eliminating last-delta vs prompt-completion races and `session/load` replay deadlocks.
+- **Non-blocking bounded output**: `evt.live` sheds freely when host stdout lags; non-lifecycle facts track explicit `gap` ranges and flush proactively when capacity returns; critical lifecycle facts (`hook.opened`, `turn.ended`, etc.) use a bounded send timeout and tear down cleanly if host stdout is wedged dead.
