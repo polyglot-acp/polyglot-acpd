@@ -34,21 +34,21 @@ flowchart TB
 
 ## Architecture Guardrails (CI-Enforced)
 
-To keep the rewrite lean and prevent legacy coupling from creeping back in, [`.github/workflows/yingzao-ci.yml`](.github/workflows/yingzao-ci.yml) runs exclusively on `yingzao/main` (Linux + Windows, touching only `yingzao-*` crates and never legacy `main` or `v*` release tags) and executes [`tools/check_yingzao_arch.py`](tools/check_yingzao_arch.py):
+To keep the rewrite lean and prevent legacy coupling from creeping back in, [`.github/workflows/yingzao-ci.yml`](.github/workflows/yingzao-ci.yml) runs automatically on `push`/`pull_request` targeting `yingzao/main` (plus manual `workflow_dispatch`; Linux + Windows, checking only `yingzao-*` crates and never touching legacy `main` or `v*` release tags) and executes [`tools/check_yingzao_arch.py`](tools/check_yingzao_arch.py):
 
 1. **Transitive Crate Isolation (`cargo metadata` `resolve.nodes`)**:
-   - **Purpose**: Walks the real Cargo dependency graph (including renamed and transitive dependencies) to guarantee `yingzao-*` crates never pull in any quarantined legacy `acpd-*` crate, and `yingzao-envelope` stays strictly below `yingzao-acpd`.
-2. **Star-Shaped Sibling Modules & Rust Privacy Encapsulation**:
+   - **Purpose**: Walks the real Cargo dependency graph across all resolved packages (including renamed and transitive workspace, path, or git dependencies) to guarantee `yingzao-*` crates never pull in any `acpd-*` crate, and `yingzao-envelope` stays strictly below `yingzao-acpd`.
+2. **Zero Compiled Unit Tests in Production `src/` (`cargo test --lib --bins -- --list`)**:
+   - **Purpose**: Uses `rustc`'s own test harness listing (zero hand-rolled parser) to prove zero unit tests or benchmarks are compiled into `crates/yingzao-*/src/`. Lean wire contract tests live under `crates/yingzao-envelope/tests/`, and engine behavior is proved via real OS end-to-end probes against `polyglot-core`.
+3. **Star-Shaped Sibling Modules & Layout Guardrail**:
    - Target layout inside `crates/yingzao-acpd/src/`:
      ```text
      main ──▶ engine ──▶ process / acp_peer / acp_protocol / delivery
        └──▶ delivery (outbound writer channel)
      ```
-   - **Purpose**: `process`, `acp_peer`, `acp_protocol`, and `delivery` are independent **sibling** modules. Creating a nested `crates/yingzao-acpd/src/engine/` submodule directory is forbidden by CI because Rust child modules automatically gain access to parent `private` fields, which would let extracted helpers secretly mutate `Engine` internals.
-3. **Zero Inline `#[cfg(test)]` in Production Sources (`crates/yingzao-*/src/`)**:
-   - **Purpose**: Keeps production modules free of test-only code bloat; lean wire contracts live under `crates/yingzao-envelope/tests/`, and engine behavior is proved via real OS end-to-end probes against `polyglot-core`.
+   - **Purpose**: `process`, `acp_peer`, `acp_protocol`, and `delivery` are independent **sibling** modules. CI includes a low-cost guardrail rejecting any `crates/yingzao-acpd/src/engine/` submodule directory (because Rust child modules automatically inherit access to parent `private` fields). Inline `mod` / `#[path]` declarations, `&mut Engine` leakage, and new Cargo dependencies remain enforced by independent code review.
 
-> **Who guards the guard?** Any PR that modifies `tools/check_yingzao_arch.py` or `.github/workflows/yingzao-ci.yml` to relax an architecture rule must be an independent PR with explicit independent review — never bundled with the feature or fix PR trying to pass the gate.
+> **Who guards the guard?** Any PR that modifies `tools/check_yingzao_arch.py` or `.github/workflows/yingzao-ci.yml` to relax an architecture rule or remove a check must be an independent PR with explicit independent review — never bundled with the feature or fix PR trying to pass the gate.
 
 ## Workspace Layout on `yingzao/main`
 
