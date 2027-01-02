@@ -1,50 +1,32 @@
-# Agent Guidelines (`polyglot-acpd`)
+# Agent Guidelines (`polyglot-acpd` · `yingzao/main`)
 
-Engineering charter and mandatory conventions for human contributors and coding agents working in `polyglot-acpd`.
+Mandatory engineering charter for contributors and coding agents working on the **Polyglot Yingzao** rewrite in `polyglot-acpd`.
 
-## 1. Documentation, Wire Ownership & Entity Provenance
+## 1. Branch & Release Guardrails (CRITICAL)
 
-- **Single-Writer Ownership Rule:** Every wire protocol field in `crates/acpd-core/src/protocol/` MUST have a single clear authoritative writer (Engine, Host, or Client). Non-owning peers MUST treat the field as read-only and never clobber it during unrelated control-plane updates or hydration (for example, the engine advances `SessionHeader.updated_at` only on initial creation or real conversational content activity; control-plane metadata updates and cold hydration preserve it verbatim).
-- **Mandatory Brief SVO Doc Comment Rule (Compiler-Enforced):** Every public item, struct field, and enum variant in `crates/acpd-core/src/protocol/` MUST carry a brief, clear Subject-Verb-Object (SVO) `///` doc comment stating who writes it, when it changes, and who treats it as read-only. Enforced natively by `#![deny(missing_docs)]` inside `crates/acpd-core/src/protocol/mod.rs` — never via hand-maintained allowlists or regex/source-text scanners.
-- **No Manual Enumeration by Default (如非必要切勿穷举):** Never introduce hand-maintained allowlists, blacklists, keyword-scanning scripts, or ad-hoc string enumerations whenever the compiler (`#![deny(missing_docs)]`, exhaustive `match`, strong types), schema validation, or a structural invariant can enforce the rule natively.
-- **Business-origin documentation:** Every domain entity, struct, enum variant, or public RPC type introduced for a business or product requirement MUST carry a doc comment stating:
-  1. **Origin** (which requirement, ADR, or protocol section introduced it), and
-  2. **Purpose / invariant** (why it exists and what guarantee it preserves).
-- **Upstream / downstream annotations:** At every module README and cross-layer boundary (FFI exports, Hub RPC dispatch entrypoints, provider adapter entrypoints, and state transition boundaries), explicitly note:
-  - **Callers (upstream):** who invokes this module/entrypoint, and
-  - **Callees (downstream):** what lower-level modules or external systems it delegates to.
-  Do not litter tiny internal helper functions with caller lists that rot on refactor.
+- **Legacy `main` is frozen**: Never open PRs targeting legacy `main`, and never push `v*` release tags from `yingzao/*` branches (which would trigger legacy release workflows).
+- **Yingzao branch convention**: Integration mainline is `yingzao/main`; feature/fix branches use `yingzao/<slice>` (never create a bare `yingzao` branch, which collides with `refs/heads/yingzao/*`).
+- **Legacy crates are quarantined**: `crates/acpd-core`, `crates/acpd-ffi`, and `crates/acpd-daemon` are temporary read-only reference until deleted. All new work belongs strictly in `crates/yingzao-*` with zero dependency on legacy crates.
 
-## 2. Two-Tier Directory README Contract
+## 2. Isomorphic Engine Boundaries (3:0 Signed Charter)
 
-Every top-level domain directory and every secondary subdirectory inside `crates/acpd-core/src/` (and each crate root under `crates/`) MUST maintain a `README.md`:
+- **Stateless-Disk Execution Core**: `yingzao-acpd` owns live ACP subprocess lifecycles and wire translation only. It MUST NEVER hold the sole copy of durable history, projects, catalog indexes, MCP product tools, cross-node file sync, or cloud WebSocket/Bearer logic.
+- **Non-Blocker Delivery Iron Law**:
+  - `ACPd` delivers best-effort and NEVER blocks process teardown or child `stdout` reads waiting on `engine.ack`.
+  - All internal queues MUST be bounded: `evt.live` sheds freely when full; non-lifecycle facts record and proactively flush explicit `gap` envelopes; actual `stdout` writes enforce a bounded timeout and tear down the child tree on fatal host stall.
+  - Child `stdin` writes (`send_request`, `notify`, `reply_result`) MUST be non-blocking (`try_send`) so a wedged child can never deadlock the main `select!` loop.
+- **Single-FIFO Wire Ordering**: One reader thread per child delivers notifications, incoming requests, RPC responses, and `Closed` in exact wire order through a single FIFO channel. Never split notifications and prompt completion across competing channels.
+- **Race-Free OS Supervision**:
+  - On Windows, spawn with `CREATE_SUSPENDED | CREATE_NO_WINDOW`, assign to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + IOCP `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`), refuse to run if assignment fails, and only then call `ResumeThread`.
+  - On child death (`Closed`) or stdin EOF, take and clear the session immediately and call `kill_tree()` before exiting (and exit explicitly after teardown so a blocked stdout thread cannot hang runtime drop).
+- **Exact First-Party Protocol Parsing**:
+  - `yingzao-envelope` MUST parse headers strictly as a JSON object with the exact 23 `v1` keys and string enum values (matching Dart `polyglot-core` 1:1 — no Serde positional arrays or externally-tagged enum objects).
+  - Never write speculative fallback parsers (e.g., treating invalid command JSON as raw text or coercing malformed hook JSON to cancel). Reject malformed commands explicitly with `cmd.rejected`.
+  - Mint globally unique UUIDv4 `hook_id` values; never reuse raw CLI JSON-RPC IDs.
+  - Zero `base64` in internal envelopes; external ACP edges only may encode/decode on the fly when required by an upstream CLI.
 
-- **Read directory `README.md` first:** Before entering a directory, read its `README.md` (or the nearest ancestor directory's `README.md` if absent) and use it to decide which files to open.
-- **Top-level domain `README.md` (Boundary & Admission Gate):**
-  - Defines the **domain scope** and explicit **exclusion boundaries** (what belongs here and what MUST NOT enter this directory).
-  - Do **not** enumerate every feature ever added at the top level (exhaustive lists encourage unbounded scope creep); enforce architectural boundaries instead.
-  - Summarizes upstream callers and downstream dependencies of the domain.
-- **Secondary subdirectory `README.md` (Concrete Responsibility Index):**
-  - Enumerates every submodule/file in the subdirectory and states the exact responsibility each owns.
-  - Whenever files are added, renamed, split, or removed, update the enclosing `README.md` in the same PR.
+## 3. Process & Testing Discipline (Seek Truth)
 
-## 3. Constants, Timeouts, and Retries
-
-- **No ungrounded magic constants in business logic:** Do not hardcode arbitrary numeric thresholds, timeouts, retry counts, backoff durations, or truncation limits inside feature or domain code.
-- **Centralized externalized configuration:** Any unavoidable runtime knob (timeouts, retry/backoff budgets, coalescing intervals, buffer bounds, fan-out caps) MUST live in a dedicated configuration/policy module (`config/` or injected `RuntimeConfig` / `HostPolicy`) with documented rationale and external override support, or delegate to an external/upstream scheduling and cancellation primitive (`CancellationToken`, caller-managed timeouts).
-
-## 4. Testing Policy
-
-- **Test only what carries contract value:** Avoid bloated tests that mirror internal implementation details or glue code.
-- **Zero timing-dependent flaky concurrency tests:** Never write tests that rely on wall-clock `sleep`, arbitrary timeout races, or nondeterministic scheduler interleaving to pass. Use deterministic channels, barriers, or pure synchronous state tests instead.
-- **Required deterministic test classes:**
-  1. **Protocol golden conformance:** `spec/` schema and golden fixture parity across `polyglot-acpd`, `polyglot-server`, `polyglot-client`, and `polyglot-web`.
-  2. **Pure `state/` invariants:** Deterministic, zero-IO state-machine transitions (mainline reset/undo, merge convergence, branch landing, delta emission).
-  3. **Concrete regression coverage:** Targeted, deterministic tests for real bugs observed in production or live provider integration (e.g., provider casing quirks, permission allowlist/denial behavior).
-
-## 5. Workspace Isolation, Public Repo Hygiene & Git Discipline
-
-- Treat this repository as a self-contained workspace (sibling `polyglot-*` repos may only be referenced during explicit cross-repo protocol sync).
-- Use only standards-reserved synthetic placeholders in tests, fixtures, docs, and commits (`example.com`, RFC 5737 IPs, `acme/demo-app`, `example0001`). Never commit real hostnames, tokens, credentials, or local filesystem user paths.
-- Respect all configured Git hooks (`pre-commit`, `pre-push`, secret scanners). **Never use `--no-verify` or `-n`.**
-- Before committing Rust changes, keep `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` green, and locally run only the tests for the code being edited; CI runs the full suite.
+- **Tests Are Complexity Too**: All 41,634 lines of legacy tests were intentionally wiped. Never reintroduce inline `#[cfg(test)]` blocks inside production `.rs` files or bloated mock unit tests.
+- **Proof by Real Execution**: Verify changes with `cargo clippy --all-targets -- -D warnings`, lean wire contract tests (`crates/yingzao-envelope/tests/`), and real OS end-to-end probes against `polyglot-core` (including hard-kill zero-orphan checks).
+- **Constants & Hygiene**: Every numeric bound (queue cap, timeout, frame cap) MUST state its physical or protocol rationale beside the constant. Never commit real hostnames, tokens, private notes, or local user paths. Never use `--no-verify`.

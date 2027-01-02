@@ -1,39 +1,50 @@
-# polyglot-acpd
+# polyglot-acpd (`yingzao/main`)
 
-The **single ACP Source of Truth (SoT)** for the Polyglot ecosystem:
+Stateless-disk Rust ACP execution engine for **Polyglot Yingzao (*营造*)**.
 
-1. **Static Specs & Fixtures (`spec/`):** Language-agnostic JSON Schemas, declarative provider manifests (`providers/*.yaml`), and golden NDJSON conformance fixtures consumed by Dart (`polyglot-client`), Go (`polyglot-server`), Rust (`polyglot-acpd`), and TypeScript (Web client).
-2. **Stateless-Disk Rust ACP Runtime (`crates/`):** One high-performance, zero-database Rust core (`acpd-core`) owning ACP NDJSON transport, declarative provider adaptation, deterministic session reduction, 16 ms delta coalescing, in-memory `fromSeq` / `clientMessageId` sync primitives, 3-tier cold resume (`session.hydrate`), prompt queuing, single-winner approval routing, and subprocess/Job-Object hygiene — exposed through **two thin bindings**:
-   - **FFI mode (`acpd-ffi`):** Direct zero-IPC-hop embedding into [`polyglot-client`](https://github.com/polyglot-acp/polyglot-client) Desktop (Windows / macOS).
-   - **Daemon mode (`acpd-daemon`):** Headless cross-platform `AF_UNIX` UDS / loopback WS sidecar backend bridged to [`polyglot-server`](https://github.com/polyglot-acp/polyglot-server) (Go) over **Polyglot Node/Hub Protocol v1**.
+> **Branch notice (`yingzao/main`)**: This branch is the zero-compatibility ground-up rewrite for Polyglot Yingzao. Legacy `main` remains frozen for existing v1 clients (version isolation — no v1 compatibility shims are carried here).
 
-> **Storage boundary:** `acpd-core` is purely an in-memory ACP compute and protocol engine with no embedded SQLite dependency. Durable session history, full-text search, and multi-device sync storage live cleanly in each Control Plane / Host (`polyglot-client` local SQLite on Desktop, or pluggable SQLite / PostgreSQL behind `polyglot-server` for self-hosted & cloud deployments).
->
-> See [docs/architecture.md](docs/architecture.md) and [`polyglot-client` ADR 0005](https://github.com/polyglot-acp/polyglot-client/blob/main/docs/adr/0005-polyglot-server-and-rust-acpd.md).
+## Ecosystem Panorama
 
-## Repository Layout
+```mermaid
+flowchart TB
+    Core["polyglot-core (Pure Dart)\n7-Table SQLite Ledger + LocalEngineClient"]
+    Env["crates/yingzao-envelope (Rust)\nv2.1 Binary Framing & 23-Key Strict Header Codec"]
+    Eng["crates/yingzao-acpd (Rust · THIS ENGINE)\nSingle-FIFO ACP Peer + OS Process Cage"]
+    CLI["ACP Provider CLI\n(claude / codex / agy / future self-built Agent Loop)"]
 
-```text
-polyglot-acpd/
-├── spec/
-│   ├── acp-extensions.schema.json    # Standard ACP + Polyglot RPC/_meta extensions
-│   ├── hub-protocol-v1.schema.json   # Normalized Node/Hub Protocol v1 (top contract)
-│   ├── providers/                    # Declarative presets (antigravity.yaml, codex.yaml, grok.yaml)
-│   └── fixtures/                     # Golden NDJSON streams & expected snapshots
-├── crates/
-│   ├── acpd-core/                    # Pure stateless-disk Rust ACP & session state-machine runtime
-│   ├── acpd-ffi/                     # C-ABI FFI shared library for Desktop (0 IPC hop)
-│   └── acpd-daemon/                  # Standalone AF_UNIX UDS / WS headless binary for polyglot-server
-└── docs/
-    └── architecture.md
+    Core <-->|"v2.1 Binary Envelopes (stdio / future FFI)"| Eng
+    Eng --> Env
+    Eng <-->|"ACP NDJSON JSON-RPC 2.0 (inside OS Job/PG)"| CLI
 ```
 
-## Milestones
+## Identity & Hard Boundaries
 
-- [x] **Phase 0 — Static Specs & Fixtures:** Finalized `hub-protocol-v1.schema.json`, `acp-extensions.schema.json`, `providers/*.yaml` (`antigravity`, `codex`, `grok`), and golden conformance fixtures.
-- [x] **Phase 1 — Rust `acpd-core` + Daemon Mode (`UDS/WS`):** Implemented ACP NDJSON transport, declarative provider loader, deterministic reducer passing 100% of golden fixtures, 16 ms coalescer, in-memory sync ring (`fromSeq` + `clientMessageId`), 3-tier resume, process-tree hygiene, and `--exit-on-stdin-eof` watchdog.
-- [x] **Phase 2 — Stateless-Disk Unification & Desktop FFI Cutover (`acpd-ffi`):** Decoupled storage from `acpd-core` (zero SQLite), added pure-protocol `session.hydrate` / `mcpServers` / `ContentBlock[]` / queue / fork / provider-switch / probe & auth RPCs, and unified `polyglot-client` Desktop onto Hub Protocol v1 over `acpd-ffi`.
+**Core equation**: Any ACP provider (third-party CLI or future self-built Agent Loop) driven or displayed by Polyglot runs behind the same 100% isomorphic `ACPd` execution core.
 
-## License
+- **Owns**:
+  - Supervising ACP child process trees cleanly (`CreateProcessW(CREATE_SUSPENDED)` → Win32 Job Object `KILL_ON_JOB_CLOSE` + IOCP drain → `ResumeThread` on Windows; checked `setpgid` + Linux `PR_SET_PDEATHSIG` on Linux).
+  - Adapting ACP NDJSON JSON-RPC 2.0 (`initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/update`, `session/request_permission`) to `v2.1` binary envelopes over a single wire-ordered FIFO channel.
+  - Non-blocker bounded delivery: `evt.live` sheds freely when host output lags; non-lifecycle facts emit explicit `gap` ranges on saturation; actual `stdout` writes enforce a bounded timeout and tear down the child tree on permanent host stall.
+  - Ephemeral process/turn execution state only (hot `(session_id, req_id)` dedup window, active turn/hook handles, globally unique UUIDv4 `hook_id` minting).
+- **Explicitly Excluded**:
+  - **Zero durable history or disk database**: The primary ledger host (`polyglot-core` locally or dumb envelope log on Server) owns all durable history and `resume_points`.
+  - **Zero product orchestration**: No catalog pagination, no built-in `polyglot_app` MCP server/keyring, no cross-node file transfer/sync rings, no side-branch product semantics, no cloud WebSocket/Bearer auth inside the engine.
+  - **Zero internal `base64`**: Only external ACP protocol edges may encode/decode `base64` on the fly when required by an upstream CLI, never persisted or leaked into `v2.1` envelopes.
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+## Workspace Layout on `yingzao/main`
+
+### Active Yingzao Crates (Zero dependency on legacy crates)
+- [`crates/yingzao-envelope`](crates/yingzao-envelope): `v2.1` binary-framed envelope codec (`u32 BE remaining + u32 BE header_len + UTF-8 JSON + raw bytes`), strict JSON object + string-enum + 23-key validation matching Dart `polyglot-core` 1:1.
+- [`crates/yingzao-acpd`](crates/yingzao-acpd): Minimal standalone stdio execution engine with race-free Windows Job Object supervision, single-FIFO ACP peer, non-blocking `try_send` child writes, and bounded stdout write timeout.
+
+### Quarantined Legacy Crates (Frozen Reference Only — Scheduled for Removal)
+- `crates/acpd-core`, `crates/acpd-ffi`, `crates/acpd-daemon`: All 41,634 lines of legacy tests have been wiped on `yingzao/main`. These directories remain temporarily as read-only reference while real-CLI provider quirks are verified on `yingzao-acpd`, after which they will be removed. Do NOT add new Yingzao code or dependencies to these legacy crates.
+
+## Verification
+
+```bash
+cargo clippy -p yingzao-envelope -p yingzao-acpd --all-targets -- -D warnings
+cargo test -p yingzao-envelope
+cargo build -p yingzao-acpd
+```
