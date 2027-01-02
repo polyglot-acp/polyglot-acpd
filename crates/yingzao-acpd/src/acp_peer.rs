@@ -104,9 +104,7 @@ impl AcpPeer {
         std::thread::spawn(move || {
             while let Some(mut line) = outgoing_rx.blocking_recv() {
                 line.push('\n');
-                if stdin_file.write_all(line.as_bytes()).is_err()
-                    || stdin_file.flush().is_err()
-                {
+                if stdin_file.write_all(line.as_bytes()).is_err() || stdin_file.flush().is_err() {
                     if !writer_closed.swap(true, Ordering::AcqRel) {
                         let _ = writer_event_tx.blocking_send(AcpEvent::Closed);
                     }

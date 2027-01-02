@@ -25,8 +25,16 @@ Mandatory engineering charter for contributors and coding agents working on the 
   - Mint globally unique UUIDv4 `hook_id` values; never reuse raw CLI JSON-RPC IDs.
   - Zero `base64` in internal envelopes; external ACP edges only may encode/decode on the fly when required by an upstream CLI.
 
-## 3. Process & Testing Discipline (Seek Truth)
+## 3. Architecture Gate & Anti-Inertia Discipline (Seek Truth)
 
-- **Tests Are Complexity Too**: All 41,634 lines of legacy tests were intentionally wiped. Never reintroduce inline `#[cfg(test)]` blocks inside production `.rs` files or bloated mock unit tests.
-- **Proof by Real Execution**: Verify changes with `cargo clippy --all-targets -- -D warnings`, lean wire contract tests (`crates/yingzao-envelope/tests/`), and real OS end-to-end probes against `polyglot-core` (including hard-kill zero-orphan checks).
+- **CI-Enforced Boundaries (`tools/check_yingzao_arch.py` + `.github/workflows/yingzao-ci.yml`)**:
+  - **Transitive crate wall**: `cargo metadata` (`resolve.nodes`) verifies zero `yingzao-*` crate transitively depends on any legacy `acpd-*` crate, and `yingzao-envelope` never depends on `yingzao-acpd`.
+  - **Star-shaped sibling modules (no `src/engine/` submodules)**: `process`, `acp_peer`, `acp_protocol`, and `delivery` MUST remain independent sibling modules under `crates/yingzao-acpd/src/` (never nested under `src/engine/`, because Rust child modules inherit access to parent private fields). Keep `Engine` state private and never pass `&mut Engine` or a god-state bundle into sibling modules.
+  - **No speculative blacklists or regex dependency fakes**: CI enforces only what Cargo metadata, Rust privacy/module layout, and real lexical tokens can prove precisely; new Cargo dependencies are vetted explicitly in PR review.
+  - **Isolated CI**: `.github/workflows/yingzao-ci.yml` targets ONLY `yingzao/main` and checks ONLY `yingzao-*` crates.
+- **No "Clean It Up Later" Exemptions**: When an existing module gains a new independent reason to change, land a dedicated structural split PR *first*, then add the feature on top. Do not let god-files accumulate under schedule pressure.
+- **Cross-Review First Question**: Every PR must answer which crate/module owns the new logic and why it belongs there. Reviewers check *whether the change belongs here at all* before checking line-level correctness.
+- **Who Guards the Guard (Meta-Rule)**: Modifying `tools/check_yingzao_arch.py` or `.github/workflows/yingzao-ci.yml` to relax any architecture boundary MUST be submitted as its own standalone PR with explicit independent review — NEVER bundled with a feature or fix PR that needs the gate relaxed.
+- **Tests Are Complexity Too**: All 41,634 lines of legacy tests were intentionally wiped. Never reintroduce inline `#[cfg(test)]` blocks inside `crates/yingzao-*/src/` (enforced by CI) or bloated mock unit tests.
+- **Proof by Real Execution**: Verify changes with `python tools/check_yingzao_arch.py`, `cargo clippy -p yingzao-envelope -p yingzao-acpd --all-targets -- -D warnings`, lean wire contract tests (`crates/yingzao-envelope/tests/`), and real OS end-to-end probes against `polyglot-core` (including hard-kill zero-orphan checks).
 - **Constants & Hygiene**: Every numeric bound (queue cap, timeout, frame cap) MUST state its physical or protocol rationale beside the constant. Never commit real hostnames, tokens, private notes, or local user paths. Never use `--no-verify`.
