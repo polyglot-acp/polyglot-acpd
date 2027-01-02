@@ -574,7 +574,7 @@ impl Engine {
         };
 
         let cancel_target = {
-            let Some(sess) = self.session.as_mut() else {
+            let Some(sess) = self.session.as_ref() else {
                 self.emit_cmd_rejected(&session_id, req_id, "no open session".to_string())
                     .await;
                 return;
@@ -586,15 +586,13 @@ impl Engine {
             }
             let matched = sess
                 .active_turn
-                .as_mut()
+                .as_ref()
                 .filter(|t| t.exec_id == target_exec_id);
             match (matched, &sess.phase) {
                 (Some(turn), SessionPhase::Ready { provider_session_id }) => {
                     if turn.cancelled {
                         return; // Cancel already in flight for this exec_id; avoid flooding child stdin.
                     }
-                    turn.cancelled = true;
-                    sess.pending_hooks.clear();
                     Some((sess.peer.clone(), provider_session_id.clone()))
                 }
                 _ => None,
@@ -611,9 +609,22 @@ impl Engine {
             return;
         };
 
+        // Enqueue session/cancel BEFORE mutating turn state or clearing pending hooks.
         if let Err(err) = peer.notify("session/cancel", json!({ "sessionId": provider_sid })) {
             self.emit_cmd_rejected(&session_id, req_id, format!("cancel notify failed: {err}"))
                 .await;
+            return;
+        }
+
+        if let Some(sess) = self.session.as_mut() {
+            if let Some(turn) = sess
+                .active_turn
+                .as_mut()
+                .filter(|t| t.exec_id == target_exec_id)
+            {
+                turn.cancelled = true;
+                sess.pending_hooks.clear();
+            }
         }
     }
 
