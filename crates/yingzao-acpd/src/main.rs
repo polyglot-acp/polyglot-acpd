@@ -1,4 +1,6 @@
 mod acp_peer;
+mod acp_protocol;
+mod delivery;
 mod engine;
 mod process;
 
@@ -8,7 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use yingzao_envelope::{Envelope, EnvelopeFrameDecoder, MAX_SAFE_JS_INT};
 
-use crate::engine::{create_outbound_channels, Engine};
+use crate::delivery::create_outbound_channels;
+use crate::engine::Engine;
 
 /// Fixed stdin read chunk size (16 KiB) bounding per-read allocation before
 /// framing length checks run.
