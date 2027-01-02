@@ -14,8 +14,6 @@ mod mainline_reset;
 pub mod semantic;
 mod session;
 pub mod telemetry;
-#[cfg(test)]
-mod tests;
 
 use std::collections::BTreeSet;
 

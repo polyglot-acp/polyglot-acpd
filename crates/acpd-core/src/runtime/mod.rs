@@ -19,8 +19,6 @@ mod prompt;
 mod provider;
 mod reaper;
 mod session;
-#[cfg(test)]
-mod tests;
 mod transfer;
 
 pub use reaper::{

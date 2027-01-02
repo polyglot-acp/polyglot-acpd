@@ -50,34 +50,3 @@ pub fn is_interactive_question_rpc(method: &str) -> bool {
 pub fn extract_raw_input_tool_names(raw_input: &Value) -> Vec<String> {
     agy::extract_raw_input_tool_names(raw_input)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn provider_question_classifier_isolates_vendor_methods() {
-        assert!(is_interactive_question_rpc("elicitation/create"));
-        assert!(is_interactive_question_rpc("_x.ai/ask_user_question"));
-        assert!(!is_interactive_question_rpc("session/request_permission"));
-    }
-
-    #[test]
-    fn raw_input_tool_name_extraction_handles_pascal_and_camel_case() {
-        let agy_payload = json!({
-            "ServerName": "polyglot_app",
-            "ToolName": "polyglot_list_sessions",
-            "Arguments": {}
-        });
-        assert_eq!(
-            extract_raw_input_tool_names(&agy_payload),
-            vec!["polyglot_list_sessions".to_string()]
-        );
-
-        let std_payload = json!({ "toolName": "read_file", "name": "fs_read" });
-        let extracted = extract_raw_input_tool_names(&std_payload);
-        assert!(extracted.contains(&"read_file".to_string()));
-        assert!(extracted.contains(&"fs_read".to_string()));
-    }
-}

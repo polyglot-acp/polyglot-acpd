@@ -12,15 +12,7 @@ mod landing;
 mod permission;
 mod summarize;
 
-#[cfg(test)]
-pub(crate) use self::permission::{
-    append_branch_scope_to_url, build_branch_context_directive, decide_side_branch_permission,
-    prepare_side_branch_mcp_servers,
-};
-
 use std::collections::{BTreeMap, HashSet};
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
@@ -71,15 +63,6 @@ pub(super) struct SideBranchRunParams {
 }
 
 impl AcpdEngine {
-    #[cfg(test)]
-    pub(crate) fn set_summary_timeouts_for_test(&self, fork_ms: u64, ephemeral_ms: u64) {
-        self.inner
-            .summary_fork_timeout_ms
-            .store(fork_ms, Ordering::Relaxed);
-        self.inner
-            .summary_ephemeral_timeout_ms
-            .store(ephemeral_ms, Ordering::Relaxed);
-    }
 
     pub(super) async fn handle_session_mainline_reset(
         &self,

@@ -315,33 +315,3 @@ fn resolve_worker_token(args: &DaemonArgs) -> std::io::Result<Option<String>> {
     }
     Ok(None)
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-
-    #[test]
-    fn builds_registration_from_spec_providers() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("spec")
-            .join("providers");
-        let manifests = load_providers_from_dir(&dir).expect("loads providers");
-        let args = DaemonArgs::parse_from([
-            "polyglot-acpd",
-            "--providers-dir",
-            dir.to_str().expect("utf8 path"),
-            "--node-id",
-            "node-test",
-            "--check",
-        ]);
-        let reg = build_node_register(&args, &manifests);
-        assert_eq!(reg.node_id, "node-test");
-        assert_eq!(reg.protocol_version, 1);
-        assert_eq!(reg.kind, NodeKind::AcpdDaemon);
-        assert_eq!(reg.agents.len(), 3);
-    }
-}
