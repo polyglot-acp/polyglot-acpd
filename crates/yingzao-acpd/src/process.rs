@@ -31,13 +31,13 @@ mod platform {
         CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
         JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
         JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO;
     use windows_sys::Win32::System::Threading::{
@@ -69,7 +69,8 @@ mod platform {
                 if !self.iocp.is_null() {
                     let deadline = std::time::Instant::now() + timeout;
                     loop {
-                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
                         if remaining.is_zero() {
                             break;
                         }
@@ -89,8 +90,7 @@ mod platform {
                         if ok == 0 {
                             break;
                         }
-                        if msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO
-                            && key == self.job as usize
+                        if msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && key == self.job as usize
                         {
                             break;
                         }
@@ -299,8 +299,7 @@ mod platform {
             return Err(format!("SetInformationJobObject(limits) failed: {err}"));
         }
 
-        let iocp =
-            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
+        let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
         if iocp.is_null() {
             let err = std::io::Error::last_os_error();
             unsafe { CloseHandle(job) };

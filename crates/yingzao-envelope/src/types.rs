@@ -334,9 +334,7 @@ impl EnvelopeHeader {
         validate_safe_u64("ack_seq", self.ack_seq)?;
         validate_safe_u64("ack_ledger_seq", self.ack_ledger_seq)?;
 
-        if self.ledger_seq.is_some()
-            && self.ledger_gen.as_deref().unwrap_or_default().is_empty()
-        {
+        if self.ledger_seq.is_some() && self.ledger_gen.as_deref().unwrap_or_default().is_empty() {
             return Err(EnvelopeError::Format(
                 "ledger_seq requires non-empty ledger_gen".to_string(),
             ));
@@ -608,7 +606,9 @@ fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>
 fn require_u64(map: &Map<String, Value>, key: &str) -> Result<u64, EnvelopeError> {
     match map.get(key) {
         Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
-            EnvelopeError::Format(format!("header field \"{key}\" must be a non-negative integer"))
+            EnvelopeError::Format(format!(
+                "header field \"{key}\" must be a non-negative integer"
+            ))
         }),
         _ => Err(EnvelopeError::Format(format!(
             "header field \"{key}\" must be a non-negative integer"
@@ -620,7 +620,9 @@ fn optional_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, Enve
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
-            EnvelopeError::Format(format!("header field \"{key}\" must be a non-negative integer"))
+            EnvelopeError::Format(format!(
+                "header field \"{key}\" must be a non-negative integer"
+            ))
         }),
         Some(_) => Err(EnvelopeError::Format(format!(
             "header field \"{key}\" must be a non-negative integer"

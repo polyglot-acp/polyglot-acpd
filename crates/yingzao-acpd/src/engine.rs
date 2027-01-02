@@ -310,8 +310,12 @@ impl Engine {
         let cfg = match serde_json::from_slice::<SessionOpenPayload>(&env.body) {
             Ok(c) => c,
             Err(e) => {
-                self.emit_open_failed(&session_id, Some(req_id), format!("invalid session.open JSON: {e}"))
-                    .await;
+                self.emit_open_failed(
+                    &session_id,
+                    Some(req_id),
+                    format!("invalid session.open JSON: {e}"),
+                )
+                .await;
                 return;
             }
         };
@@ -344,8 +348,12 @@ impl Engine {
             Ok(id) => id,
             Err(err) => {
                 child.kill_tree().await;
-                self.emit_open_failed(&session_id, Some(req_id), format!("initialize send failed: {err}"))
-                    .await;
+                self.emit_open_failed(
+                    &session_id,
+                    Some(req_id),
+                    format!("initialize send failed: {err}"),
+                )
+                .await;
                 return;
             }
         };
@@ -409,7 +417,9 @@ impl Engine {
 
         let provider_sid = match self.session.as_ref() {
             Some(s) if s.session_id == session_id && s.active_turn.is_none() => match &s.phase {
-                SessionPhase::Ready { provider_session_id } => provider_session_id.clone(),
+                SessionPhase::Ready {
+                    provider_session_id,
+                } => provider_session_id.clone(),
                 _ => {
                     self.emit_cmd_rejected(
                         &session_id,
@@ -589,7 +599,12 @@ impl Engine {
                 .as_ref()
                 .filter(|t| t.exec_id == target_exec_id);
             match (matched, &sess.phase) {
-                (Some(turn), SessionPhase::Ready { provider_session_id }) => {
+                (
+                    Some(turn),
+                    SessionPhase::Ready {
+                        provider_session_id,
+                    },
+                ) => {
                     if turn.cancelled {
                         return; // Cancel already in flight for this exec_id; avoid flooding child stdin.
                     }
@@ -710,8 +725,14 @@ impl Engine {
         open_hdr.hook_kind = Some(HookKind::Approval);
         open_hdr.boot_epoch = Some(self.boot_epoch);
         open_hdr.seq = Some(1); // placeholder for budget validation only
-        if let Err(err) = self.outbound.encode(&Envelope::new(open_hdr.clone(), body.clone())) {
-            let _ = responder.reply_error(-32000, &format!("permission payload exceeds frame limit: {err}"));
+        if let Err(err) = self
+            .outbound
+            .encode(&Envelope::new(open_hdr.clone(), body.clone()))
+        {
+            let _ = responder.reply_error(
+                -32000,
+                &format!("permission payload exceeds frame limit: {err}"),
+            );
             self.emit_cmd_rejected(
                 &session_id,
                 None,
@@ -796,8 +817,11 @@ impl Engine {
                         }
                     }
                     Err(err) => {
-                        self.abort_opening(open_req_id, format!("session open RPC send failed: {err}"))
-                            .await;
+                        self.abort_opening(
+                            open_req_id,
+                            format!("session open RPC send failed: {err}"),
+                        )
+                        .await;
                     }
                 }
                 return;
@@ -820,8 +844,11 @@ impl Engine {
                     }
                 };
                 let Some(provider_sid) = provider_sid else {
-                    self.abort_opening(open_req_id, "provider returned empty sessionId".to_string())
-                        .await;
+                    self.abort_opening(
+                        open_req_id,
+                        "provider returned empty sessionId".to_string(),
+                    )
+                    .await;
                     return;
                 };
 
@@ -938,8 +965,12 @@ impl Engine {
         sess.child.kill_tree().await;
 
         if let Some(req_id) = phase_open_req {
-            self.emit_open_failed(&sid, Some(req_id), "ACP child closed during handshake".to_string())
-                .await;
+            self.emit_open_failed(
+                &sid,
+                Some(req_id),
+                "ACP child closed during handshake".to_string(),
+            )
+            .await;
             return;
         }
 
@@ -1050,9 +1081,12 @@ impl Engine {
                 self.fatal_abort = true;
                 return false;
             };
-            if tokio::time::timeout(LIFECYCLE_SEND_TIMEOUT, self.outbound.fact_tx.send(gap_bytes))
-                .await
-                .map_or(true, |r| r.is_err())
+            if tokio::time::timeout(
+                LIFECYCLE_SEND_TIMEOUT,
+                self.outbound.fact_tx.send(gap_bytes),
+            )
+            .await
+            .map_or(true, |r| r.is_err())
             {
                 self.fatal_abort = true;
                 return false;

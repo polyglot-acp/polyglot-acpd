@@ -22,7 +22,9 @@ fn encodes_exact_big_endian_frame_with_raw_binary_body_and_zero_base64() {
     assert_eq!(wire.len(), 4 + remaining);
     assert_eq!(&wire[8 + header_len..], raw_resume_blob.as_slice());
 
-    let decoded = codec.decode_single_frame(&wire).expect("decode must succeed");
+    let decoded = codec
+        .decode_single_frame(&wire)
+        .expect("decode must succeed");
     assert_eq!(decoded, env);
 }
 
@@ -47,7 +49,9 @@ fn streaming_decoder_handles_one_byte_chunks_and_fast_fails_bad_header_len() {
     h2.seq = Some(5);
     h2.terminal = Some(TerminalStatus::Completed);
     h2.bg_open = Some(true);
-    let f2 = codec.encode(&Envelope::new(h2, Vec::new())).expect("f2 encode");
+    let f2 = codec
+        .encode(&Envelope::new(h2, Vec::new()))
+        .expect("f2 encode");
 
     let mut combined = Vec::new();
     combined.extend_from_slice(&f1);
@@ -139,6 +143,9 @@ fn rejects_json_array_object_tagged_enum_and_unknown_fields_and_poisons_decoder(
             matches!(decoder.add_chunk(&frame), Err(EnvelopeError::Format(_))),
             "expected Format error for {bad_json}"
         );
-        assert!(decoder.is_poisoned(), "decoder must be poisoned for {bad_json}");
+        assert!(
+            decoder.is_poisoned(),
+            "decoder must be poisoned for {bad_json}"
+        );
     }
 }

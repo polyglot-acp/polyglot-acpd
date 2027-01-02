@@ -1,0 +1,68 @@
+name: Yingzao CI
+
+on:
+  push:
+    branches: [yingzao/main]
+  pull_request:
+    branches: [yingzao/main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yingzao-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/yingzao/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  yingzao-linux:
+    name: Yingzao Arch, fmt, clippy, test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Yingzao architecture gate
+        run: python3 tools/check_yingzao_arch.py
+
+      - name: Check formatting (Yingzao crates only)
+        run: cargo fmt -p yingzao-envelope -p yingzao-acpd -- --check
+
+      - name: Run Clippy (Yingzao crates only)
+        run: cargo clippy -p yingzao-envelope -p yingzao-acpd --all-targets -- -D warnings
+
+      - name: Run Yingzao crate tests
+        run: cargo test -p yingzao-envelope -p yingzao-acpd
+
+  yingzao-windows:
+    name: Yingzao Arch, clippy, test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Yingzao architecture gate
+        run: python tools/check_yingzao_arch.py
+
+      - name: Run Clippy (Yingzao crates only)
+        run: cargo clippy -p yingzao-envelope -p yingzao-acpd --all-targets -- -D warnings
+
+      - name: Run Yingzao crate tests
+        run: cargo test -p yingzao-envelope -p yingzao-acpd

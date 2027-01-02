@@ -174,7 +174,8 @@ impl EnvelopeFrameDecoder {
                 break;
             }
             let slice = &self.buffer[self.read_offset..];
-            let remaining_len = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+            let remaining_len =
+                u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
             if remaining_len < FRAME_U32_BYTES {
                 self.poison();
                 return Err(EnvelopeError::Format(format!(
@@ -206,10 +207,7 @@ impl EnvelopeFrameDecoder {
                 break;
             }
 
-            match decode_frame_payload(
-                &slice[FRAME_U32_BYTES..total_len],
-                self.max_header_bytes,
-            ) {
+            match decode_frame_payload(&slice[FRAME_U32_BYTES..total_len], self.max_header_bytes) {
                 Ok(env) => {
                     results.push(env);
                     self.read_offset += total_len;
