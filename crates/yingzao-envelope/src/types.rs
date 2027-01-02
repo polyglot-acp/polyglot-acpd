@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 /// Current wire protocol major version. Breaking wire changes bump this integer
@@ -24,7 +25,7 @@ pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const FRAME_U32_BYTES: usize = 4;
 
 /// Wire envelope categories recognized by ACPd, Core, and future Relay/Server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum EnvelopeKind {
     #[serde(rename = "cmd")]
     Cmd,
@@ -70,6 +71,26 @@ impl EnvelopeKind {
         }
     }
 
+    pub fn from_wire(value: &str) -> Result<Self, EnvelopeError> {
+        match value {
+            "cmd" => Ok(Self::Cmd),
+            "evt.fact" => Ok(Self::EvtFact),
+            "evt.live" => Ok(Self::EvtLive),
+            "turn.started" => Ok(Self::TurnStarted),
+            "turn.ended" => Ok(Self::TurnEnded),
+            "hook.opened" => Ok(Self::HookOpened),
+            "hook.closed" => Ok(Self::HookClosed),
+            "bg.drained" => Ok(Self::BgDrained),
+            "resume.updated" => Ok(Self::ResumeUpdated),
+            "engine.ack" => Ok(Self::EngineAck),
+            "ledger.ack" => Ok(Self::LedgerAck),
+            "gap" => Ok(Self::Gap),
+            _ => Err(EnvelopeError::Format(format!(
+                "unknown envelope kind: \"{value}\""
+            ))),
+        }
+    }
+
     pub const fn is_durable_ledger_kind(self) -> bool {
         !matches!(self, Self::EvtLive | Self::EngineAck | Self::LedgerAck)
     }
@@ -80,7 +101,7 @@ impl EnvelopeKind {
 }
 
 /// Terminal outcome carried on `turn.ended` envelopes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalStatus {
     Completed,
@@ -89,12 +110,38 @@ pub enum TerminalStatus {
     Unknown,
 }
 
+impl TerminalStatus {
+    pub fn from_wire(value: &str) -> Result<Self, EnvelopeError> {
+        match value {
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            "failed" => Ok(Self::Failed),
+            "unknown" => Ok(Self::Unknown),
+            _ => Err(EnvelopeError::Format(format!(
+                "unknown terminal status: \"{value}\""
+            ))),
+        }
+    }
+}
+
 /// Reverse-interaction hook category carried on `hook.*` and `hook.resolve`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookKind {
     Approval,
     Question,
+}
+
+impl HookKind {
+    pub fn from_wire(value: &str) -> Result<Self, EnvelopeError> {
+        match value {
+            "approval" => Ok(Self::Approval),
+            "question" => Ok(Self::Question),
+            _ => Err(EnvelopeError::Format(format!(
+                "unknown hook_kind: \"{value}\""
+            ))),
+        }
+    }
 }
 
 /// Errors produced when validating, encoding, or decoding `v2.1` envelopes.
@@ -112,8 +159,7 @@ pub enum EnvelopeError {
 }
 
 /// Metadata header of a `v2.1` Polyglot Yingzao binary-framed envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EnvelopeHeader {
     pub v: u16,
     pub kind: EnvelopeKind,
@@ -187,6 +233,74 @@ impl EnvelopeHeader {
             hook_kind: None,
             ts_ms,
         }
+    }
+
+    /// Strictly parses a UTF-8 JSON header string, requiring a top-level JSON
+    /// object, known `v1` keys only, and string representations for enum fields
+    /// (blocking Serde's default positional-array and externally-tagged enum
+    /// representations so Rust and Dart share the exact same acceptance set).
+    pub fn from_json_str(raw: &str) -> Result<Self, EnvelopeError> {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|e| EnvelopeError::Format(format!("malformed JSON header: {e}")))?;
+        let Some(map) = value.as_object() else {
+            return Err(EnvelopeError::Format(
+                "envelope header must be a JSON object".to_string(),
+            ));
+        };
+        Self::from_json_object(map)
+    }
+
+    fn from_json_object(map: &Map<String, Value>) -> Result<Self, EnvelopeError> {
+        for key in map.keys() {
+            if !is_known_header_key(key) {
+                return Err(EnvelopeError::Format(format!(
+                    "unknown envelope header field: \"{key}\""
+                )));
+            }
+        }
+
+        let v_u64 = require_u64(map, "v")?;
+        let v = u16::try_from(v_u64)
+            .map_err(|_| EnvelopeError::Format(format!("v out of u16 range: {v_u64}")))?;
+        let kind = EnvelopeKind::from_wire(&require_string(map, "kind")?)?;
+        let session_id = require_string(map, "session_id")?;
+        let ts_ms = require_i64(map, "ts_ms")?;
+        let terminal = match optional_string(map, "terminal")? {
+            Some(s) => Some(TerminalStatus::from_wire(&s)?),
+            None => None,
+        };
+        let hook_kind = match optional_string(map, "hook_kind")? {
+            Some(s) => Some(HookKind::from_wire(&s)?),
+            None => None,
+        };
+
+        let header = Self {
+            v,
+            kind,
+            event_type: optional_string(map, "type")?,
+            req_id: optional_string(map, "req_id")?,
+            src_node: optional_string(map, "src_node")?,
+            dst_node: optional_string(map, "dst_node")?,
+            session_id,
+            ledger_gen: optional_string(map, "ledger_gen")?,
+            ledger_seq: optional_u64(map, "ledger_seq")?,
+            turn_id: optional_string(map, "turn_id")?,
+            exec_id: optional_string(map, "exec_id")?,
+            boot_epoch: optional_u64(map, "boot_epoch")?,
+            seq: optional_u64(map, "seq")?,
+            live_no: optional_u64(map, "live_no")?,
+            gap_from: optional_u64(map, "gap_from")?,
+            gap_to: optional_u64(map, "gap_to")?,
+            ack_seq: optional_u64(map, "ack_seq")?,
+            ack_ledger_seq: optional_u64(map, "ack_ledger_seq")?,
+            terminal,
+            bg_open: optional_bool(map, "bg_open")?,
+            hook_id: optional_string(map, "hook_id")?,
+            hook_kind,
+            ts_ms,
+        };
+        header.validate()?;
+        Ok(header)
     }
 
     /// Validates every `v2.1` protocol invariant, matching Dart `polyglot-core`
@@ -441,6 +555,97 @@ pub struct Envelope {
 impl Envelope {
     pub fn new(header: EnvelopeHeader, body: Vec<u8>) -> Self {
         Self { header, body }
+    }
+}
+
+fn is_known_header_key(key: &str) -> bool {
+    matches!(
+        key,
+        "v" | "kind"
+            | "type"
+            | "req_id"
+            | "src_node"
+            | "dst_node"
+            | "session_id"
+            | "ledger_gen"
+            | "ledger_seq"
+            | "turn_id"
+            | "exec_id"
+            | "boot_epoch"
+            | "seq"
+            | "live_no"
+            | "gap_from"
+            | "gap_to"
+            | "ack_seq"
+            | "ack_ledger_seq"
+            | "terminal"
+            | "bg_open"
+            | "hook_id"
+            | "hook_kind"
+            | "ts_ms"
+    )
+}
+
+fn require_string(map: &Map<String, Value>, key: &str) -> Result<String, EnvelopeError> {
+    match map.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err(EnvelopeError::Format(format!(
+            "header field \"{key}\" must be a string"
+        ))),
+    }
+}
+
+fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, EnvelopeError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(EnvelopeError::Format(format!(
+            "header field \"{key}\" must be a string"
+        ))),
+    }
+}
+
+fn require_u64(map: &Map<String, Value>, key: &str) -> Result<u64, EnvelopeError> {
+    match map.get(key) {
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
+            EnvelopeError::Format(format!("header field \"{key}\" must be a non-negative integer"))
+        }),
+        _ => Err(EnvelopeError::Format(format!(
+            "header field \"{key}\" must be a non-negative integer"
+        ))),
+    }
+}
+
+fn optional_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, EnvelopeError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+            EnvelopeError::Format(format!("header field \"{key}\" must be a non-negative integer"))
+        }),
+        Some(_) => Err(EnvelopeError::Format(format!(
+            "header field \"{key}\" must be a non-negative integer"
+        ))),
+    }
+}
+
+fn require_i64(map: &Map<String, Value>, key: &str) -> Result<i64, EnvelopeError> {
+    match map.get(key) {
+        Some(Value::Number(n)) => n.as_i64().ok_or_else(|| {
+            EnvelopeError::Format(format!("header field \"{key}\" must be an integer"))
+        }),
+        _ => Err(EnvelopeError::Format(format!(
+            "header field \"{key}\" must be an integer"
+        ))),
+    }
+}
+
+fn optional_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, EnvelopeError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(EnvelopeError::Format(format!(
+            "header field \"{key}\" must be a boolean"
+        ))),
     }
 }
 

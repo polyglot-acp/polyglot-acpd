@@ -289,9 +289,7 @@ fn decode_frame_payload(
     let header_str = std::str::from_utf8(header_slice)
         .map_err(|e| EnvelopeError::Format(format!("invalid UTF-8 in envelope header: {e}")))?;
 
-    let header: EnvelopeHeader = serde_json::from_str(header_str)
-        .map_err(|e| EnvelopeError::Format(format!("malformed JSON header: {e}")))?;
-    header.validate()?;
+    let header = EnvelopeHeader::from_json_str(header_str)?;
 
     let body = payload[FRAME_U32_BYTES + header_len..].to_vec();
     Ok(Envelope::new(header, body))

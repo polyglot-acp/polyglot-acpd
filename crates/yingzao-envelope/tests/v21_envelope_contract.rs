@@ -109,3 +109,36 @@ fn enforces_js_safe_int_ceiling_hook_resolve_and_per_kind_invariants() {
     smuggled.hook_id = Some("hook-1".to_string());
     assert!(smuggled.validate().is_err());
 }
+
+fn raw_frame(header_json: &str) -> Vec<u8> {
+    let hb = header_json.as_bytes();
+    let remaining = (4 + hb.len()) as u32;
+    let hlen = hb.len() as u32;
+    let mut out = Vec::with_capacity(8 + hb.len());
+    out.extend_from_slice(&remaining.to_be_bytes());
+    out.extend_from_slice(&hlen.to_be_bytes());
+    out.extend_from_slice(hb);
+    out
+}
+
+#[test]
+fn rejects_json_array_object_tagged_enum_and_unknown_fields_and_poisons_decoder() {
+    let malformed_headers = [
+        // Positional JSON array that Serde's default derive would otherwise accept.
+        r#"[1,"cmd","prompt.send","r1",null,null,"s1",null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,1000]"#,
+        // Externally-tagged unit enum object that Serde's default derive would accept.
+        r#"{"v":1,"kind":{"engine.ack":null},"session_id":"s1","boot_epoch":1,"ack_seq":1,"ts_ms":1000}"#,
+        // Unknown top-level header key.
+        r#"{"v":1,"kind":"engine.ack","session_id":"s1","boot_epoch":1,"ack_seq":1,"ts_ms":1000,"extra":1}"#,
+    ];
+
+    for bad_json in malformed_headers {
+        let mut decoder = EnvelopeFrameDecoder::default();
+        let frame = raw_frame(bad_json);
+        assert!(
+            matches!(decoder.add_chunk(&frame), Err(EnvelopeError::Format(_))),
+            "expected Format error for {bad_json}"
+        );
+        assert!(decoder.is_poisoned(), "decoder must be poisoned for {bad_json}");
+    }
+}
