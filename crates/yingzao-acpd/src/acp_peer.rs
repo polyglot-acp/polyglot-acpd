@@ -6,7 +6,7 @@
 //! bounded FIFO channel, eliminating last-delta vs prompt-completion races.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -22,6 +22,10 @@ const EVENT_CAP: usize = 512;
 /// Retained stdout line buffer cap (64 KiB) so a single oversized JSON-RPC
 /// tool-output line does not pin megabytes of heap memory for the session lifetime.
 const LINE_BUF_SHRINK_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Hard single-line memory cap (16 MiB) on child NDJSON stdout so a runaway
+/// newline-free output stream terminates the peer link cleanly instead of OOMing.
+const MAX_ACP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct RequestResponder {
     id: Value,
@@ -125,9 +129,17 @@ impl AcpPeer {
             let mut raw_line = Vec::<u8>::new();
             loop {
                 raw_line.clear();
-                match reader.read_until(b'\n', &mut raw_line) {
+                match reader
+                    .by_ref()
+                    .take(MAX_ACP_LINE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut raw_line)
+                {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
+                }
+                if raw_line.len() > MAX_ACP_LINE_BYTES {
+                    // Runaway newline-free stdout exceeds single-line memory budget -> close peer.
+                    break;
                 }
                 let parsed = std::str::from_utf8(&raw_line)
                     .ok()

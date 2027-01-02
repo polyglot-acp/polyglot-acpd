@@ -472,12 +472,28 @@ impl Engine {
         };
 
         if let Err(err) = hook.responder.reply_result(response_val) {
+            // Core already committed this hook.resolve and the responder was
+            // consumed while child stdin is full/closed. Close this hook and
+            // tear down the wedged child execution cleanly so no unrecoverable
+            // approval or stuck turn remains.
+            let mut closed_hdr =
+                EnvelopeHeader::new(EnvelopeKind::HookClosed, session_id.clone(), now_ms());
+            closed_hdr.turn_id = Some(hook.turn_id);
+            closed_hdr.exec_id = Some(hook.exec_id);
+            closed_hdr.hook_id = Some(hook_id);
+            closed_hdr.hook_kind = Some(hook.hook_kind);
+            if !self.emit_lifecycle(closed_hdr, Vec::new()).await {
+                return;
+            }
             self.emit_cmd_rejected(
                 &session_id,
                 req_id,
-                format!("failed to reply to ACP permission request: {err}"),
+                format!("failed to reply to ACP permission request (tearing down session): {err}"),
             )
             .await;
+            if !self.fatal_abort {
+                self.handle_acp_closed().await;
+            }
             return;
         }
 
@@ -886,8 +902,8 @@ impl Engine {
         let mut sorted: Vec<(String, PendingHook)> = hooks.into_iter().collect();
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
         for (hook_id, hook) in sorted {
-            // Dropping `hook` triggers RequestResponder::drop to reject any
-            // still-unanswered ACP request cleanly on the wire.
+            // Dropping `hook` attempts a best-effort non-blocking (`try_send`)
+            // JSON-RPC error reply via RequestResponder::drop.
             let turn_id = hook.turn_id.clone();
             let exec_id = hook.exec_id.clone();
             let hook_kind = hook.hook_kind;
