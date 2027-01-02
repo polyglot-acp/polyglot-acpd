@@ -370,18 +370,38 @@ mod platform {
 
     fn build_windows_cmdline(program: &str, args: &[String]) -> String {
         let lower = program.to_ascii_lowercase();
-        let mut parts = Vec::new();
         if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            parts.push("cmd.exe".to_string());
-            parts.push("/C".to_string());
-            parts.push(quote_win_arg(program));
-        } else {
-            parts.push(quote_win_arg(program));
+            let mut inner = Vec::with_capacity(args.len() + 1);
+            inner.push(quote_cmd_arg(program));
+            for a in args {
+                inner.push(quote_cmd_arg(a));
+            }
+            // `/d` disables AutoRun scripts that could pollute ACP stdout;
+            // `/s` strips ONLY the single pair of outer quotes around the inner
+            // command line so multiple quoted paths (e.g. `npx.cmd` + `--prefix`)
+            // are never truncated by cmd.exe's legacy quote-stripping rules.
+            return format!("cmd.exe /d /s /c \"{}\"", inner.join(" "));
         }
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(quote_win_arg(program));
         for a in args {
             parts.push(quote_win_arg(a));
         }
         parts.join(" ")
+    }
+
+    fn quote_cmd_arg(arg: &str) -> String {
+        if !arg.is_empty()
+            && !arg.chars().any(|c| {
+                matches!(
+                    c,
+                    ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')'
+                )
+            })
+        {
+            return arg.to_string();
+        }
+        quote_win_arg(arg)
     }
 
     fn quote_win_arg(arg: &str) -> String {
