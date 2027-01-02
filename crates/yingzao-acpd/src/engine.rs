@@ -333,17 +333,14 @@ impl Engine {
             };
 
         let (peer, rx) = AcpPeer::spawn(stdout_file, stdin_file);
-        let init_rpc_id = match peer
-            .send_request(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": { "name": "polyglot-yingzao", "version": "0.1.0" },
-                }),
-            )
-            .await
-        {
+        let init_rpc_id = match peer.send_request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "polyglot-yingzao", "version": "0.1.0" },
+            }),
+        ) {
             Ok(id) => id,
             Err(err) => {
                 child.kill_tree().await;
@@ -444,16 +441,13 @@ impl Engine {
         };
 
         let peer = self.session.as_ref().unwrap().peer.clone();
-        let prompt_rpc_id = match peer
-            .send_request(
-                "session/prompt",
-                json!({
-                    "sessionId": provider_sid,
-                    "prompt": [{ "type": "text", "text": payload.text }],
-                }),
-            )
-            .await
-        {
+        let prompt_rpc_id = match peer.send_request(
+            "session/prompt",
+            json!({
+                "sessionId": provider_sid,
+                "prompt": [{ "type": "text", "text": payload.text }],
+            }),
+        ) {
             Ok(id) => id,
             Err(err) => {
                 self.emit_cmd_rejected(
@@ -596,6 +590,9 @@ impl Engine {
                 .filter(|t| t.exec_id == target_exec_id);
             match (matched, &sess.phase) {
                 (Some(turn), SessionPhase::Ready { provider_session_id }) => {
+                    if turn.cancelled {
+                        return; // Cancel already in flight for this exec_id; avoid flooding child stdin.
+                    }
                     turn.cancelled = true;
                     sess.pending_hooks.clear();
                     Some((sess.peer.clone(), provider_session_id.clone()))
@@ -614,9 +611,10 @@ impl Engine {
             return;
         };
 
-        let _ = peer
-            .notify("session/cancel", json!({ "sessionId": provider_sid }))
-            .await;
+        if let Err(err) = peer.notify("session/cancel", json!({ "sessionId": provider_sid })) {
+            self.emit_cmd_rejected(&session_id, req_id, format!("cancel notify failed: {err}"))
+                .await;
+        }
     }
 
     fn handle_acp_notification(&mut self, method: &str, params: Option<Value>) {
@@ -772,10 +770,8 @@ impl Engine {
                         "session/load",
                         json!({ "sessionId": rid, "cwd": cwd, "mcpServers": [] }),
                     )
-                    .await
                 } else {
                     peer.send_request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
-                        .await
                 };
                 match rpc_res {
                     Ok(open_rpc_id) => {

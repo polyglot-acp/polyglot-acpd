@@ -186,9 +186,10 @@ impl AcpPeer {
         )
     }
 
-    /// Sends a JSON-RPC request and returns its correlation `id`; the matching
-    /// `AcpEvent::Response` arrives on the single FIFO event channel in wire order.
-    pub async fn send_request(&self, method: &str, params: Value) -> Result<i64, String> {
+    /// Sends a JSON-RPC request non-blockingly and returns its correlation `id`;
+    /// the matching `AcpEvent::Response` arrives on the single FIFO event channel.
+    /// Uses `try_send` so a stalled child stdin pipe can never deadlock the engine loop.
+    pub fn send_request(&self, method: &str, params: Value) -> Result<i64, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -198,13 +199,14 @@ impl AcpPeer {
         }))
         .map_err(|e| e.to_string())?;
         self.outgoing_tx
-            .send(line)
-            .await
-            .map_err(|_| "acp child stdin closed".to_string())?;
+            .try_send(line)
+            .map_err(|_| "acp child stdin queue full or closed".to_string())?;
         Ok(id)
     }
 
-    pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+    /// Sends a JSON-RPC notification non-blockingly so a stalled child stdin pipe
+    /// can never deadlock the engine loop.
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         let line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -212,8 +214,7 @@ impl AcpPeer {
         }))
         .map_err(|e| e.to_string())?;
         self.outgoing_tx
-            .send(line)
-            .await
-            .map_err(|_| "acp child stdin closed".to_string())
+            .try_send(line)
+            .map_err(|_| "acp child stdin queue full or closed".to_string())
     }
 }
