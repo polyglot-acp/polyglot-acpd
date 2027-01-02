@@ -135,7 +135,7 @@ mod platform {
         cwd: Option<&Path>,
     ) -> Result<(JobGuard, File, File), String> {
         let resolved = resolve_windows_program(command)?;
-        let cmdline_str = build_windows_cmdline(&resolved, args);
+        let cmdline_str = build_windows_cmdline(&resolved, args)?;
         let mut cmdline_w = to_wide_null(&cmdline_str);
         let cwd_w = cwd.map(|p| to_wide_null(p.as_os_str()));
 
@@ -368,46 +368,62 @@ mod platform {
         None
     }
 
-    fn build_windows_cmdline(program: &str, args: &[String]) -> String {
+    fn build_windows_cmdline(program: &str, args: &[String]) -> Result<String, String> {
         let lower = program.to_ascii_lowercase();
         if lower.ends_with(".cmd") || lower.ends_with(".bat") {
             let mut inner = Vec::with_capacity(args.len() + 1);
-            inner.push(quote_cmd_arg(program));
+            inner.push(quote_cmd_arg(program)?);
             for a in args {
-                inner.push(quote_cmd_arg(a));
+                inner.push(quote_cmd_arg(a)?);
             }
             // `/d` disables AutoRun scripts that could pollute ACP stdout;
             // `/s` strips ONLY the single pair of outer quotes around the inner
             // command line so multiple quoted paths (e.g. `npx.cmd` + `--prefix`)
             // are never truncated by cmd.exe's legacy quote-stripping rules.
-            return format!("cmd.exe /d /s /c \"{}\"", inner.join(" "));
+            return Ok(format!("cmd.exe /d /s /c \"{}\"", inner.join(" ")));
         }
         let mut parts = Vec::with_capacity(args.len() + 1);
         parts.push(quote_win_arg(program));
         for a in args {
             parts.push(quote_win_arg(a));
         }
-        parts.join(" ")
+        Ok(parts.join(" "))
     }
 
-    fn quote_cmd_arg(arg: &str) -> String {
+    fn quote_cmd_arg(arg: &str) -> Result<String, String> {
+        // `cmd.exe /c` expands `%VAR%` even inside double quotes, breaks quote
+        // state on embedded `"`, and splits commands on `\r`/`\n`/`\0`. Reject
+        // these explicitly for `.cmd`/`.bat` launches instead of silently
+        // misinterpreting them.
+        if arg
+            .chars()
+            .any(|c| matches!(c, '\r' | '\n' | '\0' | '"' | '%'))
+        {
+            return Err(format!(
+                "unsupported cmd.exe shell character (`\"`, `%`, or control) in batch argument: {arg:?}"
+            ));
+        }
         if !arg.is_empty()
             && !arg.chars().any(|c| {
                 matches!(
                     c,
-                    ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')'
+                    ' ' | '\t' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '!' | ';' | ',' | '='
                 )
             })
         {
-            return arg.to_string();
+            return Ok(arg.to_string());
         }
-        quote_win_arg(arg)
+        Ok(quote_win_arg_forced(arg))
     }
 
     fn quote_win_arg(arg: &str) -> String {
         if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
             return arg.to_string();
         }
+        quote_win_arg_forced(arg)
+    }
+
+    fn quote_win_arg_forced(arg: &str) -> String {
         let mut out = String::from("\"");
         let mut backslashes = 0usize;
         for ch in arg.chars() {

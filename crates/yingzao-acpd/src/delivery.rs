@@ -87,12 +87,8 @@ impl DeliveryState {
         self.boot_epoch
     }
 
-    pub fn has_pending_gap(&self, session_id: &str) -> bool {
-        self.pending_gaps.contains_key(session_id)
-    }
-
-    pub fn clear_pending_gap(&mut self, session_id: &str) {
-        self.pending_gaps.remove(session_id);
+    pub fn next_pending_gap_session(&self) -> Option<String> {
+        self.pending_gaps.keys().min().cloned()
     }
 
     pub fn prevalidate_frame(&self, env: &Envelope) -> Result<(), String> {

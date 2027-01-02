@@ -103,11 +103,7 @@ impl Engine {
     ) -> bool {
         while !self.fatal_abort {
             let handshake_deadline = self.active_handshake_deadline();
-            let pending_gap_sid = self
-                .session
-                .as_ref()
-                .filter(|s| self.delivery.has_pending_gap(&s.session_id))
-                .map(|s| s.session_id.clone());
+            let pending_gap_sid = self.delivery.next_pending_gap_session();
 
             tokio::select! {
                 _ = &mut writer_dead_rx => {
@@ -263,7 +259,6 @@ impl Engine {
         };
 
         if let Some(mut prev) = self.session.take() {
-            self.delivery.clear_pending_gap(&prev.session_id);
             prev.pending_hooks.clear();
             prev.child.kill_tree().await;
             self.acp_events = None;
@@ -326,7 +321,6 @@ impl Engine {
             }
         };
         let sid = sess.session_id.clone();
-        self.delivery.clear_pending_gap(&sid);
         sess.child.kill_tree().await;
         self.acp_events = None;
         self.emit_open_failed(&sid, Some(req_id), "ACP handshake timed out".to_string())
@@ -914,7 +908,6 @@ impl Engine {
     async fn abort_opening(&mut self, open_req_id: String, reason: String) {
         if let Some(mut sess) = self.session.take() {
             let sid = sess.session_id.clone();
-            self.delivery.clear_pending_gap(&sid);
             sess.child.kill_tree().await;
             self.acp_events = None;
             self.emit_open_failed(&sid, Some(open_req_id), reason).await;
@@ -930,7 +923,6 @@ impl Engine {
         // Always tear down the entire child process tree on unexpected close so
         // no dead session remains Ready and no grandchildren survive.
         let sid = sess.session_id.clone();
-        self.delivery.clear_pending_gap(&sid);
         let abandoned_hooks = std::mem::take(&mut sess.pending_hooks);
         let phase_open_req = match &sess.phase {
             SessionPhase::Initializing { open_req_id, .. }
