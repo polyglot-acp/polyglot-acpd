@@ -2,8 +2,10 @@ mod acp_peer;
 mod engine;
 mod process;
 
+use std::time::Duration;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use yingzao_envelope::{Envelope, EnvelopeFrameDecoder, MAX_SAFE_JS_INT};
 
 use crate::engine::{create_outbound_channels, Engine};
@@ -14,6 +16,10 @@ const STDIN_READ_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Bounded inbound command queue from stdin reader to the engine event loop.
 const INBOUND_CMD_CAP: usize = 64;
+
+/// Maximum time a single outbound `stdout` write/flush may block before
+/// treating the host pipe as wedged and triggering clean child-tree teardown.
+const STDOUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() {
@@ -27,11 +33,14 @@ async fn main() {
 
     let (outbound, mut fact_rx, mut live_rx) = create_outbound_channels();
     let (inbound_tx, inbound_rx) = mpsc::channel::<Envelope>(INBOUND_CMD_CAP);
+    let (writer_dead_tx, writer_dead_rx) = oneshot::channel::<()>();
 
-    // Outbound binary frame writer: receives already-validated wire bytes and
-    // prioritizes durable facts over droppable live deltas.
+    // Outbound binary frame writer: prioritizes durable facts over droppable
+    // live deltas and enforces a bounded timeout on ACTUAL stdout writes so
+    // even a single pipe-blocking frame triggers fatal_abort instead of hanging.
     let writer_handle = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
+        let mut failed = false;
         loop {
             let bytes = tokio::select! {
                 biased;
@@ -44,12 +53,18 @@ async fn main() {
                     None => break,
                 },
             };
-            if stdout.write_all(&bytes).await.is_err() {
+            let write_res = tokio::time::timeout(STDOUT_WRITE_TIMEOUT, async {
+                stdout.write_all(&bytes).await?;
+                stdout.flush().await
+            })
+            .await;
+            if write_res.map_or(true, |r| r.is_err()) {
+                failed = true;
                 break;
             }
-            if stdout.flush().await.is_err() {
-                break;
-            }
+        }
+        if failed {
+            let _ = writer_dead_tx.send(());
         }
     });
 
@@ -79,9 +94,9 @@ async fn main() {
     });
 
     let engine = Engine::new(boot_epoch, outbound);
-    let fatal_abort = engine.run(inbound_rx).await;
+    let fatal_abort = engine.run(inbound_rx, writer_dead_rx).await;
 
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), writer_handle).await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), writer_handle).await;
     // Exit explicitly after child process-tree teardown so a host-stalled
     // blocking stdout WriteFile thread cannot hang tokio::Runtime::drop().
     std::process::exit(if fatal_abort { 1 } else { 0 });

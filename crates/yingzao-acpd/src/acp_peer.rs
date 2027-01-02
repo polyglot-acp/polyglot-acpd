@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -95,15 +95,21 @@ impl AcpPeer {
     pub fn spawn(stdout_file: File, mut stdin_file: File) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<String>(OUTGOING_CAP);
         let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CAP);
+        let closed_emitted = Arc::new(AtomicBool::new(false));
 
-        // Blocking writer thread over anonymous child stdin pipe.
+        // Blocking writer thread over anonymous child stdin pipe; write failure
+        // notifies the engine via AcpEvent::Closed so dead children never stay Ready.
+        let writer_event_tx = event_tx.clone();
+        let writer_closed = Arc::clone(&closed_emitted);
         std::thread::spawn(move || {
             while let Some(mut line) = outgoing_rx.blocking_recv() {
                 line.push('\n');
-                if stdin_file.write_all(line.as_bytes()).is_err() {
-                    break;
-                }
-                if stdin_file.flush().is_err() {
+                if stdin_file.write_all(line.as_bytes()).is_err()
+                    || stdin_file.flush().is_err()
+                {
+                    if !writer_closed.swap(true, Ordering::AcqRel) {
+                        let _ = writer_event_tx.blocking_send(AcpEvent::Closed);
+                    }
                     break;
                 }
             }
@@ -111,6 +117,7 @@ impl AcpPeer {
 
         // Single-FIFO blocking reader thread over child stdout pipe.
         let outgoing_for_req = outgoing_tx.clone();
+        let reader_closed = Arc::clone(&closed_emitted);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout_file);
             let mut line = String::new();
@@ -165,7 +172,9 @@ impl AcpPeer {
                     }
                 }
             }
-            let _ = event_tx.blocking_send(AcpEvent::Closed);
+            if !reader_closed.swap(true, Ordering::AcqRel) {
+                let _ = event_tx.blocking_send(AcpEvent::Closed);
+            }
         });
 
         (

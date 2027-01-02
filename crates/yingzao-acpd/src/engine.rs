@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use uuid::Uuid;
 use yingzao_envelope::{
@@ -148,8 +148,8 @@ pub struct Engine {
     session: Option<SessionRuntime>,
     session_next_seq: HashMap<String, u64>,
     acp_events: Option<mpsc::Receiver<AcpEvent>>,
-    seen_req_ids: HashSet<String>,
-    seen_req_order: VecDeque<String>,
+    seen_req_ids: HashSet<(String, String)>,
+    seen_req_order: VecDeque<(String, String)>,
     fatal_abort: bool,
 }
 
@@ -167,7 +167,11 @@ impl Engine {
         }
     }
 
-    pub async fn run(mut self, mut inbound_rx: mpsc::Receiver<Envelope>) -> bool {
+    pub async fn run(
+        mut self,
+        mut inbound_rx: mpsc::Receiver<Envelope>,
+        mut writer_dead_rx: oneshot::Receiver<()>,
+    ) -> bool {
         while !self.fatal_abort {
             let handshake_deadline = self.active_handshake_deadline();
             let has_pending_gap = self
@@ -176,6 +180,11 @@ impl Engine {
                 .is_some_and(|s| s.pending_gap.is_some());
 
             tokio::select! {
+                _ = &mut writer_dead_rx => {
+                    // Actual stdout write failed or timed out -> abort and tear down child tree.
+                    self.fatal_abort = true;
+                    break;
+                }
                 maybe_env = inbound_rx.recv() => {
                     match maybe_env {
                         Some(env) => self.handle_inbound(env).await,
@@ -195,7 +204,6 @@ impl Engine {
                         }
                         Some(AcpEvent::Closed) => {
                             self.handle_acp_closed().await;
-                            self.acp_events = None;
                         }
                         None => {}
                     }
@@ -207,6 +215,7 @@ impl Engine {
                     if let Ok(permit) = permit {
                         self.flush_pending_gap_with_permit(permit);
                     } else {
+                        self.fatal_abort = true;
                         break;
                     }
                 }
@@ -236,12 +245,8 @@ impl Engine {
             return;
         };
         let gap_seq = gap_to + 1;
-        let mut gap_hdr = EnvelopeHeader::new(EnvelopeKind::Gap, sess.session_id.clone(), now_ms());
-        gap_hdr.boot_epoch = Some(self.boot_epoch);
-        gap_hdr.seq = Some(gap_seq);
-        gap_hdr.gap_from = Some(gap_from);
-        gap_hdr.gap_to = Some(gap_to);
-        if let Ok(bytes) = self.outbound.encode(&Envelope::new(gap_hdr, Vec::new())) {
+        let gap_env = build_gap_envelope(self.boot_epoch, &sess.session_id, gap_from, gap_to);
+        if let Ok(bytes) = self.outbound.encode(&gap_env) {
             permit.send(bytes);
             sess.pending_gap = None;
             let next_counter = self
@@ -261,8 +266,8 @@ impl Engine {
                 let Some(req_id) = env.header.req_id.clone() else {
                     return;
                 };
-                if !self.record_req_id(&req_id) {
-                    return; // Hot-process duplicate retry guard.
+                if !self.record_req_id(&env.header.session_id, &req_id) {
+                    return; // Hot-process composite (session_id, req_id) retry guard.
                 }
                 match env.header.event_type.as_deref() {
                     Some("session.open") => self.handle_session_open(env).await,
@@ -908,23 +913,30 @@ impl Engine {
     }
 
     async fn handle_acp_closed(&mut self) {
-        let Some(sess) = self.session.as_mut() else {
+        self.acp_events = None;
+        let Some(mut sess) = self.session.take() else {
             return;
         };
         sess.pending_hooks.clear();
 
-        // If closed during handshake, emit open_failed and clear session.
-        if let SessionPhase::Initializing { open_req_id, .. }
-        | SessionPhase::Opening { open_req_id, .. } = &sess.phase
-        {
-            let req_id = open_req_id.clone();
-            self.abort_opening(req_id, "ACP child closed during handshake".to_string())
+        // Always tear down the entire child process tree on unexpected close so
+        // no dead session remains Ready and no grandchildren survive.
+        let sid = sess.session_id.clone();
+        let phase_open_req = match &sess.phase {
+            SessionPhase::Initializing { open_req_id, .. }
+            | SessionPhase::Opening { open_req_id, .. } => Some(open_req_id.clone()),
+            SessionPhase::Ready { .. } => None,
+        };
+        let active_turn = sess.active_turn.take();
+        sess.child.kill_tree().await;
+
+        if let Some(req_id) = phase_open_req {
+            self.emit_open_failed(&sid, Some(req_id), "ACP child closed during handshake".to_string())
                 .await;
             return;
         }
 
-        let sid = sess.session_id.clone();
-        if let Some(turn) = sess.active_turn.take() {
+        if let Some(turn) = active_turn {
             let mut end_hdr = EnvelopeHeader::new(EnvelopeKind::TurnEnded, sid, now_ms());
             end_hdr.turn_id = Some(turn.turn_id);
             end_hdr.exec_id = Some(turn.exec_id);
@@ -968,12 +980,8 @@ impl Engine {
         if let Some(sess) = self.session.as_mut().filter(|s| s.session_id == sid) {
             if let Some((gap_from, gap_to)) = sess.pending_gap {
                 let gap_seq = gap_to + 1;
-                let mut gap_hdr = EnvelopeHeader::new(EnvelopeKind::Gap, sid.clone(), now_ms());
-                gap_hdr.boot_epoch = Some(self.boot_epoch);
-                gap_hdr.seq = Some(gap_seq);
-                gap_hdr.gap_from = Some(gap_from);
-                gap_hdr.gap_to = Some(gap_to);
-                if let Ok(bytes) = self.outbound.encode(&Envelope::new(gap_hdr, Vec::new())) {
+                let gap_env = build_gap_envelope(self.boot_epoch, &sid, gap_from, gap_to);
+                if let Ok(bytes) = self.outbound.encode(&gap_env) {
                     if self.outbound.fact_tx.try_send(bytes).is_ok() {
                         sess.pending_gap = None;
                         *self.session_next_seq.entry(sid.clone()).or_insert(1) = gap_seq + 1;
@@ -1030,12 +1038,8 @@ impl Engine {
             .and_then(|s| s.pending_gap)
         {
             let gap_seq = gap_to + 1;
-            let mut gap_hdr = EnvelopeHeader::new(EnvelopeKind::Gap, sid.clone(), now_ms());
-            gap_hdr.boot_epoch = Some(self.boot_epoch);
-            gap_hdr.seq = Some(gap_seq);
-            gap_hdr.gap_from = Some(gap_from);
-            gap_hdr.gap_to = Some(gap_to);
-            let Ok(gap_bytes) = self.outbound.encode(&Envelope::new(gap_hdr, Vec::new())) else {
+            let gap_env = build_gap_envelope(self.boot_epoch, &sid, gap_from, gap_to);
+            let Ok(gap_bytes) = self.outbound.encode(&gap_env) else {
                 self.fatal_abort = true;
                 return false;
             };
@@ -1074,8 +1078,9 @@ impl Engine {
         true
     }
 
-    fn record_req_id(&mut self, req_id: &str) -> bool {
-        if self.seen_req_ids.contains(req_id) {
+    fn record_req_id(&mut self, session_id: &str, req_id: &str) -> bool {
+        let key = (session_id.to_string(), req_id.to_string());
+        if self.seen_req_ids.contains(&key) {
             return false;
         }
         if self.seen_req_order.len() >= IDEMPOTENCY_WINDOW_CAP {
@@ -1083,10 +1088,19 @@ impl Engine {
                 self.seen_req_ids.remove(&old);
             }
         }
-        self.seen_req_ids.insert(req_id.to_string());
-        self.seen_req_order.push_back(req_id.to_string());
+        self.seen_req_ids.insert(key.clone());
+        self.seen_req_order.push_back(key);
         true
     }
+}
+
+fn build_gap_envelope(boot_epoch: u64, session_id: &str, gap_from: u64, gap_to: u64) -> Envelope {
+    let mut hdr = EnvelopeHeader::new(EnvelopeKind::Gap, session_id.to_string(), now_ms());
+    hdr.boot_epoch = Some(boot_epoch);
+    hdr.seq = Some(gap_to + 1);
+    hdr.gap_from = Some(gap_from);
+    hdr.gap_to = Some(gap_to);
+    Envelope::new(hdr, Vec::new())
 }
 
 fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
