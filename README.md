@@ -20,7 +20,7 @@ flowchart TB
 
 ## Identity & Hard Boundaries
 
-**Core equation**: Any ACP provider (third-party CLI or future self-built Agent Loop) driven or displayed by Polyglot runs behind the same 100% isomorphic `ACPd` execution core.
+**Core design principle**: Any ACP provider (third-party CLI or future self-built Agent Loop) driven or displayed by Polyglot is intended to run behind the same isomorphic `ACPd` execution core (real third-party provider verification is still upcoming).
 
 - **Owns**:
   - Supervising ACP child process trees cleanly (`CreateProcessW(CREATE_SUSPENDED)` → Win32 Job Object `KILL_ON_JOB_CLOSE` + IOCP drain → `ResumeThread` on Windows; checked `setpgid` + Linux `PR_SET_PDEATHSIG` on Linux).

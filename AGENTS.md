@@ -15,13 +15,13 @@ Mandatory engineering charter for contributors and coding agents working on the 
   - `ACPd` delivers best-effort and NEVER blocks process teardown or child `stdout` reads waiting on `engine.ack`.
   - All internal queues MUST be bounded: `evt.live` sheds freely when full; non-lifecycle facts record and proactively flush explicit `gap` envelopes; actual `stdout` writes enforce a bounded timeout and tear down the child tree on fatal host stall.
   - Child `stdin` writes (`send_request`, `notify`, `reply_result`) MUST be non-blocking (`try_send`) so a wedged child can never deadlock the main `select!` loop.
-- **Single-FIFO Wire Ordering**: One reader thread per child delivers notifications, incoming requests, RPC responses, and `Closed` in exact wire order through a single FIFO channel. Never split notifications and prompt completion across competing channels.
+- **Single-FIFO Wire Ordering**: One reader thread per child delivers notifications, incoming requests, and RPC responses in exact wire order through a single FIFO channel (never split notifications and prompt completion across competing channels). `AcpEvent::Closed` is emitted once by whichever of reader EOF or writer pipe failure occurs first.
 - **Race-Free OS Supervision**:
   - On Windows, spawn with `CREATE_SUSPENDED | CREATE_NO_WINDOW`, assign to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + IOCP `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`), refuse to run if assignment fails, and only then call `ResumeThread`.
-  - On child death (`Closed`) or stdin EOF, take and clear the session immediately and call `kill_tree()` before exiting (and exit explicitly after teardown so a blocked stdout thread cannot hang runtime drop).
+  - On ACP child death (`Closed`), take and clear the current session, close any active turn as `unknown`, and call `kill_tree()` while the engine stays alive for subsequent `session.open` commands. On host `stdin` EOF (or fatal stdout write stall), tear down the child tree and exit explicitly so a blocked stdout thread cannot hang runtime drop.
 - **Exact First-Party Protocol Parsing**:
-  - `yingzao-envelope` MUST parse headers strictly as a JSON object with the exact 23 `v1` keys and string enum values (matching Dart `polyglot-core` 1:1 — no Serde positional arrays or externally-tagged enum objects).
-  - Never write speculative fallback parsers (e.g., treating invalid command JSON as raw text or coercing malformed hook JSON to cancel). Reject malformed commands explicitly with `cmd.rejected`.
+  - `yingzao-envelope` MUST parse headers strictly as a JSON object restricted to the `v1` schema fields and string enum values (matching Dart `polyglot-core` 1:1 — no Serde positional arrays or externally-tagged enum objects).
+  - Never write speculative fallback parsers (e.g., treating invalid command JSON as raw text or coercing malformed hook JSON to cancel). Reject invalid commands explicitly (`session.open_failed` for `session.open`; `cmd.rejected` for other commands).
   - Mint globally unique UUIDv4 `hook_id` values; never reuse raw CLI JSON-RPC IDs.
   - Zero `base64` in internal envelopes; external ACP edges only may encode/decode on the fly when required by an upstream CLI.
 
