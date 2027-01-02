@@ -19,6 +19,10 @@ const OUTGOING_CAP: usize = 128;
 /// Bounded single-FIFO inbound event queue from child stdout.
 const EVENT_CAP: usize = 512;
 
+/// Retained stdout line buffer cap (64 KiB) so a single oversized JSON-RPC
+/// tool-output line does not pin megabytes of heap memory for the session lifetime.
+const LINE_BUF_SHRINK_THRESHOLD_BYTES: usize = 64 * 1024;
+
 pub struct RequestResponder {
     id: Value,
     outgoing_tx: mpsc::Sender<String>,
@@ -118,18 +122,23 @@ impl AcpPeer {
         let reader_closed = Arc::clone(&closed_emitted);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout_file);
-            let mut line = String::new();
+            let mut raw_line = Vec::<u8>::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                raw_line.clear();
+                match reader.read_until(b'\n', &mut raw_line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+                let parsed = std::str::from_utf8(&raw_line)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                if raw_line.capacity() > LINE_BUF_SHRINK_THRESHOLD_BYTES {
+                    raw_line.clear();
+                    raw_line.shrink_to(LINE_BUF_SHRINK_THRESHOLD_BYTES);
                 }
-                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                let Some(val) = parsed else {
                     continue;
                 };
                 let Some(obj) = val.as_object() else {

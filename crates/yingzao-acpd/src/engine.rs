@@ -551,16 +551,21 @@ impl Engine {
             return;
         }
 
-        if let Some(sess) = self.session.as_mut() {
+        let abandoned_hooks = if let Some(sess) = self.session.as_mut() {
             if let Some(turn) = sess
                 .active_turn
                 .as_mut()
                 .filter(|t| t.exec_id == target_exec_id)
             {
                 turn.cancelled = true;
-                sess.pending_hooks.clear();
+                std::mem::take(&mut sess.pending_hooks)
+            } else {
+                HashMap::new()
             }
-        }
+        } else {
+            HashMap::new()
+        };
+        let _ = self.close_pending_hooks(&session_id, abandoned_hooks).await;
     }
 
     fn handle_acp_notification(&mut self, method: &str, params: Option<Value>) {
@@ -767,18 +772,25 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|t| t.prompt_rpc_id == id)
             {
-                sess.pending_hooks.clear();
+                let abandoned_hooks = std::mem::take(&mut sess.pending_hooks);
                 sess.active_turn
                     .take()
-                    .map(|turn| (sess.session_id.clone(), turn))
+                    .map(|turn| (sess.session_id.clone(), turn, abandoned_hooks))
             } else {
                 None
             }
         });
 
-        let Some((session_id, turn)) = finished_turn else {
+        let Some((session_id, turn, abandoned_hooks)) = finished_turn else {
             return;
         };
+
+        // Always emit explicit hook.closed for any unanswered parallel hooks
+        // BEFORE turn.ended (e.g. when a provider aborts a parallel tool batch
+        // immediately after one hook is denied).
+        if !self.close_pending_hooks(&session_id, abandoned_hooks).await {
+            return;
+        }
 
         if !turn.accumulated_text.is_empty() {
             for chunk in split_utf8_chunks(&turn.accumulated_text, MAX_TEXT_FACT_BODY_BYTES) {
@@ -821,12 +833,12 @@ impl Engine {
         let Some(mut sess) = self.session.take() else {
             return;
         };
-        sess.pending_hooks.clear();
 
         // Always tear down the entire child process tree on unexpected close so
         // no dead session remains Ready and no grandchildren survive.
         let sid = sess.session_id.clone();
         self.delivery.clear_pending_gap(&sid);
+        let abandoned_hooks = std::mem::take(&mut sess.pending_hooks);
         let phase_open_req = match &sess.phase {
             SessionPhase::Initializing { open_req_id, .. }
             | SessionPhase::Opening { open_req_id, .. } => Some(open_req_id.clone()),
@@ -846,6 +858,9 @@ impl Engine {
         }
 
         if let Some(turn) = active_turn {
+            if !self.close_pending_hooks(&sid, abandoned_hooks).await {
+                return;
+            }
             let mut end_hdr = EnvelopeHeader::new(EnvelopeKind::TurnEnded, sid, now_ms());
             end_hdr.turn_id = Some(turn.turn_id);
             end_hdr.exec_id = Some(turn.exec_id);
@@ -858,6 +873,37 @@ impl Engine {
             end_hdr.bg_open = Some(false);
             let _ = self.emit_lifecycle(end_hdr, Vec::new()).await;
         }
+    }
+
+    async fn close_pending_hooks(
+        &mut self,
+        session_id: &str,
+        hooks: HashMap<String, PendingHook>,
+    ) -> bool {
+        if hooks.is_empty() {
+            return true;
+        }
+        let mut sorted: Vec<(String, PendingHook)> = hooks.into_iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (hook_id, hook) in sorted {
+            // Dropping `hook` triggers RequestResponder::drop to reject any
+            // still-unanswered ACP request cleanly on the wire.
+            let turn_id = hook.turn_id.clone();
+            let exec_id = hook.exec_id.clone();
+            let hook_kind = hook.hook_kind;
+            drop(hook);
+
+            let mut closed_hdr =
+                EnvelopeHeader::new(EnvelopeKind::HookClosed, session_id.to_string(), now_ms());
+            closed_hdr.turn_id = Some(turn_id);
+            closed_hdr.exec_id = Some(exec_id);
+            closed_hdr.hook_id = Some(hook_id);
+            closed_hdr.hook_kind = Some(hook_kind);
+            if !self.emit_lifecycle(closed_hdr, Vec::new()).await {
+                return false;
+            }
+        }
+        true
     }
 
     fn record_req_id(&mut self, session_id: &str, req_id: &str) -> bool {
