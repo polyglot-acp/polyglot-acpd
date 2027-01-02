@@ -5,6 +5,7 @@ members = [
     "crates/acpd-ffi",
     "crates/acpd-daemon",
     "crates/yingzao-envelope",
+    "crates/yingzao-acpd",
 ]
 
 [workspace.package]
