@@ -63,11 +63,23 @@ pub fn build_session_prompt_params(provider_session_id: &str, text: &str) -> Val
     })
 }
 
+pub struct AgentTextDelta<'a> {
+    pub text: &'a str,
+    pub message_id: Option<&'a str>,
+}
+
+pub fn build_permission_cancelled_result() -> Value {
+    json!({ "outcome": { "outcome": "cancelled" } })
+}
+
 pub fn build_session_cancel_params(provider_session_id: &str) -> Value {
     json!({ "sessionId": provider_session_id })
 }
 
-pub fn extract_agent_text_delta<'a>(method: &str, params: Option<&'a Value>) -> Option<&'a str> {
+pub fn extract_agent_text_delta<'a>(
+    method: &str,
+    params: Option<&'a Value>,
+) -> Option<AgentTextDelta<'a>> {
     if method != "session/update" {
         return None;
     }
@@ -80,10 +92,13 @@ pub fn extract_agent_text_delta<'a>(method: &str, params: Option<&'a Value>) -> 
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)?;
     if text.is_empty() {
-        None
-    } else {
-        Some(text)
+        return None;
     }
+    let message_id = update
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    Some(AgentTextDelta { text, message_id })
 }
 
 pub fn extract_provider_session_id(

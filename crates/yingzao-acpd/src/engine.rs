@@ -13,9 +13,10 @@ use yingzao_envelope::{Envelope, EnvelopeHeader, EnvelopeKind, HookKind, Termina
 
 use crate::acp_peer::{AcpEvent, AcpPeer, RequestResponder};
 use crate::acp_protocol::{
-    build_initialize_params, build_session_cancel_params, build_session_open_request,
-    build_session_prompt_params, extract_agent_text_delta, extract_provider_session_id,
-    parse_hook_resolve, parse_prompt_send, parse_session_open, resolve_prompt_terminal,
+    build_initialize_params, build_permission_cancelled_result, build_session_cancel_params,
+    build_session_open_request, build_session_prompt_params, extract_agent_text_delta,
+    extract_provider_session_id, parse_hook_resolve, parse_prompt_send, parse_session_open,
+    resolve_prompt_terminal,
 };
 use crate::delivery::{
     now_ms, split_utf8_chunks, DeliveryState, OutboundSender, MAX_TEXT_FACT_BODY_BYTES,
@@ -40,6 +41,7 @@ struct ActiveTurn {
     turn_id: String,
     exec_id: String,
     req_id: String,
+    current_message_id: Option<String>,
     accumulated_text: String,
     live_no: u64,
     cancelled: bool,
@@ -101,11 +103,7 @@ impl Engine {
     ) -> bool {
         while !self.fatal_abort {
             let handshake_deadline = self.active_handshake_deadline();
-            let pending_gap_sid = self
-                .session
-                .as_ref()
-                .filter(|s| self.delivery.has_pending_gap(&s.session_id))
-                .map(|s| s.session_id.clone());
+            let pending_gap_sid = self.delivery.next_pending_gap_session();
 
             tokio::select! {
                 _ = &mut writer_dead_rx => {
@@ -261,7 +259,6 @@ impl Engine {
         };
 
         if let Some(mut prev) = self.session.take() {
-            self.delivery.clear_pending_gap(&prev.session_id);
             prev.pending_hooks.clear();
             prev.child.kill_tree().await;
             self.acp_events = None;
@@ -324,7 +321,6 @@ impl Engine {
             }
         };
         let sid = sess.session_id.clone();
-        self.delivery.clear_pending_gap(&sid);
         sess.child.kill_tree().await;
         self.acp_events = None;
         self.emit_open_failed(&sid, Some(req_id), "ACP handshake timed out".to_string())
@@ -413,6 +409,7 @@ impl Engine {
                 turn_id,
                 exec_id,
                 req_id,
+                current_message_id: None,
                 accumulated_text: String::new(),
                 live_no: 0,
                 cancelled: false,
@@ -519,7 +516,7 @@ impl Engine {
         };
 
         let cancel_target = {
-            let Some(sess) = self.session.as_ref() else {
+            let Some(sess) = self.session.as_mut() else {
                 self.emit_cmd_rejected(&session_id, req_id, "no open session".to_string())
                     .await;
                 return;
@@ -543,13 +540,14 @@ impl Engine {
                     if turn.cancelled {
                         return; // Cancel already in flight for this exec_id; avoid flooding child stdin.
                     }
-                    Some((sess.peer.clone(), provider_session_id.clone()))
+                    let open_hooks = std::mem::take(&mut sess.pending_hooks);
+                    Some((sess.peer.clone(), provider_session_id.clone(), open_hooks))
                 }
                 _ => None,
             }
         };
 
-        let Some((peer, provider_sid)) = cancel_target else {
+        let Some((peer, provider_sid, open_hooks)) = cancel_target else {
             self.emit_cmd_rejected(
                 &session_id,
                 req_id,
@@ -559,52 +557,128 @@ impl Engine {
             return;
         };
 
-        // Enqueue session/cancel BEFORE mutating turn state or clearing pending hooks.
+        let had_open_hooks = !open_hooks.is_empty();
+        if had_open_hooks {
+            // Reply with standard ACP `{outcome: {outcome: "cancelled"}}` BEFORE
+            // sending `session/cancel` so providers like Codex exit cleanly with
+            // zero RequestError stderr noise.
+            let mut sorted: Vec<(String, PendingHook)> = open_hooks.into_iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut any_reply_failed = false;
+            for (hook_id, hook) in sorted {
+                let turn_id = hook.turn_id;
+                let exec_id = hook.exec_id;
+                let hook_kind = hook.hook_kind;
+                if hook
+                    .responder
+                    .reply_result(build_permission_cancelled_result())
+                    .is_err()
+                {
+                    any_reply_failed = true;
+                }
+                let mut closed_hdr =
+                    EnvelopeHeader::new(EnvelopeKind::HookClosed, session_id.clone(), now_ms());
+                closed_hdr.turn_id = Some(turn_id);
+                closed_hdr.exec_id = Some(exec_id);
+                closed_hdr.hook_id = Some(hook_id);
+                closed_hdr.hook_kind = Some(hook_kind);
+                if !self.emit_lifecycle(closed_hdr, Vec::new()).await {
+                    return;
+                }
+            }
+            if any_reply_failed {
+                self.emit_cmd_rejected(
+                    &session_id,
+                    req_id,
+                    "failed to cancel pending permission hook (tearing down session)".to_string(),
+                )
+                .await;
+                if !self.fatal_abort {
+                    self.handle_acp_closed().await;
+                }
+                return;
+            }
+        }
+
         if let Err(err) = peer.notify("session/cancel", build_session_cancel_params(&provider_sid))
         {
             self.emit_cmd_rejected(&session_id, req_id, format!("cancel notify failed: {err}"))
                 .await;
+            if had_open_hooks && !self.fatal_abort {
+                // Pending hooks were already replied/closed while child stdin failed;
+                // tear down the wedged execution cleanly instead of stranding the turn.
+                self.handle_acp_closed().await;
+            }
             return;
         }
 
-        let abandoned_hooks = if let Some(sess) = self.session.as_mut() {
+        if let Some(sess) = self.session.as_mut() {
             if let Some(turn) = sess
                 .active_turn
                 .as_mut()
                 .filter(|t| t.exec_id == target_exec_id)
             {
                 turn.cancelled = true;
-                std::mem::take(&mut sess.pending_hooks)
-            } else {
-                HashMap::new()
             }
-        } else {
-            HashMap::new()
-        };
-        let _ = self.close_pending_hooks(&session_id, abandoned_hooks).await;
+        }
     }
 
     fn handle_acp_notification(&mut self, method: &str, params: Option<Value>) {
-        let Some(text) = extract_agent_text_delta(method, params.as_ref()) else {
+        let Some(delta) = extract_agent_text_delta(method, params.as_ref()) else {
             return;
         };
-        let Some(sess) = self.session.as_mut() else {
-            return;
-        };
-        let Some(turn) = sess.active_turn.as_mut() else {
-            return;
+        let (prev_text, session_id, turn_id, exec_id, live_no) = {
+            let Some(sess) = self.session.as_mut() else {
+                return;
+            };
+            let Some(turn) = sess.active_turn.as_mut() else {
+                return;
+            };
+
+            let boundary_changed = match (turn.current_message_id.as_deref(), delta.message_id) {
+                (Some(prev), Some(next)) if prev != next => true,
+                (None, Some(_)) if !turn.accumulated_text.is_empty() => true,
+                _ => false,
+            };
+            let prev_text = if boundary_changed && !turn.accumulated_text.is_empty() {
+                Some(std::mem::take(&mut turn.accumulated_text))
+            } else {
+                None
+            };
+            if let Some(next_id) = delta.message_id {
+                if turn.current_message_id.as_deref() != Some(next_id) {
+                    turn.current_message_id = Some(next_id.to_string());
+                }
+            }
+
+            turn.accumulated_text.push_str(delta.text);
+            turn.live_no += 1;
+            (
+                prev_text,
+                sess.session_id.clone(),
+                turn.turn_id.clone(),
+                turn.exec_id.clone(),
+                turn.live_no,
+            )
         };
 
-        turn.accumulated_text.push_str(text);
-        turn.live_no += 1;
+        if let Some(text) = prev_text {
+            self.flush_turn_text(&session_id, &turn_id, &exec_id, &text);
+        }
+        self.delivery
+            .emit_live_text_delta(&session_id, &turn_id, &exec_id, live_no, delta.text);
+    }
 
-        self.delivery.emit_live_text_delta(
-            &sess.session_id,
-            &turn.turn_id,
-            &turn.exec_id,
-            turn.live_no,
-            text,
-        );
+    fn flush_turn_text(&mut self, session_id: &str, turn_id: &str, exec_id: &str, text: &str) {
+        for chunk in split_utf8_chunks(text, MAX_TEXT_FACT_BODY_BYTES) {
+            let mut fact_hdr =
+                EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id.to_string(), now_ms());
+            fact_hdr.event_type = Some("text.final".to_string());
+            fact_hdr.turn_id = Some(turn_id.to_string());
+            fact_hdr.exec_id = Some(exec_id.to_string());
+            self.delivery
+                .emit_best_effort_fact(fact_hdr, chunk.as_bytes().to_vec());
+        }
     }
 
     async fn handle_acp_request(
@@ -809,15 +883,12 @@ impl Engine {
         }
 
         if !turn.accumulated_text.is_empty() {
-            for chunk in split_utf8_chunks(&turn.accumulated_text, MAX_TEXT_FACT_BODY_BYTES) {
-                let mut fact_hdr =
-                    EnvelopeHeader::new(EnvelopeKind::EvtFact, session_id.clone(), now_ms());
-                fact_hdr.event_type = Some("text.final".to_string());
-                fact_hdr.turn_id = Some(turn.turn_id.clone());
-                fact_hdr.exec_id = Some(turn.exec_id.clone());
-                self.delivery
-                    .emit_best_effort_fact(fact_hdr, chunk.as_bytes().to_vec());
-            }
+            self.flush_turn_text(
+                &session_id,
+                &turn.turn_id,
+                &turn.exec_id,
+                &turn.accumulated_text,
+            );
         }
 
         let terminal = resolve_prompt_terminal(&result, turn.cancelled);
@@ -837,7 +908,6 @@ impl Engine {
     async fn abort_opening(&mut self, open_req_id: String, reason: String) {
         if let Some(mut sess) = self.session.take() {
             let sid = sess.session_id.clone();
-            self.delivery.clear_pending_gap(&sid);
             sess.child.kill_tree().await;
             self.acp_events = None;
             self.emit_open_failed(&sid, Some(open_req_id), reason).await;
@@ -853,7 +923,6 @@ impl Engine {
         // Always tear down the entire child process tree on unexpected close so
         // no dead session remains Ready and no grandchildren survive.
         let sid = sess.session_id.clone();
-        self.delivery.clear_pending_gap(&sid);
         let abandoned_hooks = std::mem::take(&mut sess.pending_hooks);
         let phase_open_req = match &sess.phase {
             SessionPhase::Initializing { open_req_id, .. }
