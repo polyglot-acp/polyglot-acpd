@@ -399,9 +399,10 @@ mod platform {
             .chars()
             .any(|c| matches!(c, '\r' | '\n' | '\0' | '"' | '%'))
         {
-            return Err(format!(
-                "unsupported cmd.exe shell character (`\"`, `%`, or control) in batch argument: {arg:?}"
-            ));
+            return Err(
+                "unsupported cmd.exe shell character (`\"`, `%`, or control) in batch argument"
+                    .to_string(),
+            );
         }
         if !arg.is_empty()
             && !arg.chars().any(|c| {
